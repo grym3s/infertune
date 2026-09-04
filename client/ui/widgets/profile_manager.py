@@ -159,6 +159,13 @@ class ProfileManager(QWidget):
         Errors surface via the status label rather than raising."""
         self.bridge.call(METHOD_LIST_PROFILES, {}, self._on_profiles_loaded, self._on_error)
 
+    def set_gpu(self, gpu_id: str) -> None:
+        """Switch which GPU Apply/Save operate on (docs body: "ensure the
+        gpu selector switches every widget"). The profile list itself is
+        gpu-agnostic (`list_profiles` is global) so only the target gpu
+        changes."""
+        self.gpu_id = gpu_id
+
     def _on_profiles_loaded(self, profiles: list[dict]) -> None:
         self._profiles = list(profiles)
         self.table.setRowCount(len(self._profiles))

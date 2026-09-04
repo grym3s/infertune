@@ -12,6 +12,7 @@ import os
 import shutil
 import subprocess
 import sys
+from typing import Callable
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
@@ -106,7 +107,12 @@ def launch_tunerd(*, mock: bool) -> tuple[bool, str]:
         return False, f"could not launch tunerd --mock: {exc}"
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, on_window_ready: Callable[["MainWindow", QApplication], None] | None = None) -> int:
+    """Bootstrap the GUI. `on_window_ready`, when given, is invoked with
+    the constructed `(window, app)` just before entering the Qt event
+    loop — the acceptance test's hook (docs body: "launch the app via
+    client.app.main(['--mock']) with a test hook to obtain the window")
+    to drive the live window and call `app.quit()` when done."""
     parser = build_parser()
     args = parser.parse_args(argv)
 
@@ -115,7 +121,7 @@ def main(argv: list[str] | None = None) -> int:
     if hasattr(Qt, "AA_UseHighDpiPixmaps"):
         QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)  # type: ignore[attr-defined]
 
-    app = QApplication(argv if argv is not None else sys.argv[:1])
+    app = QApplication.instance() or QApplication(argv if argv is not None else sys.argv[:1])
     app.setApplicationName("RadeonTune")
     app.setOrganizationName("radeontune")
     app.setStyleSheet(load_stylesheet())
@@ -127,8 +133,15 @@ def main(argv: list[str] | None = None) -> int:
     window.show()
     bridge.start()
 
+    if on_window_ready is not None:
+        on_window_ready(window, app)
+
     exit_code = app.exec()
     bridge.close()
+    window.close()
+    window.setParent(None)
+    window.deleteLater()
+    app.processEvents()
     return exit_code
 
 

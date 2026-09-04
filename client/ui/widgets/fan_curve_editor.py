@@ -216,6 +216,23 @@ class FanCurveEditor(QWidget):
         self.bridge.call(METHOD_GET_LIMITS, {"gpu": self.gpu_id}, self._on_limits_loaded, self._on_load_error)
         self.bridge.call(METHOD_GET_STATE, {"gpu": self.gpu_id}, self._on_state_loaded, self._on_load_error)
 
+    def set_gpu(self, gpu_id: str) -> None:
+        """Switch this editor over to a different GPU (docs body: "ensure
+        the gpu selector switches every widget"): re-seeds limits/state for
+        the new gpu from scratch."""
+        if gpu_id == self.gpu_id:
+            return
+        self.gpu_id = gpu_id
+        self.refresh()
+
+    def on_state_changed(self, state: GpuState) -> None:
+        """Public slot for `IpcBridge.state` (`state_changed` notifications,
+        including watchdog-driven mutations): keeps the mode display current
+        even when the change originated outside this editor."""
+        if state.gpu != self.gpu_id:
+            return
+        self._absorb_state(state)
+
     def _on_limits_loaded(self, limits: dict) -> None:
         fan_range = limits.get("fan_pwm_pct") or {}
         self._fan_pwm_min = float(fan_range.get("min", PWM_AXIS_MIN_PCT))
@@ -273,6 +290,17 @@ class FanCurveEditor(QWidget):
             self._current_marker.setData([], [])
             return
         self._current_marker.setData([junction], [pwm])
+
+    def on_watchdog_event(self, event: dict) -> None:
+        """Public slot: surface a `watchdog` notification (thermal
+        emergency / driver reset / recovered) in the mode display so the
+        user sees why the fan mode may have changed out from under them
+        (docs body: "connect watchdog notifications ... to the fan
+        editor's mode display"). A following `state_changed` notification
+        (handled by `on_state_changed`) re-seeds the actual mode/curve."""
+        if event.get("gpu") != self.gpu_id:
+            return
+        self.status_label.setText(f"watchdog: {event.get('event')} \u2014 {event.get('detail', '')}")
 
     # -- node model --------------------------------------------------------
 

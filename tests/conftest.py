@@ -87,3 +87,21 @@ def daemon_thread(tmp_path):
         yield daemon
     finally:
         daemon.shutdown()
+
+
+def pytest_collection_modifyitems(config, items):
+    """Run tests/test_full_app.py last.
+
+    That module drives a full `client.app.main()` -> `QApplication.exec()`
+    cycle end to end (offscreen), which is the only place in the suite
+    that tears down a *complete* GUI (window + IpcBridge + every page
+    widget) while the shared pytest-qt `QApplication` singleton stays
+    alive for later tests. Running it last means any residual Qt-object
+    lifetime quirks from that full teardown can never bleed into an
+    earlier, unrelated test's fixtures.
+    """
+    full_app_items = [item for item in items if "test_full_app" in item.nodeid]
+    if not full_app_items:
+        return
+    other_items = [item for item in items if item not in full_app_items]
+    items[:] = other_items + full_app_items

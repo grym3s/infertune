@@ -1,21 +1,22 @@
 """MainWindow: sidebar nav (Dashboard/Tuning/Fan/Profiles/Binner/Daemon)
-over a QStackedWidget, connection banner, status bar (connection state, gpu
-selector, daemon pid/version) (docs/ARCHITECTURE.md client/ui/main_window.py).
+over a QStackedWidget, connection banner, non-modal watchdog alert bar,
+status bar (connection state, gpu selector, daemon pid/version)
+(docs/ARCHITECTURE.md client/ui/main_window.py).
 
-Fan/Profiles/Binner host real widgets from W7/W9 (`fan_curve_editor.py`,
-`profile_manager.py`, `client/binner.py`'s `BinnerPage` if present) when
-those modules exist in this checkout; otherwise each page renders a REAL,
-live view built from `daemon_status`/`get_state`/`list_profiles` data (never
-a placeholder label), so the shell is fully usable standalone and W8 only
-has to swap in the richer widget.
+Fan/Profiles/Binner host the real W7/W9 widgets (`FanCurveEditor`,
+`ProfileManager`, `BinnerPage`). Every widget is GPU-aware: `_select_gpu`
+re-targets each one when the status-bar GPU combo changes, and every
+mutating page listens to `IpcBridge.state` (`state_changed`, including
+watchdog-driven mutations) so no widget ever holds a value the daemon
+did not confirm.
 """
 
 from __future__ import annotations
 
-import importlib
 import logging
 from typing import Callable
 
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
@@ -23,35 +24,43 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QStackedWidget,
-    QTableWidget,
-    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
-from shared.protocol import DaemonInfo, GpuInfo, GpuState
+from shared.protocol import (
+    DaemonInfo,
+    GpuInfo,
+    GpuState,
+    METHOD_DAEMON_STATUS,
+    METHOD_SHUTDOWN,
+)
 
+from .widgets.binner_page import BinnerPage
+from .widgets.fan_curve_editor import FanCurveEditor
 from .widgets.oc_sliders import OcSliders
+from .widgets.profile_manager import ProfileManager
 from .widgets.telemetry_hud import TelemetryHud
 
 log = logging.getLogger("client.ui.main_window")
 
 NAV_PAGES = ["Dashboard", "Tuning", "Fan", "Profiles", "Binner", "Daemon"]
 
+#: How often DaemonPage polls `daemon_status` for a live uptime/connections
+#: readout (in addition to the manual Refresh button and daemon_log tail).
+DAEMON_STATUS_POLL_MS = 3000
+
+#: Placeholder gpu id used to construct GPU-aware widgets before the real
+#: gpu list arrives from `list_gpus`; every such widget is re-targeted via
+#: `set_gpu()` the moment a real id is known, so this value is never sent
+#: to the daemon.
+_PENDING_GPU = "pending"
+
 LaunchTunerdFn = Callable[..., tuple[bool, str]]
-
-
-def _try_import(module_path: str, attr: str):
-    """Best-effort import of an optional W7/W9 widget module. Returns None
-    (never raises) when the module or attribute is not present in this
-    checkout yet, so W6 can ship a fully working shell before those land."""
-    try:
-        module = importlib.import_module(module_path)
-    except ImportError:
-        return None
-    return getattr(module, attr, None)
 
 
 class ConnectionBanner(QWidget):
@@ -78,94 +87,105 @@ class ConnectionBanner(QWidget):
         self.text_label.setText(text)
 
 
-class _LiveInfoPage(QWidget):
-    """A real (non-placeholder) page shown for Fan/Profiles/Binner when the
-    richer W7/W9 widget isn't available yet: it renders live daemon data
-    relevant to that page so the shell is genuinely usable, not a stub."""
+class WatchdogAlertBar(QWidget):
+    """A non-modal alert strip for `watchdog` notifications (thermal
+    emergency / driver reset / recovered). Never blocks the UI thread and
+    never pops a dialog; it just shows the latest event with a Dismiss
+    button (docs body: "connect watchdog notifications to a non-modal
+    alert bar")."""
 
-    def __init__(self, title: str, parent: QWidget | None = None):
+    def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
-        self._title = title
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 12, 12, 12)
-        heading = QLabel(title)
-        heading.setStyleSheet("font-size: 18px; font-weight: 700;")
-        layout.addWidget(heading)
-        self.body_label = QLabel("Connecting\u2026")
-        self.body_label.setWordWrap(True)
-        self.body_label.setProperty("numeric", "true")
-        layout.addWidget(self.body_label)
-        self.table = QTableWidget(0, 2)
-        self.table.setHorizontalHeaderLabels(["Field", "Value"])
-        self.table.horizontalHeader().setStretchLastSection(True)
-        layout.addWidget(self.table, 1)
+        self.setObjectName("WatchdogAlertBar")
+        self.setVisible(False)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(12, 8, 12, 8)
+        self.text_label = QLabel("")
+        self.text_label.setObjectName("WatchdogAlertText")
+        self.text_label.setWordWrap(True)
+        layout.addWidget(self.text_label, 1)
+        self.dismiss_button = QPushButton("Dismiss")
+        self.dismiss_button.clicked.connect(lambda: self.setVisible(False))
+        layout.addWidget(self.dismiss_button)
 
-    def render_fan(self, state: GpuState) -> None:
-        fan = state.fan
-        self.body_label.setText(f"Fan mode: {fan.mode}")
-        rows = [
-            ("mode", fan.mode),
-            ("pwm_pct", str(fan.pwm_pct)),
-            ("curve", str(fan.curve)),
-        ]
-        self._fill_table(rows)
-
-    def render_profiles(self, profiles: list[dict]) -> None:
-        self.body_label.setText(f"{len(profiles)} profile(s) available")
-        self.table.setRowCount(0)
-        self.table.setColumnCount(3)
-        self.table.setHorizontalHeaderLabels(["Name", "Source", "Description"])
-        self.table.setRowCount(len(profiles))
-        for row, profile in enumerate(profiles):
-            self.table.setItem(row, 0, QTableWidgetItem(profile["name"]))
-            self.table.setItem(row, 1, QTableWidgetItem(profile["source"]))
-            self.table.setItem(row, 2, QTableWidgetItem(profile["description"]))
-
-    def render_binner(self, state: GpuState) -> None:
-        self.body_label.setText(
-            "Undervolt binner: current applied state below (binner sweep UI ships in W9)."
-        )
-        rows = [
-            ("power_cap_w", str(state.power_cap_w)),
-            ("voltage_offset_mv", str(state.voltage_offset_mv)),
-            ("clock_offset_mhz", str(state.clock_offset_mhz)),
-            ("profile", str(state.profile)),
-        ]
-        self._fill_table(rows)
-
-    def _fill_table(self, rows: list[tuple[str, str]]) -> None:
-        self.table.setColumnCount(2)
-        self.table.setHorizontalHeaderLabels(["Field", "Value"])
-        self.table.setRowCount(len(rows))
-        for i, (field, value) in enumerate(rows):
-            self.table.setItem(i, 0, QTableWidgetItem(field))
-            self.table.setItem(i, 1, QTableWidgetItem(value))
+    def show_event(self, event: dict) -> None:
+        gpu = event.get("gpu", "?")
+        kind = event.get("event", "?")
+        detail = event.get("detail", "")
+        self.text_label.setText(f"[{gpu}] watchdog: {kind} \u2014 {detail}")
+        self.setVisible(True)
 
 
 class DaemonPage(QWidget):
     """Daemon page: live `daemon_status` (uptime, connections, driver,
-    watchdog) plus a manual refresh; Shutdown wiring lands with the full
-    W8 integration but the page itself is real and live here."""
+    watchdog) polled on a timer, a `daemon_log` tail, and Shutdown/Restart
+    controls."""
 
-    def __init__(self, bridge, parent: QWidget | None = None):
+    def __init__(
+        self,
+        bridge,
+        *,
+        launch_tunerd_fn: LaunchTunerdFn | None = None,
+        mock: bool = False,
+        parent: QWidget | None = None,
+    ):
         super().__init__(parent)
         self._bridge = bridge
+        self._launch_tunerd_fn = launch_tunerd_fn
+        self._mock = mock
+        self._connected = False
+
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 12, 12, 12)
         heading = QLabel("Daemon")
         heading.setStyleSheet("font-size: 18px; font-weight: 700;")
         layout.addWidget(heading)
+
         self.status_label = QLabel("Connecting\u2026")
         self.status_label.setProperty("numeric", "true")
         self.status_label.setWordWrap(True)
         layout.addWidget(self.status_label)
+
+        button_row = QHBoxLayout()
         self.refresh_button = QPushButton("Refresh")
         self.refresh_button.clicked.connect(self.refresh)
-        layout.addWidget(self.refresh_button)
-        layout.addStretch(1)
+        self.shutdown_button = QPushButton("Shutdown")
+        self.shutdown_button.clicked.connect(self._on_shutdown_clicked)
+        self.restart_button = QPushButton("Restart")
+        self.restart_button.clicked.connect(self._on_restart_clicked)
+        button_row.addWidget(self.refresh_button)
+        button_row.addWidget(self.shutdown_button)
+        button_row.addWidget(self.restart_button)
+        button_row.addStretch(1)
+        layout.addLayout(button_row)
+
+        layout.addWidget(QLabel("Log tail (daemon_log notifications):"))
+        self.log_view = QPlainTextEdit()
+        self.log_view.setReadOnly(True)
+        self.log_view.setMaximumBlockCount(500)
+        layout.addWidget(self.log_view, 1)
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(DAEMON_STATUS_POLL_MS)
+        self._timer.timeout.connect(self.refresh)
+
+    # -- connection lifecycle -----------------------------------------------
+
+    def set_connected(self, connected: bool) -> None:
+        self._connected = connected
+        if connected:
+            self.refresh()
+            self._timer.start()
+        else:
+            self._timer.stop()
+            self.status_label.setText("disconnected")
+
+    # -- status polling ------------------------------------------------------
 
     def refresh(self) -> None:
-        self._bridge.call("daemon_status", {}, self._on_status, self._on_error)
+        if not self._connected:
+            return
+        self._bridge.call(METHOD_DAEMON_STATUS, {}, self._on_status, self._on_error)
 
     def _on_status(self, status: dict) -> None:
         watchdog = status["watchdog"]
@@ -179,6 +199,41 @@ class DaemonPage(QWidget):
 
     def _on_error(self, message: str) -> None:
         self.status_label.setText(f"error: {message}")
+
+    # -- log tail --------------------------------------------------------
+
+    def on_daemon_log(self, entry: dict) -> None:
+        level = entry.get("level", "info")
+        message = entry.get("message", "")
+        self.log_view.appendPlainText(f"[{level}] {message}")
+
+    # -- shutdown / restart ------------------------------------------------
+
+    def _on_shutdown_clicked(self) -> None:
+        confirm = QMessageBox.question(
+            self, "Shutdown tunerd", "Shut down the tunerd daemon? Every client will lose its connection."
+        )
+        if confirm != QMessageBox.Yes:
+            return
+        self._bridge.call(METHOD_SHUTDOWN, {}, self._on_shutdown_result, self._on_error)
+
+    def _on_shutdown_result(self, _result: dict) -> None:
+        self.status_label.setText("shutdown requested")
+
+    def _on_restart_clicked(self) -> None:
+        confirm = QMessageBox.question(
+            self, "Restart tunerd", "Restart the tunerd daemon (shutdown, then relaunch)?"
+        )
+        if confirm != QMessageBox.Yes:
+            return
+
+        def _after_shutdown(_result: dict) -> None:
+            self.status_label.setText("shutdown requested; relaunching...")
+            if self._launch_tunerd_fn is not None:
+                spawned, message = self._launch_tunerd_fn(mock=self._mock)
+                self.status_label.setText(message if spawned else f"restart failed: {message}")
+
+        self._bridge.call(METHOD_SHUTDOWN, {}, _after_shutdown, self._on_error)
 
 
 class MainWindow(QMainWindow):
@@ -212,6 +267,9 @@ class MainWindow(QMainWindow):
         self.banner.setVisible(False)
         outer.addWidget(self.banner)
 
+        self.alert_bar = WatchdogAlertBar()
+        outer.addWidget(self.alert_bar)
+
         body = QWidget()
         body_layout = QHBoxLayout(body)
         body_layout.setContentsMargins(0, 0, 0, 0)
@@ -230,17 +288,10 @@ class MainWindow(QMainWindow):
 
         self.telemetry_hud = TelemetryHud()
         self.oc_sliders = OcSliders(bridge)
-
-        fan_editor_cls = _try_import("client.ui.widgets.fan_curve_editor", "FanCurveEditor")
-        self.fan_page = fan_editor_cls(bridge) if fan_editor_cls is not None else _LiveInfoPage("Fan")
-
-        profile_manager_cls = _try_import("client.ui.widgets.profile_manager", "ProfileManager")
-        self.profiles_page = profile_manager_cls(bridge) if profile_manager_cls is not None else _LiveInfoPage("Profiles")
-
-        binner_page_cls = _try_import("client.binner", "BinnerPage")
-        self.binner_page = binner_page_cls(bridge) if binner_page_cls is not None else _LiveInfoPage("Binner")
-
-        self.daemon_page = DaemonPage(bridge)
+        self.fan_page = FanCurveEditor(bridge, _PENDING_GPU)
+        self.profiles_page = ProfileManager(bridge, _PENDING_GPU)
+        self.binner_page = BinnerPage(bridge, bridge.endpoint, _PENDING_GPU)
+        self.daemon_page = DaemonPage(bridge, launch_tunerd_fn=launch_tunerd_fn, mock=mock)
 
         for widget in (
             self.telemetry_hud,
@@ -270,7 +321,17 @@ class MainWindow(QMainWindow):
         bridge.connected.connect(self._on_connected)
         bridge.disconnected.connect(self._on_disconnected)
         bridge.telemetry.connect(self.telemetry_hud.on_telemetry)
+        bridge.telemetry.connect(self.fan_page.update_telemetry)
+        # state_changed -> every widget that renders a GpuState, so no
+        # widget's readout can go stale relative to daemon-confirmed
+        # values (including watchdog-driven mutations).
         bridge.state.connect(self.oc_sliders.on_state)
+        bridge.state.connect(self._on_state_changed)
+        bridge.watchdog.connect(self._on_watchdog_event)
+        bridge.log.connect(self.daemon_page.on_daemon_log)
+
+        # binner.finished -> profile_manager.accept_profile (docs body).
+        self.binner_page.sweep_finished.connect(self._on_binner_finished)
 
     # -- navigation --------------------------------------------------------
 
@@ -285,12 +346,14 @@ class MainWindow(QMainWindow):
         self.banner.setVisible(False)
         self.connection_label.setText("connected")
         self.daemon_info_label.setText(f"tunerd pid={info.pid} v{info.version} ({info.driver})")
+        self.daemon_page.set_connected(True)
         self._bridge.call("list_gpus", {}, self._on_gpus_result, self._on_gpus_error)
 
     def _on_disconnected(self, reason: str) -> None:
         self.connection_label.setText("disconnected")
         self.banner.set_message(f"Not connected to tunerd: {reason}")
         self.banner.setVisible(True)
+        self.daemon_page.set_connected(False)
 
     def _on_gpus_error(self, message: str) -> None:
         log.warning("list_gpus failed: %s", message)
@@ -326,22 +389,27 @@ class MainWindow(QMainWindow):
         self.telemetry_hud.set_gpu(gpu_id)
         self._bridge.subscribe(gpu_id, 2.0)
         self.oc_sliders.set_gpu(gpu_id)
-        self._bridge.call("get_state", {"gpu": gpu_id}, self._on_fan_state, lambda _m: None)
-        self._bridge.call("get_state", {"gpu": gpu_id}, self._on_binner_state, lambda _m: None)
-        self._bridge.call("list_profiles", {}, self._on_profiles_result, lambda _m: None)
-        self.daemon_page.refresh()
+        self.fan_page.set_gpu(gpu_id)
+        self.profiles_page.set_gpu(gpu_id)
+        self.profiles_page.refresh()
+        self.binner_page.set_gpu(gpu_id)
 
-    def _on_fan_state(self, state_dict: dict) -> None:
-        if isinstance(self.fan_page, _LiveInfoPage):
-            self.fan_page.render_fan(GpuState.from_dict(state_dict))
+    # -- state_changed / watchdog fan-out ------------------------------------
 
-    def _on_binner_state(self, state_dict: dict) -> None:
-        if isinstance(self.binner_page, _LiveInfoPage):
-            self.binner_page.render_binner(GpuState.from_dict(state_dict))
+    def _on_state_changed(self, state: GpuState) -> None:
+        """`state_changed` -> every widget that can render a `GpuState`
+        (docs body: "connect state_changed to every widget")."""
+        if state.gpu != self._current_gpu:
+            return
+        self.fan_page.on_state_changed(state)
 
-    def _on_profiles_result(self, profiles: list[dict]) -> None:
-        if isinstance(self.profiles_page, _LiveInfoPage):
-            self.profiles_page.render_profiles(profiles)
+    def _on_watchdog_event(self, event: dict) -> None:
+        self.alert_bar.show_event(event)
+        self.fan_page.on_watchdog_event(event)
+
+    def _on_binner_finished(self, profile: object) -> None:
+        if profile is not None:
+            self.profiles_page.accept_profile(profile)
 
     # -- banner actions ------------------------------------------------------
 
