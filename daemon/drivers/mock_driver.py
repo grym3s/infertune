@@ -59,12 +59,27 @@ IDLE_LOAD_THRESHOLD_PCT = 20.0
 #: Firmware auto fan curve used when fan mode is "auto".
 AUTO_FAN_CURVE = [[30.0, 20.0], [50.0, 30.0], [65.0, 45.0], [80.0, 65.0], [95.0, 100.0]]
 
-#: Thermal model coefficients. heat_in ~ power * HEAT_COEF; cooling ~
-#: COOL_COEF * fan_effectiveness * (temp - ambient). Tuned so a fully-loaded
-#: card at low pwm drifts toward the 90s over tens of seconds, and a card at
-#: high pwm with low load cools back toward ambient at a similar pace.
-HEAT_COEF = 0.055
-COOL_COEF = 0.05
+#: Thermal model coefficients (docs/SAFETY.md S6), each step:
+#:   d_temp = (power_w * HEAT_COEF - COOL_COEF * (pwm/100 + 0.15) * (T - AMBIENT_C)) * dt
+#: i.e. a lumped RC thermal model: heat_in scales linearly with power, and
+#: cooling scales with fan effectiveness (pwm/100, plus a 0.15 passive-cooling
+#: floor so a stalled fan still sheds some heat) times the temp delta above
+#: ambient. Solving for equilibrium (d_temp/dt = 0) gives
+#:   T_eq = AMBIENT_C + power_w * HEAT_COEF / (COOL_COEF * (pwm/100 + 0.15))
+#: These constants (HEAT_COEF=0.006, COOL_COEF=0.035) were picked to hit the
+#: contract in docs/SAFETY.md / the W2b card:
+#:   - 250 W (rated heavy load) + firmware auto curve: climbs ~1.5 C/s from
+#:     idle and settles around 80-85 C (well under the 90 C warning / 95 C
+#:     emergency thresholds under normal operation) -- T_eq(250, pwm~66) ~ 81 C
+#:   - 250 W + fan pinned to 100 %: settles around 65-70 C -- T_eq(250, 100) ~ 65 C
+#:   - ~30 W idle + auto curve: settles around 40-45 C -- T_eq(30, pwm~25) ~ 41 C
+#: The previous HEAT_COEF (0.055) implied a heavy-load card racing into the
+#: 95 C emergency about 3 s after a heavy phase started, tripping the
+#: watchdog lock constantly; tests/test_watchdog.py instead forces an
+#: emergency deterministically by writing `model.junction_c` directly, so
+#: retuning these constants does not affect that test seam.
+HEAT_COEF = 0.006
+COOL_COEF = 0.035
 
 #: Base (idle, boost) clocks in MHz and base voltage in mV, before offsets.
 GFX_CLOCK_IDLE_MHZ = 300.0
