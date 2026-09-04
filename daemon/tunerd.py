@@ -73,12 +73,12 @@ async def amain(args: argparse.Namespace) -> None:
     logging.basicConfig(level=getattr(logging, args.log_level), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
     platform_name = _platform_name()
-    driver = select_driver(args.mock, platform_name)
-    gpu_infos = driver.list_gpus()
-    gpu_ids = [g.id for g in gpu_infos]
-
     state_dir = args.state_dir or _default_state_dir(args.mock)
     state = DaemonState(state_dir)
+
+    driver = select_driver(args.mock, platform_name, state)
+    gpu_infos = driver.list_gpus()
+    gpu_ids = [g.id for g in gpu_infos]
 
     socket_path = args.socket or resolve_endpoint(args.mock)
 

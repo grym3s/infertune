@@ -69,8 +69,8 @@ GpuInfo        {id:str, name:str, vendor_id:str, device_id:str, subsystem:str|nu
                 voltage_offset, clock_offset, fan_control, runtime_pm}: bool}
 Limits         {gpu, power_cap_w:{min,max,default}, voltage_offset_mv:{min,max},
                 clock_offset_mhz:{min,max}|null, fan_pwm_pct:{min,max}, temp_c:{max_safe,
-                emergency}}
-GpuState       {gpu, power_cap_w, voltage_offset_mv, clock_offset_mhz|null,
+                emergency}, source?:"live"|"cached"|"unknown" (optional, default "live")}
+GpuState       {gpu, power_cap_w|null, voltage_offset_mv|null, clock_offset_mhz|null,
                 fan:{mode, pwm_pct|null, curve:[[t,p],...]|null}, profile:str|null,
                 runtime_pm:{status:"active"|"suspended"|"unknown", control:str|null},
                 stock:bool, ts:float}

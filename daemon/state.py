@@ -14,10 +14,14 @@ import os
 import tempfile
 
 from shared.profiles import ProfileStore
-from shared.protocol import AutoSwitchRule, GpuState
+from shared.protocol import AutoSwitchRule, GpuState, Limits
 
 #: Name of the daemon state file inside --state-dir.
 STATE_FILENAME = "state.json"
+
+#: Filename prefix for the per-GPU-identity cached-Limits files
+#: (docs/SAFETY.md S2 / W3b): "<state_dir>/limits-<sanitized identity>.json".
+LIMITS_FILE_PREFIX = "limits-"
 
 
 def _atomic_write_json(path: str, data: dict) -> None:
@@ -38,7 +42,8 @@ def _atomic_write_json(path: str, data: dict) -> None:
 
 class DaemonState:
     """Owns `state.json` (last-applied GpuState per gpu id + auto-switch
-    rules) and the on-disk `ProfileStore`, both rooted at `state_dir`.
+    rules), the on-disk `ProfileStore`, and the per-GPU-identity cached
+    `Limits` files (`LimitsCache`), all rooted at `state_dir`.
 
     `state.json` shape:
         {"applied": {<gpu_id>: <GpuState.to_dict()>, ...},
@@ -49,6 +54,7 @@ class DaemonState:
         self.state_dir = state_dir
         os.makedirs(self.state_dir, exist_ok=True)
         self.profiles = ProfileStore(os.path.join(self.state_dir, "profiles"))
+        self.limits_cache = LimitsCache(self.state_dir)
         self._path = os.path.join(self.state_dir, STATE_FILENAME)
         self._applied: dict[str, GpuState] = {}
         self._auto_switch: list[AutoSwitchRule] = []
@@ -105,3 +111,53 @@ class DaemonState:
         self._auto_switch = list(rules)
         self._save()
         return self.get_auto_switch()
+
+
+class LimitsCache:
+    """Persists `Limits` per GPU identity (vendor:device:subsystem, per
+    docs/SAFETY.md S2) so a runtime-suspended card that has never been
+    probed while awake -- or that the daemon restarted while asleep -- can
+    still answer `get_limits` with real ranges instead of zeros.
+
+    One JSON file per identity: `<state_dir>/limits-<sanitized id>.json`.
+    Atomic write-then-rename, matching the rest of this module.
+    """
+
+    def __init__(self, state_dir: str):
+        self.state_dir = state_dir
+        os.makedirs(self.state_dir, exist_ok=True)
+
+    @staticmethod
+    def _sanitize(identity: str) -> str:
+        return "".join(c if (c.isalnum() or c in ("-", "_")) else "_" for c in identity)
+
+    def _path(self, identity: str) -> str:
+        return os.path.join(self.state_dir, f"{LIMITS_FILE_PREFIX}{self._sanitize(identity)}.json")
+
+    def load(self, identity: str) -> Limits | None:
+        """Return the cached `Limits` for `identity`, or None if no cache
+        exists yet or the cached file is corrupt (never crashes the caller)."""
+        path = self._path(identity)
+        if not os.path.exists(path):
+            return None
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            return Limits.from_dict(raw)
+        except (OSError, json.JSONDecodeError, KeyError, ValueError, TypeError):
+            return None
+
+    def save(self, identity: str, limits: Limits) -> None:
+        """Persist `limits` for `identity`, tagged `source="cached"` so a
+        later `load()` (while the card is still asleep) is self-describing;
+        callers that serve a fresh `live` read should keep using the
+        `Limits` they built, not this cached copy."""
+        import dataclasses as _dc
+
+        from shared.protocol import LIMITS_SOURCE_CACHED
+
+        cached = _dc.replace(limits, source=LIMITS_SOURCE_CACHED)
+        _atomic_write_json(self._path(identity), cached.to_dict())
+
+    def has(self, identity: str) -> bool:
+        return os.path.exists(self._path(identity))
