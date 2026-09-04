@@ -1,0 +1,48 @@
+[Unit]
+Description=tunerD - privileged AMD Radeon GPU tuning daemon
+Documentation=https://github.com/radeontune/radeontune
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/opt/radeontune/venv/bin/python -m daemon.tunerd
+WorkingDirectory=/opt/radeontune
+Restart=on-failure
+RestartSec=2
+
+# docs/PROTOCOL.md: production endpoint is /run/tunerd/tunerd.sock,
+# 0660 root:tunerd. RuntimeDirectory gives us /run/tunerd owned by the
+# service user/group with those permissions, recreated on every start and
+# preserved across a crash-restart (RestartSec) so state.py's
+# state.json-in-/var/lib/tunerd re-apply and any in-flight watchdog lock
+# survive.
+RuntimeDirectory=tunerd
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+
+StateDirectory=tunerd
+StateDirectoryMode=0750
+
+User=root
+Group=tunerd
+UMask=0117
+
+# docs/SAFETY.md S5: tunerd is the only process that writes hardware; this
+# unit is deliberately root (it needs /sys write access) but everything
+# else about it is locked down as tightly as that requirement allows.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=no
+ReadWritePaths=/sys
+ProtectKernelTunables=no
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+
+[Install]
+WantedBy=multi-user.target

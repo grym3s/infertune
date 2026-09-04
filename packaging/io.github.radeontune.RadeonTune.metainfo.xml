@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.radeontune.RadeonTune</id>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <name>RadeonTune</name>
+  <summary>AMD Radeon GPU tuning desktop application</summary>
+  <description>
+    <p>
+      RadeonTune is a desktop client for tunerd, an open-source AMD Radeon
+      GPU tuning daemon. It exposes live telemetry, power/voltage/clock
+      controls, fan curves, tuning profiles, and an undervolt binner
+      through a safety-checked JSON-RPC protocol, with a bundled dynamic
+      mock driver for development and demos without real hardware.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.radeontune.RadeonTune.desktop</launchable>
+  <url type="homepage">https://github.com/radeontune/radeontune</url>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-09-05"/>
+  </releases>
+</component>
