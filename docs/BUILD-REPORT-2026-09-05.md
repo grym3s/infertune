@@ -23,7 +23,7 @@ orchestrator wrote no product code.
 | W2b | mock thermal model retuned to realistic time constants | approved |
 | W3 | Linux amdgpu sysfs/hwmon driver, PM-safe (never wakes a sleeping GPU) | approved |
 | W3b | existence-based capabilities + cached limits for sleeping GPUs (found on the real R9700) | approved |
-| W3c | fan control via `gpu_od/fan_ctrl` (RDNA3/4) with pwm1_enable fallback (found on the real R9700) | see status below |
+| W3c | fan control via `gpu_od/fan_ctrl` (RDNA3/4) with pwm1_enable fallback (found on the real R9700) | approved, merged 803f777; real card now reports fan_control=true |
 | W4 | Windows ADLX driver via ctypes, fake-binding tests | approved after one change request |
 | W5 | client asyncio JSON-RPC + Qt bridge, CLI | approved |
 | W6 | GUI shell, dark theme, telemetry HUD (pyqtgraph strip charts), OC sliders | approved |
@@ -35,7 +35,7 @@ orchestrator wrote no product code.
 
 ## Verification performed by the orchestrator
 
-- Full suite on `main`: 267 passed (pytest, Qt offscreen), including
+- Full suite on final `main` (803f777): 281 passed (pytest, Qt offscreen), including
   `tests/test_full_app.py`, which drives the real GUI against a live mock
   daemon over the socket, applies a slider, a fan curve and a profile with
   read-back, and saves screenshots of all six pages (`docs/screenshots/`).
