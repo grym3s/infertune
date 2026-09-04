@@ -44,7 +44,7 @@ modules:
       - chmod 755 /app/bin/radeontune
     sources:
       - type: dir
-        path: ..
+        path: ../..
       # Wheel cache for the offline pip installs above. Populated at
       # manifest-build time with:
       #   pip download -r requirements.txt -d pip-dist

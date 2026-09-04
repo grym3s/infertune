@@ -32,7 +32,7 @@ import subprocess
 import sys
 import time
 
-from shared.protocol import METHOD_HELLO, resolve_endpoint
+from shared.protocol import resolve_endpoint
 
 #: How long we wait for a freshly-spawned daemon to start answering
 #: `hello` before giving up and starting the GUI anyway (it will show the
