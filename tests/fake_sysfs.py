@@ -31,6 +31,7 @@ import re
 
 DISCRETE_PCI_ID = "0000:03:00.0"
 IGPU_PCI_ID = "0000:00:08.0"
+OD_FAN_PCI_ID = "0000:04:00.0"
 
 DISCRETE_VENDOR = "0x1002"
 DISCRETE_DEVICE = "0x7551"
@@ -41,10 +42,39 @@ DISCRETE_CLASS = "0x030000"
 IGPU_DEVICE = "0x164e"
 IGPU_CLASS = "0x030000"
 
+#: Real hardware fact from the task card: an RDNA4 R9700 with kernel
+#: 7.1.9's amdgpu has hwmon pwm1/pwm1_min/pwm1_max/fan1_enable/
+#: fan1_target/fan1_input but NO pwm1_enable, and exposes
+#: gpu_od/fan_ctrl/{fan_curve, fan_minimum_pwm, fan_target_temperature,
+#: fan_zero_rpm_enable, acoustic_limit_rpm_threshold,
+#: acoustic_target_rpm_threshold} instead.
+OD_FAN_DEVICE = "0x7551"
+OD_FAN_SUBSYS_VENDOR = "0x1043"
+OD_FAN_SUBSYS_DEVICE = "0x0627"
+OD_FAN_CLASS = "0x030000"
+
 DEFAULT_POWER_CAP_MIN_UW = 100_000_000
 DEFAULT_POWER_CAP_MAX_UW = 300_000_000
 DEFAULT_POWER_CAP_DEFAULT_UW = 250_000_000
 DEFAULT_POWER_CAP_UW = 250_000_000
+
+#: Realistic `gpu_od/fan_ctrl/fan_curve` text (RDNA3/4 OD fan-curve
+#: interface): up to 5 "N: <temp>C <pwm>%" point lines plus an OD_RANGE
+#: block. Modeled on the real kernel's amdgpu_pm.c format for this file.
+OD_FAN_CURVE_TEXT = """0: 30C 20%
+1: 50C 35%
+2: 65C 50%
+3: 80C 75%
+4: 90C 90%
+OD_RANGE:
+FAN_CURVE(hotspot temp): 0C 100C
+FAN_CURVE(fan speed): 0% 100%
+"""
+
+_OD_FAN_CURVE_POINT_RE = re.compile(r"^\s*(\d+):\s*(-?\d+)C\s+(-?\d+)%\s*$", re.IGNORECASE)
+_OD_FAN_CURVE_TEMP_RANGE_RE = re.compile(r"FAN_CURVE\(hotspot temp\):\s*(-?\d+)C\s+(-?\d+)C", re.IGNORECASE)
+_OD_FAN_CURVE_PWM_RANGE_RE = re.compile(r"FAN_CURVE\(fan speed\):\s*(-?\d+)%\s+(-?\d+)%", re.IGNORECASE)
+
 
 OD_CLK_VOLTAGE_TEXT = """OD_SCLK:
 0Mhz
@@ -92,6 +122,8 @@ def build_fake_sysfs(
     tmp_path: pathlib.Path,
     discrete_suspended: bool = False,
     include_igpu: bool = True,
+    include_od_fan_card: bool = False,
+    od_fan_suspended: bool = False,
 ) -> "AccessTrackingPath":
     """Build the fake sysfs tree and return its root (to pass as `sysfs_root`)."""
     sysfs_root = tmp_path / "sys"
@@ -104,6 +136,10 @@ def build_fake_sysfs(
     if include_igpu:
         igpu_dir = pci_devices / IGPU_PCI_ID
         _build_igpu(igpu_dir, sysfs_root)
+
+    if include_od_fan_card:
+        od_fan_dir = pci_devices / OD_FAN_PCI_ID
+        _build_od_fan_card(od_fan_dir, sysfs_root, suspended=od_fan_suspended)
 
     return AccessTrackingPath(str(sysfs_root))
 
@@ -185,6 +221,72 @@ def _build_igpu(device_dir: pathlib.Path, sysfs_root: pathlib.Path) -> None:
     # No pwm1: this iGPU exposes no fan control (shared with CPU cooling).
 
 
+def _build_od_fan_card(device_dir: pathlib.Path, sysfs_root: pathlib.Path, suspended: bool) -> None:
+    """RDNA4 card matching the real-hardware fact in the task card: hwmon
+    has pwm1/pwm1_min/pwm1_max/fan1_enable/fan1_target/fan1_input but NO
+    pwm1_enable, and the device exposes
+    gpu_od/fan_ctrl/{fan_curve, fan_minimum_pwm, fan_target_temperature,
+    fan_zero_rpm_enable, acoustic_limit_rpm_threshold,
+    acoustic_target_rpm_threshold}.
+    """
+    device_dir.mkdir(parents=True, exist_ok=True)
+    _write(device_dir / "vendor", DISCRETE_VENDOR + "\n")
+    _write(device_dir / "device", OD_FAN_DEVICE + "\n")
+    _write(device_dir / "class", OD_FAN_CLASS + "\n")
+    _write(device_dir / "subsystem_vendor", OD_FAN_SUBSYS_VENDOR + "\n")
+    _write(device_dir / "subsystem_device", OD_FAN_SUBSYS_DEVICE + "\n")
+    _write(device_dir / "product_name", "AMD Radeon AI PRO R9700\n")
+    _symlink_driver(device_dir, "amdgpu", sysfs_root)
+
+    _write(device_dir / "power" / "control", "auto\n")
+    _write(device_dir / "power" / "runtime_status", ("suspended" if suspended else "active") + "\n")
+    _write(device_dir / "power" / "runtime_suspended_time", "6789\n")
+    _write(device_dir / "power_state", "D3cold\n" if suspended else "D0\n")
+
+    _write(device_dir / "gpu_busy_percent", "22\n")
+    _write(device_dir / "mem_info_vram_used", str(2 * 1024 * 1024 * 1024) + "\n")
+    _write(device_dir / "mem_info_vram_total", str(32 * 1024 * 1024 * 1024) + "\n")
+    _write(device_dir / "pp_od_clk_voltage", OD_CLK_VOLTAGE_TEXT)
+    _write(device_dir / "pp_dpm_sclk", "0: 500Mhz\n1: 1200Mhz\n2: 2400Mhz *\n")
+    _write(device_dir / "pp_dpm_mclk", "0: 900Mhz\n1: 1400Mhz *\n")
+
+    # gpu_od/fan_ctrl/*: the RDNA3/4 OD fan-curve interface. Only
+    # `fan_curve` is parsed by the driver; the sibling files exist purely
+    # to match the real sysfs layout (existence checks while suspended
+    # must not be confused by them).
+    fan_ctrl_dir = device_dir / "gpu_od" / "fan_ctrl"
+    _write(fan_ctrl_dir / "fan_curve", OD_FAN_CURVE_TEXT)
+    _write(fan_ctrl_dir / "fan_minimum_pwm", "20\n")
+    _write(fan_ctrl_dir / "fan_target_temperature", "75\n")
+    _write(fan_ctrl_dir / "fan_zero_rpm_enable", "0\n")
+    _write(fan_ctrl_dir / "acoustic_limit_rpm_threshold", "2800\n")
+    _write(fan_ctrl_dir / "acoustic_target_rpm_threshold", "2400\n")
+
+    hwmon_dir = device_dir / "hwmon" / "hwmon2"
+    hwmon_dir.mkdir(parents=True, exist_ok=True)
+    _write(hwmon_dir / "temp1_input", "45000\n")
+    _write(hwmon_dir / "temp1_label", "edge\n")
+    _write(hwmon_dir / "temp2_input", "52000\n")
+    _write(hwmon_dir / "temp2_label", "junction\n")
+    _write(hwmon_dir / "temp3_input", "48000\n")
+    _write(hwmon_dir / "temp3_label", "mem\n")
+    _write(hwmon_dir / "power1_average", "180000000\n")
+    _write(hwmon_dir / "power1_cap", str(DEFAULT_POWER_CAP_UW) + "\n")
+    _write(hwmon_dir / "power1_cap_min", str(DEFAULT_POWER_CAP_MIN_UW) + "\n")
+    _write(hwmon_dir / "power1_cap_max", str(DEFAULT_POWER_CAP_MAX_UW) + "\n")
+    _write(hwmon_dir / "power1_cap_default", str(DEFAULT_POWER_CAP_DEFAULT_UW) + "\n")
+    _write(hwmon_dir / "fan1_input", "1900\n")
+    _write(hwmon_dir / "fan1_target", "1900\n")
+    _write(hwmon_dir / "fan1_enable", "1\n")
+    _write(hwmon_dir / "pwm1", "51\n")  # ~20% (matches the applied curve's first point)
+    _write(hwmon_dir / "pwm1_min", "0\n")
+    _write(hwmon_dir / "pwm1_max", "255\n")
+    # Deliberately NO pwm1_enable: the real-hardware fact this card models.
+    _write(hwmon_dir / "freq1_input", "2400000000\n")
+    _write(hwmon_dir / "freq2_input", "1400000000\n")
+    _write(hwmon_dir / "in0_input", "975\n")
+
+
 _RAW_LEGACY_SCLK_LINES_RE = re.compile(r"OD_SCLK:\s*\n((?:\d+:\s*-?\d+\s*Mhz\s*\n?)+)", re.IGNORECASE)
 
 
@@ -228,6 +330,7 @@ def _format_od_state(state: dict) -> str:
 
 _VO_CMD_RE = re.compile(r"^vo\s+(-?\d+)$")
 _S1_CMD_RE = re.compile(r"^s\s+1\s+(-?\d+)$")
+_FAN_CURVE_POINT_CMD_RE = re.compile(r"^(\d+)\s+(-?\d+)\s+(-?\d+)$")
 
 
 class AccessTrackingPath(type(pathlib.Path())):
@@ -273,10 +376,53 @@ class AccessTrackingPath(type(pathlib.Path())):
     def _is_od_clk_voltage(self) -> bool:
         return self.name == "pp_od_clk_voltage"
 
+    def _is_fan_curve(self) -> bool:
+        return self.name == "fan_curve" and self.parent.name == "fan_ctrl"
+
+    def _load_fan_curve_state(self) -> dict:
+        state_path = self._od_state_path()
+        if state_path.exists():
+            return json.loads(state_path.read_text())
+        raw = pathlib.Path(str(self)).read_text()
+        points = [
+            {"index": int(m.group(1)), "temp": int(m.group(2)), "pwm": int(m.group(3))}
+            for m in (_OD_FAN_CURVE_POINT_RE.match(line) for line in raw.splitlines())
+            if m
+        ]
+        temp_m = _OD_FAN_CURVE_TEMP_RANGE_RE.search(raw)
+        pwm_m = _OD_FAN_CURVE_PWM_RANGE_RE.search(raw)
+        state = {
+            "points": points,
+            "firmware_points": [dict(p) for p in points],
+            "temp_range": [int(temp_m.group(1)), int(temp_m.group(2))] if temp_m else None,
+            "pwm_range": [int(pwm_m.group(1)), int(pwm_m.group(2))] if pwm_m else None,
+            "pending": {},
+        }
+        self._od_state_path().write_text(json.dumps(state))
+        return state
+
+    def _save_fan_curve_state(self, state: dict) -> None:
+        self._od_state_path().write_text(json.dumps(state))
+
+    @staticmethod
+    def _format_fan_curve_state(state: dict) -> str:
+        lines = [f"{p['index']}: {p['temp']}C {p['pwm']}%" for p in state["points"]]
+        if state.get("temp_range") or state.get("pwm_range"):
+            lines.append("OD_RANGE:")
+            if state.get("temp_range"):
+                lo, hi = state["temp_range"]
+                lines.append(f"FAN_CURVE(hotspot temp): {lo}C {hi}C")
+            if state.get("pwm_range"):
+                lo, hi = state["pwm_range"]
+                lines.append(f"FAN_CURVE(fan speed): {lo}% {hi}%")
+        return "\n".join(lines) + "\n"
+
     def read_text(self, *args, **kwargs):
         self._record("read")
         if self._is_od_clk_voltage():
             return _format_od_state(self._load_od_state())
+        if self._is_fan_curve():
+            return self._format_fan_curve_state(self._load_fan_curve_state())
         return super().read_text(*args, **kwargs)
 
     def write_text(self, data, *args, **kwargs):
@@ -305,6 +451,36 @@ class AccessTrackingPath(type(pathlib.Path())):
                 # else: unknown command; real kernel would return -EINVAL,
                 # here we simply ignore it (no state change).
             self._save_od_state(state)
+            return len(data)
+        if self._is_fan_curve():
+            state = self._load_fan_curve_state()
+            cmd = data.strip()
+            if cmd == "c":
+                # The driver always rewrites the *entire* curve before
+                # committing (docs card body item 2: "write points ... then
+                # c"), so a commit replaces the full point set with
+                # whatever was staged since the last commit/reset.
+                if state["pending"]:
+                    state["points"] = sorted(
+                        (
+                            {"index": int(idx_str), "temp": pt["temp"], "pwm": pt["pwm"]}
+                            for idx_str, pt in state["pending"].items()
+                        ),
+                        key=lambda p: p["index"],
+                    )
+                state["pending"] = {}
+            elif cmd == "r":
+                # Reset to firmware defaults: discard pending edits and
+                # restore the original (pre-edit) point set.
+                state["points"] = [dict(p) for p in state["firmware_points"]]
+                state["pending"] = {}
+            else:
+                m = _FAN_CURVE_POINT_CMD_RE.match(cmd)
+                if m:
+                    idx, temp, pwm = int(m.group(1)), int(m.group(2)), int(m.group(3))
+                    state["pending"][str(idx)] = {"temp": temp, "pwm": pwm}
+                # else: unknown command, ignored (matches real kernel -EINVAL).
+            self._save_fan_curve_state(state)
             return len(data)
         return super().write_text(data, *args, **kwargs)
 
