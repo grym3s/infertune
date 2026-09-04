@@ -100,7 +100,6 @@ class ProfileManager(QWidget):
         self._auto_switch_rules: list[dict] = []
 
         self._build_ui()
-        self.refresh()
 
     # -- UI construction ---------------------------------------------------
 
@@ -173,6 +172,7 @@ class ProfileManager(QWidget):
             self.table.setItem(row, _NAME_COL, QTableWidgetItem(profile["name"]))
             self.table.setItem(row, _SOURCE_COL, QTableWidgetItem(profile["source"]))
             self.table.setItem(row, _DESC_COL, QTableWidgetItem(profile.get("description", "")))
+        self.status_label.setText("")
         self.profiles_changed.emit()
 
     def _on_error(self, message: str) -> None:
