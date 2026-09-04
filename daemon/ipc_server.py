@@ -27,6 +27,7 @@ from shared.protocol import (
     ERROR_LOCKED,
     ERROR_METHOD_NOT_FOUND,
     ERROR_UNAUTHORIZED,
+    ERROR_UNSUPPORTED,
     FramingError,
     JsonRpcError,
     METHOD_APPLY_PROFILE,
@@ -38,6 +39,7 @@ from shared.protocol import (
     METHOD_HELLO,
     METHOD_LIST_GPUS,
     METHOD_LIST_PROFILES,
+    METHOD_MOCK_LOAD,
     METHOD_RESET_DEFAULTS,
     METHOD_SAVE_PROFILE,
     METHOD_SET_AUTO_SWITCH,
@@ -154,6 +156,7 @@ class IpcServer:
             METHOD_SET_AUTO_SWITCH: self._h_set_auto_switch,
             METHOD_DAEMON_STATUS: self._h_daemon_status,
             METHOD_SHUTDOWN: self._h_shutdown,
+            METHOD_MOCK_LOAD: self._h_mock_load,
         }
 
     # -- lifecycle ---------------------------------------------------------
@@ -622,4 +625,17 @@ class IpcServer:
         # by construction the pipe owner (docs/PROTOCOL.md).
         if self._on_shutdown is not None:
             asyncio.create_task(self._on_shutdown())
+        return {"ok": True}
+
+    async def _h_mock_load(self, conn: Connection, params: dict) -> dict:
+        gpu = self._require_gpu(params)
+        pct = params.get("pct")
+        if pct is not None and (not isinstance(pct, (int, float)) or isinstance(pct, bool)):
+            raise JsonRpcError(ERROR_INVALID_PARAMS, "'pct' must be a number or null")
+        setter = getattr(self.driver, "set_test_load_override", None)
+        if setter is None:
+            raise JsonRpcError(
+                ERROR_UNSUPPORTED, f"mock_load is not supported by driver {self.driver.name!r}"
+            )
+        await self._call_driver(setter, gpu, float(pct) if pct is not None else None)
         return {"ok": True}

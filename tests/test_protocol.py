@@ -22,7 +22,7 @@ def test_all_documented_request_methods_present():
         "subscribe", "unsubscribe", "set_power_cap", "set_voltage_offset",
         "set_clock_offset", "set_fan_mode", "set_fan_curve", "apply_profile",
         "reset_defaults", "list_profiles", "save_profile", "delete_profile",
-        "set_auto_switch", "daemon_status", "shutdown",
+        "set_auto_switch", "daemon_status", "shutdown", "mock_load",
     }
     assert proto.REQUEST_METHODS == expected
     assert proto.METHOD_HELLO == "hello"
