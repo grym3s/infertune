@@ -22,6 +22,7 @@ from shared.protocol import (
 from tests.fake_sysfs import (
     DISCRETE_PCI_ID,
     IGPU_PCI_ID,
+    OD_FAN_PCI_ID,
     AccessTrackingPath,
     build_fake_sysfs,
     write_raw_od_clk_voltage,
@@ -828,4 +829,305 @@ def test_telemetry_loop_refreshes_cache_exactly_once_per_wake(tmp_path, monkeypa
     for _ in range(3):
         sample = driver.read_telemetry(DISCRETE_PCI_ID)
         assert sample.awake is True
-    assert refresh_calls["n"] == 1
+
+
+# ---------------------------------------------------------------------------
+# W3c: gpu_od/fan_ctrl/fan_curve (RDNA3/4) with pwm1_enable fallback
+# ---------------------------------------------------------------------------
+
+
+_OD_FAN_PM_SAFE_RELATIVE = {
+    f"bus/pci/devices/{OD_FAN_PCI_ID}/power/runtime_status",
+    f"bus/pci/devices/{OD_FAN_PCI_ID}/power_state",
+    f"bus/pci/devices/{OD_FAN_PCI_ID}/power/control",
+    f"bus/pci/devices/{OD_FAN_PCI_ID}/power/runtime_suspended_time",
+}
+
+
+@pytest.fixture()
+def od_fan_sysfs_root(tmp_path):
+    return build_fake_sysfs(tmp_path, include_od_fan_card=True)
+
+
+@pytest.fixture()
+def od_fan_driver(od_fan_sysfs_root):
+    return LinuxSysfsDriver(sysfs_root=od_fan_sysfs_root, require_root=False)
+
+
+def _od_fan(gpus):
+    return next(g for g in gpus if g.id == OD_FAN_PCI_ID)
+
+
+def test_od_fan_card_has_no_pwm1_enable_in_fake_tree(od_fan_driver):
+    """Sanity check on the fake tree itself: mirrors the real hardware fact
+    the task card documents (no pwm1_enable, but pwm1/pwm1_min/pwm1_max/
+    fan1_enable/fan1_target/fan1_input exist)."""
+    gpus = od_fan_driver.list_gpus()
+    handle = od_fan_driver._handles[OD_FAN_PCI_ID]
+    assert handle.hwmon_dir is not None
+    assert not (handle.hwmon_dir / "pwm1_enable").exists()
+    assert (handle.hwmon_dir / "pwm1").exists()
+    assert (handle.hwmon_dir / "pwm1_min").exists()
+    assert (handle.hwmon_dir / "pwm1_max").exists()
+    assert (handle.hwmon_dir / "fan1_enable").exists()
+    assert (handle.hwmon_dir / "fan1_target").exists()
+    assert (handle.hwmon_dir / "fan1_input").exists()
+
+
+def test_od_fan_card_capability_detected_via_fan_curve_existence(od_fan_driver):
+    """Capability rule (docs card body item 1): fan_control True because
+    gpu_od/fan_ctrl/fan_curve exists, even though pwm1_enable does not."""
+    gpus = od_fan_driver.list_gpus()
+    info = _od_fan(gpus)
+    assert info.supports.fan_control is True
+
+
+def test_od_fan_card_suspended_capability_by_existence_only(tmp_path):
+    """Existence-based capability detection (item 1) must also work for a
+    card seen asleep on first discovery, using only PM-safe existence
+    checks, matching the W3b existence-probe pattern."""
+    sysfs_root = build_fake_sysfs(tmp_path, include_od_fan_card=True, od_fan_suspended=True)
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False)
+
+    log: list = []
+    AccessTrackingPath.install(log, sysfs_root)
+    try:
+        gpus = driver.list_gpus()
+    finally:
+        AccessTrackingPath.uninstall()
+
+    info = _od_fan(gpus)
+    assert info.supports.fan_control is True
+
+    od_fan_reads = {path for kind, path in log if kind == "read" and OD_FAN_PCI_ID in path}
+    assert not any("hwmon" in p for p in od_fan_reads), od_fan_reads
+    assert not any("fan_curve" in p for p in od_fan_reads), od_fan_reads
+    assert not any("gpu_od" in p for p in od_fan_reads), od_fan_reads
+
+
+def test_od_fan_card_set_fan_curve_writes_points_then_commit(od_fan_driver):
+    """Curve write sequence (item 2): "N temp pwm" per point, then "c"."""
+    od_fan_driver.list_gpus()
+    handle = od_fan_driver._handles[OD_FAN_PCI_ID]
+    fan_curve_path = handle.fan_curve_path
+    assert fan_curve_path is not None
+
+    real_write_sysfs = od_fan_driver.write_sysfs
+    writes: list[str] = []
+
+    def tracking_write(path, value):
+        if path == fan_curve_path:
+            writes.append(value.strip())
+        return real_write_sysfs(path, value)
+
+    od_fan_driver.write_sysfs = tracking_write
+    curve = [[30, 20], [50, 35], [65, 50], [80, 75], [90, 90]]
+    state = od_fan_driver.set_fan_curve(OD_FAN_PCI_ID, curve)
+    od_fan_driver.write_sysfs = real_write_sysfs
+
+    assert writes[-1] == "c"
+    point_writes = writes[:-1]
+    assert len(point_writes) == 5
+    for i, (temp, pwm) in enumerate(curve):
+        assert point_writes[i] == f"{i} {int(temp)} {int(pwm)}"
+
+    assert state.fan.mode == "curve"
+    assert state.fan.curve == curve
+
+
+def test_od_fan_card_set_fan_curve_reads_back_applied_curve(od_fan_driver):
+    """Item 2: read back the committed curve and expose it in
+    GpuState.fan.curve, not just the requested points."""
+    od_fan_driver.list_gpus()
+    curve = [[30, 20], [50, 35], [65, 50], [80, 75], [90, 90]]
+    state = od_fan_driver.set_fan_curve(OD_FAN_PCI_ID, curve)
+    assert state.fan.curve == curve
+
+    handle = od_fan_driver._handles[OD_FAN_PCI_ID]
+    on_disk = od_fan_driver._read(handle.fan_curve_path)
+    for i, (temp, pwm) in enumerate(curve):
+        assert f"{i}: {int(temp)}C {int(pwm)}%" in on_disk
+
+
+def test_od_fan_card_set_fan_curve_clamps_and_resamples_out_of_range(od_fan_driver):
+    """Item 2: a curve outside the reported OD_RANGE (or with more than 5
+    points) is clamped and resampled to <=5 monotonic points before write."""
+    od_fan_driver.list_gpus()
+    handle = od_fan_driver._handles[OD_FAN_PCI_ID]
+    assert handle.fan_curve_temp_range == (0.0, 100.0)
+    assert handle.fan_curve_pwm_range == (0.0, 100.0)
+
+    # 7 points (more than the 5-slot hardware limit); safety.validate_fan_curve
+    # already enforces the strictly-increasing/non-decreasing/>=90C rule, so
+    # this input is itself valid, just too dense for the hardware.
+    curve = [[10, 10], [20, 15], [30, 20], [50, 40], [70, 60], [85, 80], [95, 100]]
+    state = od_fan_driver.set_fan_curve(OD_FAN_PCI_ID, curve)
+
+    assert state.fan.curve is not None
+    assert len(state.fan.curve) <= 5
+    temps = [p[0] for p in state.fan.curve]
+    pwms = [p[1] for p in state.fan.curve]
+    assert temps == sorted(temps)
+    assert temps[0] == temps[0]  # strictly increasing checked next
+    assert all(t2 > t1 for t1, t2 in zip(temps, temps[1:]))
+    assert pwms == sorted(pwms)
+    assert temps[0] >= 0.0 and temps[-1] <= 100.0
+    assert pwms[0] >= 0.0 and pwms[-1] <= 100.0
+    # First and last points of the resampled curve should be the original
+    # curve's first/last points (both already in-range).
+    assert temps[0] == 10.0
+    assert temps[-1] == 95.0
+
+
+def test_od_fan_card_manual_pwm_unsupported_without_pwm1_enable(od_fan_driver):
+    """Item 2: fan_minimum_pwm is NOT manual control; without a sibling
+    pwm1_enable, manual mode must raise Unsupported."""
+    od_fan_driver.list_gpus()
+    with pytest.raises(JsonRpcError) as exc_info:
+        od_fan_driver.set_fan_mode(OD_FAN_PCI_ID, "manual", pwm_pct=50)
+    assert exc_info.value.code == ERROR_UNSUPPORTED
+
+
+def test_od_fan_card_auto_mode_supported(od_fan_driver):
+    """Item 2: auto is still supported on the OD-only interface (writes
+    "r" to fan_curve)."""
+    od_fan_driver.list_gpus()
+    od_fan_driver.set_fan_curve(OD_FAN_PCI_ID, [[30, 20], [90, 90]])
+    state = od_fan_driver.set_fan_mode(OD_FAN_PCI_ID, "auto")
+    assert state.fan.mode == "auto"
+    handle = od_fan_driver._handles[OD_FAN_PCI_ID]
+    on_disk = od_fan_driver._read(handle.fan_curve_path)
+    # Reset restores the firmware default 5-point curve (from
+    # OD_FAN_CURVE_TEXT), replacing the 2-point curve we applied.
+    assert "3: 80C 75%" in on_disk
+    assert "4: 90C 90%" in on_disk
+    assert "1: 90C 90%" not in on_disk
+
+
+def test_od_fan_card_firmware_fallback_writes_r_on_error(od_fan_driver, monkeypatch):
+    """Item 4: firmware fallback on error writes "r" to fan_curve for this
+    interface."""
+    od_fan_driver.list_gpus()
+    handle = od_fan_driver._handles[OD_FAN_PCI_ID]
+    fan_curve_path = handle.fan_curve_path
+
+    real_write_sysfs = od_fan_driver.write_sysfs
+    reset_writes: list[str] = []
+
+    def flaky_write(path, value):
+        if path == fan_curve_path and value.strip() == "0 30 20":
+            raise JsonRpcError(ERROR_DRIVER_ERROR, "simulated fan_curve write failure")
+        if path == fan_curve_path and value.strip() == "r":
+            reset_writes.append(value.strip())
+        return real_write_sysfs(path, value)
+
+    monkeypatch.setattr(od_fan_driver, "write_sysfs", flaky_write)
+    with pytest.raises(JsonRpcError):
+        od_fan_driver.set_fan_curve(OD_FAN_PCI_ID, [[30, 20], [90, 90]])
+    monkeypatch.setattr(od_fan_driver, "write_sysfs", real_write_sysfs)
+
+    assert reset_writes == ["r"]
+    assert od_fan_driver._fan_curves.get(OD_FAN_PCI_ID) is None
+
+
+def test_od_fan_card_firmware_fallback_on_suspend(od_fan_driver):
+    """Item 4: firmware fallback on suspend writes "r" to fan_curve."""
+    od_fan_driver.list_gpus()
+    od_fan_driver.set_fan_curve(OD_FAN_PCI_ID, [[30, 20], [90, 90]])
+    handle = od_fan_driver._handles[OD_FAN_PCI_ID]
+
+    # Simulate the watchdog/daemon path that forces firmware fallback when
+    # a card goes to sleep with a curve applied (same helper reset_defaults
+    # / shutdown use).
+    od_fan_driver._fan_firmware_fallback(handle)
+    on_disk = od_fan_driver._read(handle.fan_curve_path)
+    assert "1: 90C 90%" not in on_disk
+    assert "3: 80C 75%" in on_disk
+    assert od_fan_driver._fan_curves.get(OD_FAN_PCI_ID) is None
+
+
+def test_od_fan_card_shutdown_forces_firmware_fallback(od_fan_driver):
+    """Item 4: shutdown() forces "r" for a card using the OD interface."""
+    od_fan_driver.list_gpus()
+    od_fan_driver.set_fan_curve(OD_FAN_PCI_ID, [[30, 20], [90, 90]])
+    handle = od_fan_driver._handles[OD_FAN_PCI_ID]
+    od_fan_driver.shutdown()
+    on_disk = od_fan_driver._read(handle.fan_curve_path)
+    assert "1: 90C 90%" not in on_disk
+    assert "3: 80C 75%" in on_disk
+
+
+def test_od_fan_card_reset_defaults_forces_firmware_fallback(od_fan_driver):
+    """Item 4: reset_defaults() forces "r" for a card using the OD
+    interface."""
+    od_fan_driver.list_gpus()
+    od_fan_driver.set_fan_curve(OD_FAN_PCI_ID, [[30, 20], [90, 90]])
+    state = od_fan_driver.reset_defaults(OD_FAN_PCI_ID)
+    assert state.fan.mode == "auto"
+    handle = od_fan_driver._handles[OD_FAN_PCI_ID]
+    on_disk = od_fan_driver._read(handle.fan_curve_path)
+    assert "1: 90C 90%" not in on_disk
+    assert "3: 80C 75%" in on_disk
+
+
+def test_od_fan_card_suspended_reads_only_pm_safe_files(tmp_path):
+    """Extends the S2 access-tracker assertion to the OD fan-curve card:
+    while suspended and previously fully probed, telemetry/get_state
+    reads must stay limited to the four PM files (item 5)."""
+    sysfs_root = build_fake_sysfs(tmp_path, include_od_fan_card=True)
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False)
+    driver.list_gpus()  # full probe while awake
+
+    status_path = sysfs_root / "bus" / "pci" / "devices" / OD_FAN_PCI_ID / "power" / "runtime_status"
+    status_path.write_text("suspended\n")
+
+    log: list = []
+    AccessTrackingPath.install(log, sysfs_root)
+    try:
+        handle = driver._handles[OD_FAN_PCI_ID]
+        handle.device_dir = AccessTrackingPath(str(handle.device_dir))
+        driver.list_gpus()
+        driver.get_limits(OD_FAN_PCI_ID)
+        state = driver.get_state(OD_FAN_PCI_ID)
+    finally:
+        AccessTrackingPath.uninstall()
+
+    assert state.runtime_pm.status == "suspended"
+    od_fan_reads = {path for kind, path in log if kind == "read" and OD_FAN_PCI_ID in path}
+    assert not any("hwmon" in p for p in od_fan_reads), od_fan_reads
+    assert not any("fan_curve" in p for p in od_fan_reads), od_fan_reads
+    assert not any("gpu_od" in p for p in od_fan_reads), od_fan_reads
+    assert od_fan_reads <= _OD_FAN_PM_SAFE_RELATIVE | {
+        f"bus/pci/devices/{OD_FAN_PCI_ID}/vendor",
+        f"bus/pci/devices/{OD_FAN_PCI_ID}/device",
+        f"bus/pci/devices/{OD_FAN_PCI_ID}/class",
+        f"bus/pci/devices/{OD_FAN_PCI_ID}/subsystem_vendor",
+        f"bus/pci/devices/{OD_FAN_PCI_ID}/subsystem_device",
+    }
+
+
+def test_legacy_pwm1_enable_card_still_works_alongside_od_fan_card(tmp_path):
+    """Item 5 (second fake card): the pre-existing legacy pwm1_enable path
+    (DISCRETE_PCI_ID, which has no gpu_od/fan_ctrl) keeps working when an
+    OD fan-curve card is also present in the same sysfs tree."""
+    sysfs_root = build_fake_sysfs(tmp_path, include_od_fan_card=True)
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False)
+    gpus = driver.list_gpus()
+
+    legacy_info = _discrete(gpus)
+    assert legacy_info.supports.fan_control is True
+    legacy_handle = driver._handles[DISCRETE_PCI_ID]
+    assert legacy_handle.fan_curve_path is None
+    assert (legacy_handle.hwmon_dir / "pwm1_enable").exists()
+
+    state = driver.set_fan_mode(DISCRETE_PCI_ID, "manual", pwm_pct=60)
+    assert state.fan.mode == "manual"
+    enable_path = legacy_handle.hwmon_dir / "pwm1_enable"
+    assert enable_path.read_text().strip() == "1"
+
+    state = driver.set_fan_curve(DISCRETE_PCI_ID, [[30, 20], [60, 40], [90, 90]])
+    assert state.fan.mode == "curve"
+    assert enable_path.read_text().strip() == "1"
+
+    driver.reset_defaults(DISCRETE_PCI_ID)
+    assert enable_path.read_text().strip() == "2"

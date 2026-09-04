@@ -17,6 +17,7 @@ Sysfs layout this module depends on (relative to a device directory such as
     product_name                        optional; falls back to a vendor table
     gpu_busy_percent, mem_info_vram_used
     pp_od_clk_voltage                   OD_SCLK / OD_VDDGFX_OFFSET / OD_RANGE
+    gpu_od/fan_ctrl/fan_curve           RDNA3/4 OD fan-curve interface (see below)
     hwmon/hwmonN/
         temp1_input, temp1_label ("edge")
         temp2_input, temp2_label ("junction")
@@ -31,7 +32,10 @@ Sysfs layout this module depends on (relative to a device directory such as
 Runtime PM (docs/SAFETY.md S2): the four files listed as "PM-safe" above are
 the *only* files this driver reads while `power/runtime_status` reports
 `suspended`. Everything else (hwmon, `gpu_busy_percent`, `mem_info_vram_used`,
-`pp_od_clk_voltage`) is read only when the device is not suspended.
+`pp_od_clk_voltage`, `gpu_od/fan_ctrl/fan_curve`) is read only when the
+device is not suspended; existence *checks* (`Path.exists()`/`stat()`, never
+`read_text()`) on those same files are PM-safe and used for best-effort
+capability detection on a card seen asleep before its first full probe.
 
 pp_od_clk_voltage sections this parser understands (RDNA3/4 offset mode):
 
@@ -48,6 +52,28 @@ pp_od_clk_voltage sections this parser understands (RDNA3/4 offset mode):
 form and does not support an offset -> clock offset is Unsupported. Absence
 of an `OD_RANGE` `SCLK_OFFSET` line likewise means clock offset is
 Unsupported, independent of the OD_SCLK form.
+
+`gpu_od/fan_ctrl/fan_curve` (RDNA3/4 OD fan-curve interface): some cards
+(observed: an RDNA4 R9700 under kernel 7.1.9) expose hwmon `pwm1`,
+`pwm1_min`, `pwm1_max`, `fan1_enable`, `fan1_target`, `fan1_input`, but no
+`pwm1_enable` at all, and instead control the fan curve through this file.
+It lists up to 5 points as "N: <temp>C <pwm>%" plus an OD_RANGE block
+
+    0: 30C 20%
+    1: 50C 35%
+    ...
+    OD_RANGE:
+    FAN_CURVE(hotspot temp): 0C 100C
+    FAN_CURVE(fan speed): 0% 100%
+
+Writing a curve is "N temp pwm" per point (plain integers, no C/% suffix)
+followed by "c" to commit; "r" resets to the firmware default curve. This
+driver treats `fan_curve`'s existence as `supports.fan_control = True` and
+prefers it over the legacy `pwm1_enable` path for curve/auto mode whenever
+present; `gpu_od/fan_ctrl/fan_minimum_pwm` is a firmware floor knob, not a
+manual-pwm control, so manual mode is Unsupported on a card that only has
+this interface (curve and auto still work) -- manual pwm requires a
+`pwm1_enable` sibling.
 """
 
 from __future__ import annotations
@@ -114,6 +140,14 @@ _OD_RANGE_LINE_RE = re.compile(r"^\s*([A-Z_]+):\s*(-?\d+)\s*Mhz\s+(-?\d+)\s*Mhz\
 _OD_RANGE_MV_LINE_RE = re.compile(r"^\s*([A-Z_]+):\s*(-?\d+)\s*mV\s+(-?\d+)\s*mV\s*$", re.IGNORECASE)
 _DPM_CURRENT_RE = re.compile(r"(-?\d+)\s*Mhz")
 
+#: `gpu_od/fan_ctrl/fan_curve` (RDNA3/4 OD fan-curve interface): up to 5
+#: point lines "N: <temp>C <pwm>%" plus an OD_RANGE block giving the valid
+#: temp/pwm ranges. Written by index: "N temp pwm" per point, then "c" to
+#: commit or "r" to reset to firmware defaults (see module docstring).
+_FAN_CURVE_POINT_RE = re.compile(r"^\s*(\d+):\s*(-?\d+)C\s+(-?\d+)%\s*$", re.IGNORECASE)
+_FAN_CURVE_TEMP_RANGE_RE = re.compile(r"FAN_CURVE\(hotspot temp\):\s*(-?\d+)C\s+(-?\d+)C", re.IGNORECASE)
+_FAN_CURVE_PWM_RANGE_RE = re.compile(r"FAN_CURVE\(fan speed\):\s*(-?\d+)%\s+(-?\d+)%", re.IGNORECASE)
+
 
 @dataclass
 class _OdInfo:
@@ -165,6 +199,22 @@ class _GpuHandle:
     last_clock_offset_mhz: int | None = None
     last_fan: FanState = field(default_factory=lambda: FanState(mode="auto", pwm_pct=None, curve=None))
     last_stock: bool = True
+
+    # -- gpu_od/fan_ctrl/fan_curve (RDNA3/4 OD fan-curve interface) --
+    #: Set only when `gpu_od/fan_ctrl/fan_curve` exists on this device; when
+    #: set, this interface is preferred over legacy pwm1_enable for curve
+    #: and auto modes (docs card body item 2). `None` when the card has no
+    #: OD fan-curve file at all (pure legacy pwm1/pwm1_enable card) or, on
+    #: a suspended-existence-only handle, until the next full probe.
+    fan_curve_path: pathlib.Path | None = None
+    #: (min, max) junction temp °C the OD_RANGE block reports for this
+    #: interface's curve points; `None` when not yet known (unprobed).
+    fan_curve_temp_range: tuple[float, float] | None = None
+    #: (min, max) pwm % the OD_RANGE block reports for this interface.
+    fan_curve_pwm_range: tuple[float, float] | None = None
+    #: Hardware point-count limit for `gpu_od/fan_ctrl/fan_curve` (real
+    #: RDNA3/4 parts expose 5 slots).
+    fan_curve_max_points: int = 5
 
 
 class LinuxSysfsDriver(BaseDriver):
@@ -306,7 +356,8 @@ class LinuxSysfsDriver(BaseDriver):
                 and (hwmon_dir / "power1_cap_max").exists()
             )
             supports_fan_control = bool(
-                hwmon_dir and (hwmon_dir / "pwm1").exists() and (hwmon_dir / "pwm1_enable").exists()
+                (hwmon_dir and (hwmon_dir / "pwm1").exists() and (hwmon_dir / "pwm1_enable").exists())
+                or (device_dir / "gpu_od" / "fan_ctrl" / "fan_curve").exists()
             )
             od_path = device_dir / "pp_od_clk_voltage"
             has_od = od_path.exists()
@@ -364,7 +415,21 @@ class LinuxSysfsDriver(BaseDriver):
         supports_voltage_offset = od_info is not None and od_info.vddgfx_offset_range is not None
         supports_clock_offset = od_info is not None and od_info.sclk_offset_range is not None and od_info.sclk_offset_mhz is not None
 
-        supports_fan_control = bool(hwmon_dir and (hwmon_dir / "pwm1").exists())
+        # RDNA3/4 OD fan-curve interface (docs card body item 1/2): a
+        # per-point hardware curve editable via `gpu_od/fan_ctrl/fan_curve`,
+        # present on cards (like the real R9700 this driver targets) that
+        # expose no `pwm1_enable` at all. Preferred over the legacy
+        # pwm1_enable+pwm1 manual/curve-loop path when both are present.
+        fan_curve_path = None
+        fan_curve_temp_range = None
+        fan_curve_pwm_range = None
+        od_fan_curve_path = device_dir / "gpu_od" / "fan_ctrl" / "fan_curve"
+        if od_fan_curve_path.exists():
+            fan_curve_path = od_fan_curve_path
+            fan_curve_temp_range, fan_curve_pwm_range = self._parse_fan_curve_ranges(self._read(od_fan_curve_path))
+
+        has_pwm1_enable = bool(hwmon_dir and (hwmon_dir / "pwm1").exists() and (hwmon_dir / "pwm1_enable").exists())
+        supports_fan_control = bool(fan_curve_path is not None or has_pwm1_enable)
 
         vram_mb = None
         vram_total_path = device_dir / "mem_info_vram_total"
@@ -396,6 +461,9 @@ class LinuxSysfsDriver(BaseDriver):
             last_power_cap_w=power_cap_range_w[2] if power_cap_range_w else None,
             last_voltage_offset_mv=int(od_info.vddgfx_offset_mv) if od_info and od_info.vddgfx_offset_mv is not None else (0 if supports_voltage_offset else None),
             last_clock_offset_mhz=int(od_info.sclk_offset_mhz) if od_info and od_info.sclk_offset_mhz is not None else None,
+            fan_curve_path=fan_curve_path,
+            fan_curve_temp_range=fan_curve_temp_range,
+            fan_curve_pwm_range=fan_curve_pwm_range,
         )
 
     def _find_hwmon_dir(self, device_dir: pathlib.Path) -> pathlib.Path | None:
@@ -448,6 +516,38 @@ class LinuxSysfsDriver(BaseDriver):
             if m:
                 info.sclk_offset_mhz = float(m.group(1))
         return info
+
+    def _parse_fan_curve_ranges(self, text: str) -> tuple[tuple[float, float] | None, tuple[float, float] | None]:
+        """Parse the OD_RANGE block of `gpu_od/fan_ctrl/fan_curve` for the
+        valid (temp_min, temp_max) and (pwm_min, pwm_max), e.g.::
+
+            FAN_CURVE(hotspot temp): 0C 100C
+            FAN_CURVE(fan speed): 0% 100%
+
+        Returns (None, None) if the ranges aren't present (e.g. a raw dump
+        with only point lines).
+        """
+        temp_range = None
+        pwm_range = None
+        m = _FAN_CURVE_TEMP_RANGE_RE.search(text)
+        if m:
+            temp_range = (float(m.group(1)), float(m.group(2)))
+        m2 = _FAN_CURVE_PWM_RANGE_RE.search(text)
+        if m2:
+            pwm_range = (float(m2.group(1)), float(m2.group(2)))
+        return temp_range, pwm_range
+
+    def _parse_fan_curve_points(self, text: str) -> list[list[float]]:
+        """Parse the current point list out of `gpu_od/fan_ctrl/fan_curve`
+        text, e.g. "0: 30C 20%\\n1: 60C 40%\\n...". Points come back sorted
+        by index, [temp_c, pwm_pct] pairs."""
+        points: list[tuple[int, float, float]] = []
+        for raw_line in text.splitlines():
+            m = _FAN_CURVE_POINT_RE.match(raw_line)
+            if m:
+                points.append((int(m.group(1)), float(m.group(2)), float(m.group(3))))
+        points.sort(key=lambda p: p[0])
+        return [[t, p] for _, t, p in points]
 
     def _handle_to_gpu_info(self, handle: _GpuHandle) -> GpuInfo:
         # docs/SAFETY.md S2: vram total is only ever read during a real
@@ -681,6 +781,8 @@ class LinuxSysfsDriver(BaseDriver):
         )
 
     def _read_fan_state(self, handle: _GpuHandle) -> FanState:
+        if handle.fan_curve_path is not None:
+            return self._read_fan_state_od(handle)
         if not handle.hwmon_dir or not (handle.hwmon_dir / "pwm1").exists():
             return FanState(mode="auto", pwm_pct=None, curve=None)
         raw = int(self._read(handle.hwmon_dir / "pwm1"))
@@ -691,6 +793,30 @@ class LinuxSysfsDriver(BaseDriver):
         if enable == "1" and curve is not None:
             return FanState(mode="curve", pwm_pct=pct, curve=[list(p) for p in curve])
         if enable == "1":
+            return FanState(mode="manual", pwm_pct=pct, curve=None)
+        return FanState(mode="auto", pwm_pct=pct, curve=None)
+
+    def _read_fan_state_od(self, handle: _GpuHandle) -> FanState:
+        """Fan state for a `gpu_od/fan_ctrl/fan_curve` card (docs card body
+        item 2): pwm_pct, when available, still comes from hwmon `pwm1`
+        (present on the real card even without `pwm1_enable`); the curve
+        itself is read back from the hardware file (docs/SAFETY.md S3),
+        not just echoed from what we last requested. Mode is "curve"
+        whenever we have applied a curve through this driver instance,
+        "manual" only if the card also exposes legacy `pwm1_enable`=1
+        (manual pwm on the OD-only interface is Unsupported on its own, so
+        that mode is only reachable via a legacy pwm1_enable sibling), and
+        "auto" otherwise.
+        """
+        pct = None
+        if handle.hwmon_dir and (handle.hwmon_dir / "pwm1").exists():
+            pct = round(int(self._read(handle.hwmon_dir / "pwm1")) / 255 * 100)
+        if self._fan_curves.get(handle.pci_id) is not None:
+            assert handle.fan_curve_path is not None
+            applied = self._parse_fan_curve_points(self._read(handle.fan_curve_path))
+            return FanState(mode="curve", pwm_pct=pct, curve=applied if applied else None)
+        enable_path = handle.hwmon_dir / "pwm1_enable" if handle.hwmon_dir else None
+        if enable_path is not None and enable_path.exists() and self._read(enable_path) == "1":
             return FanState(mode="manual", pwm_pct=pct, curve=None)
         return FanState(mode="auto", pwm_pct=pct, curve=None)
 
@@ -770,7 +896,14 @@ class LinuxSysfsDriver(BaseDriver):
 
         # Fan curve control loop: evaluate on every telemetry read while
         # awake (docs card body). Firmware fallback on any error.
-        if self._fan_curves.get(handle.pci_id) is not None and self._read_fan_state(handle).mode == "curve":
+        # docs card body: firmware fallback = pwm1_enable 2 on any error,
+        # on suspend, on shutdown, on reset_defaults. The evaluate-on-read
+        # daemon-side curve loop only applies to the legacy pwm1_enable
+        # interface; a card with `gpu_od/fan_ctrl/fan_curve` evaluates its
+        # committed curve autonomously in firmware/hardware, so no
+        # per-tick write is needed (or safe: writing pwm1 directly while
+        # the OD curve is committed would fight the firmware).
+        if self._fan_curves.get(handle.pci_id) is not None and handle.fan_curve_path is None and self._read_fan_state(handle).mode == "curve":
             try:
                 self._apply_fan_curve(handle, temp_c.junction if temp_c.junction is not None else temp_c.edge)
             except Exception:
@@ -961,7 +1094,7 @@ class LinuxSysfsDriver(BaseDriver):
         handle = self._get_handle(gpu)
         self._require_root()
         self._assert_awake_for_mutation(handle, wake)
-        if not handle.supports_fan_control or not handle.hwmon_dir:
+        if not handle.supports_fan_control:
             raise JsonRpcError(ERROR_UNSUPPORTED, f"GPU {gpu} does not support fan control")
 
         if mode == "auto":
@@ -970,12 +1103,28 @@ class LinuxSysfsDriver(BaseDriver):
         elif mode == "manual":
             if pwm_pct is None:
                 raise JsonRpcError(ERROR_DRIVER_ERROR, "set_fan_mode(mode='manual') requires pwm_pct")
+            # docs card body item 2: `fan_minimum_pwm` under gpu_od/fan_ctrl
+            # is NOT a manual-mode control; a genuine manual pwm write is
+            # only possible through legacy `pwm1_enable`. A card with the
+            # OD fan-curve interface and no `pwm1_enable` sibling cannot do
+            # manual pwm at all -> Unsupported (curve and auto still work).
+            has_pwm1_enable = bool(handle.hwmon_dir and (handle.hwmon_dir / "pwm1_enable").exists())
+            if handle.fan_curve_path is not None and not has_pwm1_enable:
+                raise JsonRpcError(
+                    ERROR_UNSUPPORTED,
+                    f"GPU {gpu} exposes only gpu_od/fan_ctrl/fan_curve for fan control; "
+                    "manual pwm is not supported on this interface (use curve or auto)",
+                )
+            if not handle.hwmon_dir:
+                raise JsonRpcError(ERROR_UNSUPPORTED, f"GPU {gpu} does not support fan control")
             self._fan_curves.pop(handle.pci_id, None)
             self._set_fan_manual(handle, pwm_pct)
         elif mode == "curve":
             curve = self._fan_curves.get(handle.pci_id)
             if curve is None:
                 raise JsonRpcError(ERROR_DRIVER_ERROR, f"GPU {gpu} has no fan curve configured; call set_fan_curve first")
+            if handle.fan_curve_path is not None:
+                return self._set_fan_curve_od(gpu, handle, curve)
             self._set_fan_manual_enable(handle)
             self._apply_fan_curve(handle, self._current_junction_temp(handle))
         else:
@@ -986,18 +1135,86 @@ class LinuxSysfsDriver(BaseDriver):
         handle = self._get_handle(gpu)
         self._require_root()
         self._assert_awake_for_mutation(handle, wake)
-        if not handle.supports_fan_control or not handle.hwmon_dir:
+        if not handle.supports_fan_control:
             raise JsonRpcError(ERROR_UNSUPPORTED, f"GPU {gpu} does not support fan control")
         if not points or len(points) < 2:
             raise JsonRpcError(ERROR_DRIVER_ERROR, "fan curve requires at least 2 points")
 
         curve = [[float(t), float(p)] for t, p in points]
+        if handle.fan_curve_path is not None:
+            return self._set_fan_curve_od(gpu, handle, curve)
+
+        if not handle.hwmon_dir:
+            raise JsonRpcError(ERROR_UNSUPPORTED, f"GPU {gpu} does not support fan control")
         try:
             self._set_fan_manual_enable(handle)
             self._fan_curves[handle.pci_id] = curve
             self._apply_fan_curve(handle, self._current_junction_temp(handle))
         except Exception as exc:
             self._fan_curves.pop(handle.pci_id, None)
+            self._fan_firmware_fallback(handle)
+            if isinstance(exc, JsonRpcError):
+                raise
+            raise JsonRpcError(ERROR_DRIVER_ERROR, f"failed to apply fan curve for {gpu}: {exc}") from exc
+        return self.get_state(gpu)
+
+    def _resample_curve_for_od(self, handle: _GpuHandle, curve: list[list[float]]) -> list[list[float]]:
+        """Clamp `curve` (already validated by `shared.safety.validate_fan_curve`)
+        into the OD_RANGE this card reported, then resample it to at most
+        `handle.fan_curve_max_points` points (docs card body item 2). The
+        result stays monotonic in both temp and pwm because the input is
+        already monotonic and clamping/resampling both preserve order.
+        """
+        clamped: list[list[float]] = []
+        temp_lo, temp_hi = handle.fan_curve_temp_range or (0.0, 110.0)
+        pwm_lo, pwm_hi = handle.fan_curve_pwm_range or (0.0, 100.0)
+        for temp, pwm in curve:
+            clamped.append([safety.clamp(temp, temp_lo, temp_hi), safety.clamp(pwm, pwm_lo, pwm_hi)])
+
+        # Clamping can collapse distinct temps to the same clamped value
+        # (e.g. two low-temp points both floored to temp_lo); merge those,
+        # keeping the higher pwm so the non-decreasing rule still holds.
+        deduped: list[list[float]] = []
+        for temp, pwm in clamped:
+            if deduped and deduped[-1][0] == temp:
+                deduped[-1][1] = max(deduped[-1][1], pwm)
+            else:
+                deduped.append([temp, pwm])
+
+        max_points = max(2, handle.fan_curve_max_points)
+        if len(deduped) <= max_points:
+            return deduped
+
+        # Evenly resample by index across the (already monotonic) curve,
+        # always keeping the first and last point.
+        last_idx = len(deduped) - 1
+        chosen_indices = sorted({round(i * last_idx / (max_points - 1)) for i in range(max_points)})
+        return [deduped[i] for i in chosen_indices]
+
+    def _write_fan_curve_od(self, handle: _GpuHandle, points: list[list[float]]) -> None:
+        """Write `points` to `gpu_od/fan_ctrl/fan_curve`: one "N temp pwm"
+        line per point (integer temp/pwm, kernel doesn't accept fractions
+        here) followed by "c" to commit (docs card body item 2)."""
+        assert handle.fan_curve_path is not None
+        for i, (temp, pwm) in enumerate(points):
+            self.write_sysfs(handle.fan_curve_path, f"{i} {int(round(temp))} {int(round(pwm))}\n")
+        self.write_sysfs(handle.fan_curve_path, "c\n")
+
+    def _set_fan_curve_od(self, gpu: str, handle: _GpuHandle, curve: list[list[float]]) -> GpuState:
+        assert handle.fan_curve_path is not None
+        resampled = self._resample_curve_for_od(handle, curve)
+        snapshot = self._fan_curves.get(handle.pci_id)
+        try:
+            self._write_fan_curve_od(handle, resampled)
+            readback = self._parse_fan_curve_points(self._read(handle.fan_curve_path))
+            if not readback:
+                raise JsonRpcError(ERROR_DRIVER_ERROR, f"fan_curve read-back empty after commit for {gpu}")
+            self._fan_curves[handle.pci_id] = readback
+        except Exception as exc:
+            if snapshot is not None:
+                self._fan_curves[handle.pci_id] = snapshot
+            else:
+                self._fan_curves.pop(handle.pci_id, None)
             self._fan_firmware_fallback(handle)
             if isinstance(exc, JsonRpcError):
                 raise
@@ -1031,9 +1248,18 @@ class LinuxSysfsDriver(BaseDriver):
         self._set_fan_manual(handle, pct)
 
     def _fan_firmware_fallback(self, handle: _GpuHandle) -> None:
-        """docs card body: firmware fallback = pwm1_enable 2 on any error,
-        on suspend, on shutdown, on reset_defaults."""
+        """docs card body: firmware fallback on any error, on suspend, on
+        shutdown, on reset_defaults. Prefers `gpu_od/fan_ctrl/fan_curve`'s
+        "r" (reset-to-firmware) command when that interface exists; falls
+        back to legacy `pwm1_enable` 2 otherwise, matching the interface
+        this handle actually uses.
+        """
         self._fan_curves.pop(handle.pci_id, None)
+        if handle.fan_curve_path is not None:
+            try:
+                self.write_sysfs(handle.fan_curve_path, "r\n")
+            except JsonRpcError:
+                pass
         if not handle.hwmon_dir:
             return
         enable_path = handle.hwmon_dir / "pwm1_enable"
