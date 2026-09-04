@@ -501,10 +501,25 @@ class IpcBridge(QObject):
         asyncio.run_coroutine_threadsafe(_do(), loop)
 
     def _on_invoke_result(self, callback: Callable[[Any], None], result: Any) -> None:
-        callback(result)
+        try:
+            callback(result)
+        except RuntimeError as exc:
+            # The receiving Qt object (a widget) can be destroyed between
+            # scheduling a request and its callback arriving — e.g. during
+            # app/window teardown while a request is still in flight. That
+            # is a benign race, not a bug in the request itself; swallow
+            # only the "already deleted" shiboken/PySide error shape.
+            if "already deleted" not in str(exc):
+                raise
+            log.debug("dropping call() result for a destroyed receiver: %s", exc)
 
     def _on_invoke_error(self, callback: Callable[[str], None], message: str) -> None:
-        callback(message)
+        try:
+            callback(message)
+        except RuntimeError as exc:
+            if "already deleted" not in str(exc):
+                raise
+            log.debug("dropping call() error for a destroyed receiver: %s", exc)
 
     @Slot(str, float)
     def subscribe(self, gpu: str, hz: float = 1.0) -> None:

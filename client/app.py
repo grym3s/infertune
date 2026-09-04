@@ -1,0 +1,136 @@
+"""RadeonTune GUI bootstrap: QApplication, dark theme, --mock/--socket/--gpu
+flags, high-DPI, IpcBridge + MainWindow wiring, and the disconnected-banner
+"launch tunerd" / "use mock mode" actions (docs/ARCHITECTURE.md "Runtime
+flow" step 1 and "Connection loss").
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import shutil
+import subprocess
+import sys
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QApplication
+
+from shared.protocol import resolve_endpoint
+
+from .ipc_client import IpcBridge
+from .ui.main_window import MainWindow
+
+log = logging.getLogger("client.app")
+
+STYLES_PATH = os.path.join(os.path.dirname(__file__), "ui", "styles.qss")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="radeontune", description="RadeonTune GUI client for tunerd.")
+    parser.add_argument("--mock", action="store_true", help="connect to the dev/--mock tunerd endpoint")
+    parser.add_argument("--socket", default=None, help="IPC endpoint path override")
+    parser.add_argument("--gpu", default=None, help="GPU id to select initially (defaults to the first GPU reported)")
+    return parser
+
+
+def load_stylesheet(path: str = STYLES_PATH) -> str:
+    """Read the dark theme stylesheet. Returns "" (no styling, never a
+    crash) if the file is missing so the app still runs from odd install
+    layouts; the shipped package always includes it."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        log.warning("could not read stylesheet %s; running unstyled", path)
+        return ""
+
+
+def _tunerd_launch_argv(mock: bool) -> list[str]:
+    """Build the argv used to launch tunerd as a subprocess, using this
+    same interpreter (docs/ARCHITECTURE.md: `.venv/bin/python -m daemon.tunerd`)."""
+    argv = [sys.executable, "-m", "daemon.tunerd"]
+    if mock:
+        argv.append("--mock")
+    return argv
+
+
+def _privileged_launch_argv(mock: bool) -> list[str] | None:
+    """Prefix a privilege-escalation tool in front of the tunerd launch
+    argv when one is available (docs/ARCHITECTURE.md: "pkexec/sudo -n if
+    available"). Returns None when neither is available so the caller can
+    fall back to --mock with a visible notice."""
+    base = _tunerd_launch_argv(mock)
+    pkexec = shutil.which("pkexec")
+    if pkexec:
+        return [pkexec] + base
+    sudo = shutil.which("sudo")
+    if sudo:
+        return [sudo, "-n"] + base
+    return None
+
+
+def launch_tunerd(*, mock: bool) -> tuple[bool, str]:
+    """Attempt to spawn tunerd. Tries pkexec/`sudo -n` for a privileged
+    (real-hardware) daemon first; if neither is available, falls back to
+    an unprivileged `--mock` launch and says so.
+
+    Returns (spawned, message) — `spawned` is True if a subprocess was
+    started (not a guarantee it stayed up; the GUI banner reconnect logic
+    handles that), `message` is shown to the user.
+    """
+    if not mock:
+        argv = _privileged_launch_argv(mock=False)
+        if argv is not None:
+            try:
+                subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                return True, f"launching tunerd via {argv[0]}..."
+            except OSError as exc:
+                log.warning("failed to launch tunerd via %s: %s", argv[0], exc)
+        # No privilege-escalation tool found (or it failed to spawn): fall
+        # back to --mock and say so, per docs/ARCHITECTURE.md.
+        try:
+            subprocess.Popen(
+                _tunerd_launch_argv(mock=True), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True
+            )
+            return True, "no pkexec/sudo available; launched tunerd --mock instead"
+        except OSError as exc:
+            return False, f"could not launch tunerd: {exc}"
+
+    try:
+        subprocess.Popen(
+            _tunerd_launch_argv(mock=True), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True
+        )
+        return True, "launching tunerd --mock..."
+    except OSError as exc:
+        return False, f"could not launch tunerd --mock: {exc}"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if hasattr(Qt, "AA_EnableHighDpiScaling"):
+        QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)  # type: ignore[attr-defined]
+    if hasattr(Qt, "AA_UseHighDpiPixmaps"):
+        QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)  # type: ignore[attr-defined]
+
+    app = QApplication(argv if argv is not None else sys.argv[:1])
+    app.setApplicationName("RadeonTune")
+    app.setOrganizationName("radeontune")
+    app.setStyleSheet(load_stylesheet())
+
+    endpoint = args.socket or resolve_endpoint(args.mock)
+    bridge = IpcBridge(endpoint)
+
+    window = MainWindow(bridge, initial_gpu=args.gpu, mock=args.mock, launch_tunerd_fn=launch_tunerd)
+    window.show()
+    bridge.start()
+
+    exit_code = app.exec()
+    bridge.close()
+    return exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
