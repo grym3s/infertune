@@ -103,6 +103,7 @@ def test_manager_loads_builtin_profiles(qtbot, connected_bridge, daemon_thread):
     gpu = daemon_thread.gpu_ids[0]
     manager = ProfileManager(connected_bridge, gpu)
     qtbot.addWidget(manager)
+    manager.refresh()
     _wait_profiles_loaded(qtbot, manager)
 
     names = {manager._profiles[i]["name"] for i in range(manager.table.rowCount())}
@@ -113,6 +114,7 @@ def test_apply_profile_reads_back_state(qtbot, connected_bridge, daemon_thread):
     gpu = daemon_thread.gpu_ids[0]
     manager = ProfileManager(connected_bridge, gpu)
     qtbot.addWidget(manager)
+    manager.refresh()
     _wait_profiles_loaded(qtbot, manager)
 
     eff_row = next(i for i in range(manager.table.rowCount()) if manager._profiles[i]["name"] == "Efficiency")
@@ -130,6 +132,7 @@ def test_save_apply_delete_round_trip(qtbot, connected_bridge, daemon_thread):
     gpu = daemon_thread.gpu_ids[0]
     manager = ProfileManager(connected_bridge, gpu)
     qtbot.addWidget(manager)
+    manager.refresh()
     _wait_profiles_loaded(qtbot, manager)
 
     profile = Profile(
@@ -174,6 +177,7 @@ def test_import_export_round_trip(qtbot, connected_bridge, daemon_thread, tmp_pa
     gpu = daemon_thread.gpu_ids[0]
     manager = ProfileManager(connected_bridge, gpu)
     qtbot.addWidget(manager)
+    manager.refresh()
     _wait_profiles_loaded(qtbot, manager)
 
     balanced_row = next(i for i in range(manager.table.rowCount()) if manager._profiles[i]["name"] == "Balanced")
@@ -198,6 +202,7 @@ def test_auto_switch_rules_round_trip(qtbot, connected_bridge, daemon_thread):
     gpu = daemon_thread.gpu_ids[0]
     manager = ProfileManager(connected_bridge, gpu)
     qtbot.addWidget(manager)
+    manager.refresh()
     _wait_profiles_loaded(qtbot, manager)
 
     manager.load_auto_switch_rules(
@@ -222,9 +227,43 @@ def test_delete_builtin_profile_is_refused(qtbot, connected_bridge, daemon_threa
     gpu = daemon_thread.gpu_ids[0]
     manager = ProfileManager(connected_bridge, gpu)
     qtbot.addWidget(manager)
+    manager.refresh()
     _wait_profiles_loaded(qtbot, manager)
 
     stock_row = next(i for i in range(manager.table.rowCount()) if manager._profiles[i]["name"] == "Stock")
     manager.table.selectRow(stock_row)
     manager._on_delete_clicked()
     assert "cannot delete the builtin profile" in manager.status_label.text()
+
+
+def test_no_refresh_before_bridge_connects(qtbot):
+    """Constructing the widget before the bridge is connected must not
+    call `refresh()` (that call belongs to `MainWindow._select_gpu` once
+    the bridge is actually connected) and must leave the status label
+    empty rather than showing a stale/premature connection error."""
+    bridge = IpcBridge("/nonexistent/tunerd.sock")
+    try:
+        manager = ProfileManager(bridge, "gpu0")
+        qtbot.addWidget(manager)
+
+        assert manager.status_label.text() == ""
+        assert manager.table.rowCount() == 0
+    finally:
+        bridge.close()
+
+
+def test_successful_load_clears_stale_error_label(qtbot, connected_bridge, daemon_thread):
+    """A prior error shown on the status label (e.g. from a failed call
+    before the bridge connected) must be cleared once `list_profiles`
+    succeeds, not left stuck reading 'error: ...'."""
+    gpu = daemon_thread.gpu_ids[0]
+    manager = ProfileManager(connected_bridge, gpu)
+    qtbot.addWidget(manager)
+
+    manager._on_error("not connected")
+    assert manager.status_label.text() == "error: not connected"
+
+    manager.refresh()
+    _wait_profiles_loaded(qtbot, manager)
+
+    assert manager.status_label.text() == ""
