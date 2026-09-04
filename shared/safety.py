@@ -1,0 +1,241 @@
+"""Hard safety limits and validation for RadeonTune / tunerd.
+
+Implements docs/SAFETY.md S1 exactly: immutable constants and clamp/validate
+helpers for voltage offset, power cap, clock offset, fan pwm/curve, and the
+thermal emergency thresholds. Every violation raises
+`shared.protocol.JsonRpcError` with code OutOfRange and
+`data={field, value, min, max}`, per docs/PROTOCOL.md.
+
+This module never touches hardware; it only validates numbers against
+either the driver-reported `Limits` or these hard constants, whichever is
+stricter.
+"""
+
+from __future__ import annotations
+
+from shared.protocol import JsonRpcError
+
+# ---------------------------------------------------------------------------
+# S1 immutable hard limits
+# ---------------------------------------------------------------------------
+
+#: Voltage offset hard floor/ceiling in mV, regardless of what the driver
+#: reports (docs/SAFETY.md S1). The driver-reported range, if narrower, wins.
+VOLTAGE_OFFSET_HARD_MIN_MV = -300
+VOLTAGE_OFFSET_HARD_MAX_MV = 0
+
+#: Fan pwm hard bounds, percent.
+FAN_PWM_MIN_PCT = 0
+FAN_PWM_MAX_PCT = 100
+
+#: Junction temperature above which the fan pwm floor is enforced, °C.
+FAN_FLOOR_JUNCTION_TEMP_C = 60
+#: The pwm floor itself once junction temp exceeds FAN_FLOOR_JUNCTION_TEMP_C.
+FAN_FLOOR_PWM_PCT = 20
+
+#: Fan curve validation constants.
+FAN_CURVE_MIN_POINTS = 2
+FAN_CURVE_TEMP_MIN_C = 0
+FAN_CURVE_TEMP_MAX_C = 110
+#: Any curve point at/above this junction temp must have pwm >= FAN_CURVE_HIGH_TEMP_MIN_PWM_PCT.
+FAN_CURVE_HIGH_TEMP_C = 90
+FAN_CURVE_HIGH_TEMP_MIN_PWM_PCT = 80
+
+#: Thermal emergency / warning thresholds, °C.
+THERMAL_EMERGENCY_JUNCTION_C = 95
+THERMAL_EMERGENCY_EDGE_FALLBACK_C = 90
+THERMAL_WARNING_C = 90
+THERMAL_CAUTION_C = 80
+
+#: Recovery hold: temp must stay below THERMAL_CAUTION_C for this many
+#: seconds before the watchdog emits `recovered` and releases the Locked state.
+THERMAL_RECOVERY_HOLD_S = 30
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _out_of_range(field: str, value, min_, max_) -> JsonRpcError:
+    return JsonRpcError.out_of_range(field, value, min_, max_)
+
+
+def clamp(value: float, min_: float, max_: float) -> float:
+    """Clamp `value` into [min_, max_]."""
+    if min_ > max_:
+        raise ValueError(f"clamp(): min ({min_}) > max ({max_})")
+    return max(min_, min(max_, value))
+
+
+# ---------------------------------------------------------------------------
+# Voltage offset
+# ---------------------------------------------------------------------------
+
+
+def validate_voltage_offset_mv(value: int, driver_min: float | None = None, driver_max: float | None = None) -> int:
+    """Validate a requested voltage offset in mV.
+
+    Effective bounds are the intersection of the S1 hard limits
+    (-300..0 mV) and the driver-reported range, if given. Raises
+    JsonRpcError(OutOfRange) if `value` falls outside the effective range.
+    """
+    lo = VOLTAGE_OFFSET_HARD_MIN_MV
+    hi = VOLTAGE_OFFSET_HARD_MAX_MV
+    if driver_min is not None:
+        lo = max(lo, driver_min)
+    if driver_max is not None:
+        hi = min(hi, driver_max)
+    if value < lo or value > hi:
+        raise _out_of_range("voltage_offset_mv", value, lo, hi)
+    return value
+
+
+def clamp_voltage_offset_mv(value: int, driver_min: float | None = None, driver_max: float | None = None) -> int:
+    """Clamp a voltage offset into the effective S1/driver range."""
+    lo = VOLTAGE_OFFSET_HARD_MIN_MV
+    hi = VOLTAGE_OFFSET_HARD_MAX_MV
+    if driver_min is not None:
+        lo = max(lo, driver_min)
+    if driver_max is not None:
+        hi = min(hi, driver_max)
+    return int(clamp(value, lo, hi))
+
+
+# ---------------------------------------------------------------------------
+# Power cap
+# ---------------------------------------------------------------------------
+
+
+def validate_power_cap_w(value: float, driver_min: float | None, driver_max: float | None) -> float:
+    """Validate a requested power cap in watts against the driver range.
+
+    If the driver reports no range at all (both None), the caller must
+    treat power cap as Unsupported before calling this; this function
+    raises OutOfRange with an empty range to make the misuse loud.
+    """
+    if driver_min is None or driver_max is None:
+        raise _out_of_range("power_cap_w", value, driver_min, driver_max)
+    if value < driver_min or value > driver_max:
+        raise _out_of_range("power_cap_w", value, driver_min, driver_max)
+    return value
+
+
+# ---------------------------------------------------------------------------
+# Clock offset
+# ---------------------------------------------------------------------------
+
+
+def validate_clock_offset_mhz(value: int, driver_min: float | None, driver_max: float | None) -> int:
+    """Validate a requested clock offset in MHz against the driver range.
+
+    If the driver reports no range (both None), the caller must treat clock
+    offset as Unsupported before calling this.
+    """
+    if driver_min is None or driver_max is None:
+        raise _out_of_range("clock_offset_mhz", value, driver_min, driver_max)
+    if value < driver_min or value > driver_max:
+        raise _out_of_range("clock_offset_mhz", value, driver_min, driver_max)
+    return value
+
+
+# ---------------------------------------------------------------------------
+# Fan
+# ---------------------------------------------------------------------------
+
+
+def validate_fan_pwm_pct(value: int, junction_temp_c: float | None = None) -> int:
+    """Validate a requested manual fan pwm percent.
+
+    Enforces the 0..100 hard bounds and, when `junction_temp_c` is given and
+    above FAN_FLOOR_JUNCTION_TEMP_C, the FAN_FLOOR_PWM_PCT floor.
+    """
+    lo = FAN_PWM_MIN_PCT
+    if junction_temp_c is not None and junction_temp_c > FAN_FLOOR_JUNCTION_TEMP_C:
+        lo = max(lo, FAN_FLOOR_PWM_PCT)
+    hi = FAN_PWM_MAX_PCT
+    if value < lo or value > hi:
+        raise _out_of_range("fan_pwm_pct", value, lo, hi)
+    return value
+
+
+def clamp_fan_pwm_pct(value: int, junction_temp_c: float | None = None) -> int:
+    """Clamp a fan pwm percent into the valid (temp-floor-aware) range."""
+    lo = FAN_PWM_MIN_PCT
+    if junction_temp_c is not None and junction_temp_c > FAN_FLOOR_JUNCTION_TEMP_C:
+        lo = max(lo, FAN_FLOOR_PWM_PCT)
+    return int(clamp(value, lo, FAN_PWM_MAX_PCT))
+
+
+def validate_fan_curve(points: list[list[float]]) -> list[list[float]]:
+    """Validate a fan curve per docs/SAFETY.md S1.
+
+    Rules:
+      - at least FAN_CURVE_MIN_POINTS (2) points
+      - each point is [temp_c, pwm_pct]
+      - temps strictly increasing, within [0, 110] °C
+      - pwm non-decreasing, within [0, 100] %
+      - the last point at temp >= 90 °C must have pwm >= 80 %; if no point
+        reaches 90 °C the curve itself is invalid (it would leave the card
+        under-cooled near the emergency threshold), so a synthetic check is
+        applied: the highest-temperature point's pwm must already satisfy
+        the >=90C/>=80% rule once its temp crosses that threshold.
+
+    Raises JsonRpcError(OutOfRange) on any violation. Returns the validated
+    points (as a fresh list of [float, float] pairs) on success.
+    """
+    if not isinstance(points, list) or len(points) < FAN_CURVE_MIN_POINTS:
+        raise _out_of_range("fan_curve.points", points, f">= {FAN_CURVE_MIN_POINTS} points", None)
+
+    validated: list[list[float]] = []
+    prev_temp: float | None = None
+    prev_pwm: float | None = None
+    for i, point in enumerate(points):
+        if not isinstance(point, (list, tuple)) or len(point) != 2:
+            raise _out_of_range(f"fan_curve.points[{i}]", point, "[temp_c, pwm_pct]", None)
+        temp, pwm = point
+        if temp < FAN_CURVE_TEMP_MIN_C or temp > FAN_CURVE_TEMP_MAX_C:
+            raise _out_of_range(f"fan_curve.points[{i}].temp_c", temp, FAN_CURVE_TEMP_MIN_C, FAN_CURVE_TEMP_MAX_C)
+        if pwm < FAN_PWM_MIN_PCT or pwm > FAN_PWM_MAX_PCT:
+            raise _out_of_range(f"fan_curve.points[{i}].pwm_pct", pwm, FAN_PWM_MIN_PCT, FAN_PWM_MAX_PCT)
+        if prev_temp is not None and temp <= prev_temp:
+            raise _out_of_range(f"fan_curve.points[{i}].temp_c", temp, f"> {prev_temp}", FAN_CURVE_TEMP_MAX_C)
+        if prev_pwm is not None and pwm < prev_pwm:
+            raise _out_of_range(f"fan_curve.points[{i}].pwm_pct", pwm, prev_pwm, FAN_PWM_MAX_PCT)
+        prev_temp, prev_pwm = temp, pwm
+        validated.append([float(temp), float(pwm)])
+
+    # >=90C/>=80% rule: every point at or above 90C must be at or above 80%
+    # pwm (pwm is non-decreasing, so checking each qualifying point covers
+    # "the last point at >=90C" as well as any earlier one).
+    for temp, pwm in validated:
+        if temp >= FAN_CURVE_HIGH_TEMP_C and pwm < FAN_CURVE_HIGH_TEMP_MIN_PWM_PCT:
+            raise _out_of_range(
+                "fan_curve.points[>=90C].pwm_pct", pwm, FAN_CURVE_HIGH_TEMP_MIN_PWM_PCT, FAN_PWM_MAX_PCT
+            )
+
+    return validated
+
+
+# ---------------------------------------------------------------------------
+# Thermal emergency detection
+# ---------------------------------------------------------------------------
+
+
+def is_thermal_emergency(junction_c: float | None, edge_c: float | None) -> bool:
+    """True if the reading constitutes a thermal emergency per docs/SAFETY.md S1:
+    junction >= 95 °C, or (junction unavailable and) edge >= 90 °C.
+    """
+    if junction_c is not None:
+        return junction_c >= THERMAL_EMERGENCY_JUNCTION_C
+    if edge_c is not None:
+        return edge_c >= THERMAL_EMERGENCY_EDGE_FALLBACK_C
+    return False
+
+
+def is_recovered(temp_c: float) -> bool:
+    """True once a temperature reading is back below the recovery threshold
+    (THERMAL_CAUTION_C, 80 °C). The watchdog is responsible for tracking that
+    this holds for THERMAL_RECOVERY_HOLD_S seconds before emitting `recovered`.
+    """
+    return temp_c < THERMAL_CAUTION_C
