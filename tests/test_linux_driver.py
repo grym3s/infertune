@@ -9,7 +9,16 @@ import pathlib
 import pytest
 
 from daemon.drivers.linux_sysfs import LinuxSysfsDriver
-from shared.protocol import ERROR_DRIVER_ERROR, ERROR_GPU_ASLEEP, ERROR_UNSUPPORTED, JsonRpcError
+from daemon.state import DaemonState
+from shared.protocol import (
+    ERROR_DRIVER_ERROR,
+    ERROR_GPU_ASLEEP,
+    ERROR_UNSUPPORTED,
+    LIMITS_SOURCE_CACHED,
+    LIMITS_SOURCE_LIVE,
+    LIMITS_SOURCE_UNKNOWN,
+    JsonRpcError,
+)
 from tests.fake_sysfs import (
     DISCRETE_PCI_ID,
     IGPU_PCI_ID,
@@ -529,3 +538,294 @@ def test_igpu_fan_control_unsupported(driver):
     with pytest.raises(JsonRpcError) as exc_info:
         driver.set_fan_mode(IGPU_PCI_ID, "manual", pwm_pct=50)
     assert exc_info.value.code == ERROR_UNSUPPORTED
+
+
+# ---------------------------------------------------------------------------
+# W3b: existence-based capabilities and cached limits while asleep
+# ---------------------------------------------------------------------------
+
+
+def test_never_probed_suspended_card_reports_capabilities_by_existence(tmp_path):
+    """A card that's asleep the very first time it's seen must still
+    report real supports.* from PM-safe existence checks, not all-False."""
+    sysfs_root = build_fake_sysfs(tmp_path, discrete_suspended=True)
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False)
+    gpus = driver.list_gpus()
+    d = _discrete(gpus)
+    assert d.supports.power_cap is True
+    assert d.supports.fan_control is True
+    # voltage/clock offset existence is a best-effort "file exists" signal
+    # since content can't be read while asleep; the fake sysfs OD file
+    # exists for the discrete card, so this should read True.
+    assert d.supports.voltage_offset is True
+    assert d.supports.clock_offset is True
+
+
+def test_never_probed_suspended_card_capability_check_touches_only_pm_safe_and_existence(tmp_path):
+    sysfs_root = build_fake_sysfs(tmp_path, discrete_suspended=True)
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False)
+
+    log: list = []
+    AccessTrackingPath.install(log, sysfs_root)
+    try:
+        driver.list_gpus()
+    finally:
+        AccessTrackingPath.uninstall()
+
+    # Identity fields (vendor/device/class/subsystem_*) are always
+    # PM-safe and read for every device on every list_gpus() call
+    # regardless of PM state -- what S2 actually forbids while suspended
+    # is hwmon/pp_*/gpu_busy_percent/mem_info_* *content* reads. Assert
+    # none of those appear for the suspended discrete card specifically
+    # (the capability-existence probe must use exists()/stat(), which the
+    # access tracker doesn't record at all, never read_text()).
+    discrete_reads = {path for kind, path in log if kind == "read" and DISCRETE_PCI_ID in path}
+    assert not any("hwmon" in p for p in discrete_reads), discrete_reads
+    assert not any("pp_od_clk_voltage" in p for p in discrete_reads), discrete_reads
+    assert not any("gpu_busy_percent" in p for p in discrete_reads), discrete_reads
+    assert not any("mem_info_vram" in p for p in discrete_reads), discrete_reads
+    assert discrete_reads <= _PM_SAFE_RELATIVE | {
+        f"bus/pci/devices/{DISCRETE_PCI_ID}/vendor",
+        f"bus/pci/devices/{DISCRETE_PCI_ID}/device",
+        f"bus/pci/devices/{DISCRETE_PCI_ID}/class",
+        f"bus/pci/devices/{DISCRETE_PCI_ID}/subsystem_vendor",
+        f"bus/pci/devices/{DISCRETE_PCI_ID}/subsystem_device",
+    }
+
+
+def test_never_probed_suspended_card_get_limits_is_unknown_with_nulls(tmp_path):
+    sysfs_root = build_fake_sysfs(tmp_path, discrete_suspended=True)
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False)
+    driver.list_gpus()
+
+    limits = driver.get_limits(DISCRETE_PCI_ID)
+    assert limits.source == LIMITS_SOURCE_UNKNOWN
+    assert limits.power_cap_w.min is None
+    assert limits.power_cap_w.max is None
+    assert limits.voltage_offset_mv.min is None
+    assert limits.voltage_offset_mv.max is None
+    # Never zeros (docs/SAFETY.md S1: a fabricated 0..0 range would look
+    # like a valid, clamp()-acceptable range instead of "unknown").
+    assert limits.power_cap_w.min != 0.0
+    assert limits.power_cap_w.max != 0.0
+
+
+def test_never_probed_suspended_card_get_state_has_null_fields_not_zeros(tmp_path):
+    sysfs_root = build_fake_sysfs(tmp_path, discrete_suspended=True)
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False)
+    driver.list_gpus()
+
+    state = driver.get_state(DISCRETE_PCI_ID)
+    assert state.power_cap_w is None
+    assert state.voltage_offset_mv is None
+    assert state.clock_offset_mhz is None
+
+
+def test_limits_cache_refreshed_on_first_awake_read_and_used_once_asleep(tmp_path):
+    sysfs_root = build_fake_sysfs(tmp_path, discrete_suspended=False)
+    state_dir = tmp_path / "state"
+    state = DaemonState(str(state_dir))
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False, state=state)
+    driver.list_gpus()
+
+    # First awake read: source is "live" and the cache file must now exist.
+    live_limits = driver.get_limits(DISCRETE_PCI_ID)
+    assert live_limits.source == LIMITS_SOURCE_LIVE
+    assert live_limits.power_cap_w.min == 100.0
+    identity = driver._gpu_identity(driver._handles[DISCRETE_PCI_ID])
+    assert state.limits_cache.has(identity)
+
+    # Put the card to sleep (new driver instance, simulating a fresh
+    # process that has never itself probed this card while awake) --
+    # get_limits must now answer from the persisted cache, not nulls.
+    status_path = sysfs_root / "bus" / "pci" / "devices" / DISCRETE_PCI_ID / "power" / "runtime_status"
+    status_path.write_text("suspended\n")
+    fresh_driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False, state=state)
+    fresh_driver.list_gpus()
+    cached_limits = fresh_driver.get_limits(DISCRETE_PCI_ID)
+    assert cached_limits.source == LIMITS_SOURCE_CACHED
+    assert cached_limits.power_cap_w.min == 100.0
+    assert cached_limits.power_cap_w.max == 300.0
+    assert cached_limits.voltage_offset_mv.min == -300.0
+
+
+def test_limits_cache_refresh_happens_on_telemetry_read_too(tmp_path):
+    sysfs_root = build_fake_sysfs(tmp_path, discrete_suspended=False)
+    state = DaemonState(str(tmp_path / "state"))
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False, state=state)
+    driver.list_gpus()
+
+    identity = driver._gpu_identity(driver._handles[DISCRETE_PCI_ID])
+    assert not state.limits_cache.has(identity)
+    driver.read_telemetry(DISCRETE_PCI_ID)
+    assert state.limits_cache.has(identity)
+
+
+def test_cache_refresh_on_real_wake_from_existence_only_handle(tmp_path):
+    """A card asleep on first discovery (existence-only handle) that then
+    wakes must get one real full probe and a cache refresh on the next
+    awake telemetry read (comment thread item (b): fully_probed stays
+    False forever otherwise)."""
+    sysfs_root = build_fake_sysfs(tmp_path, discrete_suspended=True)
+    state = DaemonState(str(tmp_path / "state"))
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False, state=state)
+    driver.list_gpus()
+    assert driver._handles[DISCRETE_PCI_ID].fully_probed is False
+
+    status_path = sysfs_root / "bus" / "pci" / "devices" / DISCRETE_PCI_ID / "power" / "runtime_status"
+    status_path.write_text("active\n")
+
+    driver.read_telemetry(DISCRETE_PCI_ID)
+    assert driver._handles[DISCRETE_PCI_ID].fully_probed is True
+    identity = driver._gpu_identity(driver._handles[DISCRETE_PCI_ID])
+    assert state.limits_cache.has(identity)
+    limits = driver.get_limits(DISCRETE_PCI_ID)
+    assert limits.source == LIMITS_SOURCE_LIVE
+    assert limits.power_cap_w.min == 100.0
+
+
+def test_get_state_asleep_falls_back_to_daemon_persisted_last_applied(tmp_path):
+    """A freshly-started driver that has never itself observed the card
+    awake must still answer get_state from the daemon's persisted
+    last-applied GpuState (docs/SAFETY.md S4), not fabricated zeros."""
+    sysfs_root = build_fake_sysfs(tmp_path, discrete_suspended=False)
+    state = DaemonState(str(tmp_path / "state"))
+    warm_driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False, state=state)
+    warm_driver.list_gpus()
+    applied = warm_driver.set_power_cap(DISCRETE_PCI_ID, 220.0)
+    state.record_applied(applied)
+
+    status_path = sysfs_root / "bus" / "pci" / "devices" / DISCRETE_PCI_ID / "power" / "runtime_status"
+    status_path.write_text("suspended\n")
+
+    fresh_driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False, state=state)
+    fresh_driver.list_gpus()
+    fresh_state = fresh_driver.get_state(DISCRETE_PCI_ID)
+    assert fresh_state.power_cap_w == 220.0
+    assert fresh_state.voltage_offset_mv == applied.voltage_offset_mv
+
+
+def test_mutation_on_suspended_gpu_with_wake_true_validates_against_cache_and_writes(tmp_path):
+    sysfs_root = build_fake_sysfs(tmp_path, discrete_suspended=False)
+    state = DaemonState(str(tmp_path / "state"))
+    warm_driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False, state=state)
+    warm_driver.list_gpus()
+    warm_driver.get_limits(DISCRETE_PCI_ID)  # populate the cache while awake
+
+    status_path = sysfs_root / "bus" / "pci" / "devices" / DISCRETE_PCI_ID / "power" / "runtime_status"
+    status_path.write_text("suspended\n")
+
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False, state=state)
+    driver.list_gpus()
+
+    # Without wake=True: GpuAsleep.
+    with pytest.raises(JsonRpcError) as exc_info:
+        driver.set_power_cap(DISCRETE_PCI_ID, 220.0)
+    assert exc_info.value.code == ERROR_GPU_ASLEEP
+
+    # Out-of-cached-range with wake=True: rejected before any write.
+    with pytest.raises(JsonRpcError):
+        driver.set_power_cap(DISCRETE_PCI_ID, 5000.0, wake=True)
+
+    # In-range with wake=True: the write proceeds (a sysfs write wakes the
+    # real card; the fake sysfs just lets the write land regardless of the
+    # "suspended" marker, matching real amdgpu behaviour).
+    result = driver.set_power_cap(DISCRETE_PCI_ID, 220.0, wake=True)
+    assert result.power_cap_w == 220.0
+
+
+def test_mutation_voltage_offset_asleep_wake_true_validates_and_writes(tmp_path):
+    sysfs_root = build_fake_sysfs(tmp_path, discrete_suspended=False)
+    state = DaemonState(str(tmp_path / "state"))
+    warm_driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False, state=state)
+    warm_driver.list_gpus()
+    warm_driver.get_limits(DISCRETE_PCI_ID)
+
+    status_path = sysfs_root / "bus" / "pci" / "devices" / DISCRETE_PCI_ID / "power" / "runtime_status"
+    status_path.write_text("suspended\n")
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False, state=state)
+    driver.list_gpus()
+
+    with pytest.raises(JsonRpcError) as exc_info:
+        driver.set_voltage_offset(DISCRETE_PCI_ID, -80)
+    assert exc_info.value.code == ERROR_GPU_ASLEEP
+
+    with pytest.raises(JsonRpcError):
+        driver.set_voltage_offset(DISCRETE_PCI_ID, -5000, wake=True)
+
+    result = driver.set_voltage_offset(DISCRETE_PCI_ID, -80, wake=True)
+    assert result.voltage_offset_mv == -80
+
+
+def test_no_content_reads_outside_pm_safe_files_while_suspended_full_cycle(tmp_path):
+    """Extends the access-tracker assertion across discovery + get_limits +
+    get_state while the card is suspended and has a prior full probe."""
+    sysfs_root = build_fake_sysfs(tmp_path, discrete_suspended=False)
+    state = DaemonState(str(tmp_path / "state"))
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False, state=state)
+    driver.list_gpus()  # full probe while awake
+
+    status_path = sysfs_root / "bus" / "pci" / "devices" / DISCRETE_PCI_ID / "power" / "runtime_status"
+    status_path.write_text("suspended\n")
+
+    log: list = []
+    AccessTrackingPath.install(log, sysfs_root)
+    try:
+        handle = driver._handles[DISCRETE_PCI_ID]
+        handle.device_dir = AccessTrackingPath(str(handle.device_dir))
+        driver.list_gpus()
+        driver.get_limits(DISCRETE_PCI_ID)
+        driver.get_state(DISCRETE_PCI_ID)
+    finally:
+        AccessTrackingPath.uninstall()
+
+    # Only the discrete card's handle was swapped for a tracking Path, so
+    # only its reads are meaningfully recorded; the assertion that matters
+    # is that no hwmon/pp_*/gpu_busy/mem_info content was read for it.
+    discrete_reads = {path for kind, path in log if kind == "read" and DISCRETE_PCI_ID in path}
+    assert not any("hwmon" in p for p in discrete_reads), discrete_reads
+    assert not any("pp_od_clk_voltage" in p for p in discrete_reads), discrete_reads
+    assert not any("gpu_busy_percent" in p for p in discrete_reads), discrete_reads
+    assert not any("mem_info_vram" in p for p in discrete_reads), discrete_reads
+    assert discrete_reads <= _PM_SAFE_RELATIVE | {
+        f"bus/pci/devices/{DISCRETE_PCI_ID}/vendor",
+        f"bus/pci/devices/{DISCRETE_PCI_ID}/device",
+        f"bus/pci/devices/{DISCRETE_PCI_ID}/class",
+        f"bus/pci/devices/{DISCRETE_PCI_ID}/subsystem_vendor",
+        f"bus/pci/devices/{DISCRETE_PCI_ID}/subsystem_device",
+    }
+
+
+def test_telemetry_loop_refreshes_cache_exactly_once_per_wake(tmp_path, monkeypatch):
+    """Simulates the daemon's per-GPU telemetry poll loop
+    (daemon/ipc_server.py _telemetry_loop calls driver.read_telemetry on
+    every tick): the Limits cache refresh must fire exactly once the first
+    time a wake is observed, not on every subsequent awake tick."""
+    sysfs_root = build_fake_sysfs(tmp_path, discrete_suspended=True)
+    state = DaemonState(str(tmp_path / "state"))
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False, state=state)
+    driver.list_gpus()
+
+    refresh_calls = {"n": 0}
+    real_refresh = driver._refresh_limits_cache
+
+    def counting_refresh(handle):
+        refresh_calls["n"] += 1
+        return real_refresh(handle)
+
+    monkeypatch.setattr(driver, "_refresh_limits_cache", counting_refresh)
+
+    # Still asleep: several telemetry polls, no refresh at all.
+    for _ in range(3):
+        sample = driver.read_telemetry(DISCRETE_PCI_ID)
+        assert sample.awake is False
+    assert refresh_calls["n"] == 0
+
+    # Wake up; the daemon's poll loop keeps calling read_telemetry every
+    # tick (simulated here by calling it multiple times in a row).
+    status_path = sysfs_root / "bus" / "pci" / "devices" / DISCRETE_PCI_ID / "power" / "runtime_status"
+    status_path.write_text("active\n")
+    for _ in range(3):
+        sample = driver.read_telemetry(DISCRETE_PCI_ID)
+        assert sample.awake is True
+    assert refresh_calls["n"] == 1
