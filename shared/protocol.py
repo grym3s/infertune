@@ -1,0 +1,832 @@
+"""JSON-RPC 2.0 protocol contract between tunerd and RadeonTune.
+
+Single source of truth: method name constants, the data models exchanged
+over the wire (dataclasses with to_dict()/from_dict()), the JSON-RPC error
+codes, newline-delimited framing (encode()/decode()), request/response/
+notification helpers, and endpoint resolution for Linux and Windows.
+
+See docs/PROTOCOL.md for the frozen wire contract this module implements.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+import platform as _platform
+import sys
+import tempfile
+from typing import Any
+
+# ---------------------------------------------------------------------------
+# Framing
+# ---------------------------------------------------------------------------
+
+#: Hard cap on a single JSON-RPC line, in bytes. Anything larger is a
+#: framing error and the connection must be dropped.
+MAX_MESSAGE_BYTES = 1024 * 1024  # 1 MiB
+
+
+class FramingError(ValueError):
+    """Raised by decode()/encode() when a message violates the wire framing."""
+
+
+def encode(msg: dict[str, Any]) -> bytes:
+    """Serialize a JSON-RPC message dict to a single newline-terminated UTF-8 line.
+
+    Raises FramingError if the encoded message (including the trailing
+    newline) would exceed MAX_MESSAGE_BYTES.
+    """
+    body = json.dumps(msg, separators=(",", ":"), allow_nan=False)
+    data = body.encode("utf-8") + b"\n"
+    if len(data) > MAX_MESSAGE_BYTES:
+        raise FramingError(
+            f"encoded message is {len(data)} bytes, exceeds cap of {MAX_MESSAGE_BYTES}"
+        )
+    return data
+
+
+def decode(line: bytes | str) -> dict[str, Any]:
+    """Parse one newline-delimited JSON-RPC line into a dict.
+
+    `line` may or may not include the trailing newline and may be bytes or
+    str. Raises FramingError if the line exceeds MAX_MESSAGE_BYTES, is not
+    valid UTF-8, is not valid JSON, or does not decode to a JSON object.
+    """
+    if isinstance(line, str):
+        raw = line.encode("utf-8")
+    else:
+        raw = line
+    stripped = raw.rstrip(b"\n")
+    # Measure against the cap using the framed size (payload + one newline),
+    # matching encode()'s accounting regardless of how many trailing
+    # newlines the caller happened to pass in.
+    if len(stripped) + 1 > MAX_MESSAGE_BYTES:
+        raise FramingError(
+            f"line is {len(stripped) + 1} bytes, exceeds cap of {MAX_MESSAGE_BYTES}"
+        )
+    try:
+        text = stripped.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise FramingError(f"line is not valid UTF-8: {exc}") from exc
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise FramingError(f"line is not valid JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise FramingError(f"decoded JSON must be an object, got {type(parsed).__name__}")
+    return parsed
+
+
+# ---------------------------------------------------------------------------
+# Method name constants (client -> daemon requests)
+# ---------------------------------------------------------------------------
+
+METHOD_HELLO = "hello"
+METHOD_LIST_GPUS = "list_gpus"
+METHOD_GET_LIMITS = "get_limits"
+METHOD_GET_STATE = "get_state"
+METHOD_GET_TELEMETRY = "get_telemetry"
+METHOD_SUBSCRIBE = "subscribe"
+METHOD_UNSUBSCRIBE = "unsubscribe"
+METHOD_SET_POWER_CAP = "set_power_cap"
+METHOD_SET_VOLTAGE_OFFSET = "set_voltage_offset"
+METHOD_SET_CLOCK_OFFSET = "set_clock_offset"
+METHOD_SET_FAN_MODE = "set_fan_mode"
+METHOD_SET_FAN_CURVE = "set_fan_curve"
+METHOD_APPLY_PROFILE = "apply_profile"
+METHOD_RESET_DEFAULTS = "reset_defaults"
+METHOD_LIST_PROFILES = "list_profiles"
+METHOD_SAVE_PROFILE = "save_profile"
+METHOD_DELETE_PROFILE = "delete_profile"
+METHOD_SET_AUTO_SWITCH = "set_auto_switch"
+METHOD_DAEMON_STATUS = "daemon_status"
+METHOD_SHUTDOWN = "shutdown"
+
+#: All request methods client -> daemon.
+REQUEST_METHODS = frozenset(
+    {
+        METHOD_HELLO,
+        METHOD_LIST_GPUS,
+        METHOD_GET_LIMITS,
+        METHOD_GET_STATE,
+        METHOD_GET_TELEMETRY,
+        METHOD_SUBSCRIBE,
+        METHOD_UNSUBSCRIBE,
+        METHOD_SET_POWER_CAP,
+        METHOD_SET_VOLTAGE_OFFSET,
+        METHOD_SET_CLOCK_OFFSET,
+        METHOD_SET_FAN_MODE,
+        METHOD_SET_FAN_CURVE,
+        METHOD_APPLY_PROFILE,
+        METHOD_RESET_DEFAULTS,
+        METHOD_LIST_PROFILES,
+        METHOD_SAVE_PROFILE,
+        METHOD_DELETE_PROFILE,
+        METHOD_SET_AUTO_SWITCH,
+        METHOD_DAEMON_STATUS,
+        METHOD_SHUTDOWN,
+    }
+)
+
+# ---------------------------------------------------------------------------
+# Method name constants (daemon -> client notifications, no id)
+# ---------------------------------------------------------------------------
+
+NOTIFY_TELEMETRY = "telemetry"
+NOTIFY_STATE_CHANGED = "state_changed"
+NOTIFY_WATCHDOG = "watchdog"
+NOTIFY_DAEMON_LOG = "daemon_log"
+
+#: All notification methods daemon -> client.
+NOTIFICATION_METHODS = frozenset(
+    {
+        NOTIFY_TELEMETRY,
+        NOTIFY_STATE_CHANGED,
+        NOTIFY_WATCHDOG,
+        NOTIFY_DAEMON_LOG,
+    }
+)
+
+#: Watchdog notification `event` values.
+WATCHDOG_EVENT_THERMAL_EMERGENCY = "thermal_emergency"
+WATCHDOG_EVENT_DRIVER_RESET = "driver_reset"
+WATCHDOG_EVENT_RECOVERED = "recovered"
+
+# ---------------------------------------------------------------------------
+# JSON-RPC error codes (docs/PROTOCOL.md "Errors" table)
+# ---------------------------------------------------------------------------
+
+ERROR_METHOD_NOT_FOUND = -32601
+ERROR_INVALID_PARAMS = -32602
+ERROR_GPU_NOT_FOUND = 1001
+ERROR_OUT_OF_RANGE = 1002
+ERROR_UNSUPPORTED = 1003
+ERROR_DRIVER_ERROR = 1004
+ERROR_GPU_ASLEEP = 1005
+ERROR_LOCKED = 1006
+ERROR_UNAUTHORIZED = 1007
+
+#: code -> canonical name, from the docs/PROTOCOL.md error table.
+ERROR_NAMES: dict[int, str] = {
+    ERROR_METHOD_NOT_FOUND: "MethodNotFound",
+    ERROR_INVALID_PARAMS: "InvalidParams",
+    ERROR_GPU_NOT_FOUND: "GpuNotFound",
+    ERROR_OUT_OF_RANGE: "OutOfRange",
+    ERROR_UNSUPPORTED: "Unsupported",
+    ERROR_DRIVER_ERROR: "DriverError",
+    ERROR_GPU_ASLEEP: "GpuAsleep",
+    ERROR_LOCKED: "Locked",
+    ERROR_UNAUTHORIZED: "Unauthorized",
+}
+
+
+class JsonRpcError(Exception):
+    """A JSON-RPC error, carrying a numeric `code`, human `message`, and
+    optional structured `data` (e.g. {field, value, min, max} for
+    OutOfRange). Raised by the daemon, caught at the IPC boundary and
+    turned into a JSON-RPC error response via make_error(); raised again
+    on the client side after decoding an error response.
+    """
+
+    def __init__(self, code: int, message: str, data: Any = None):
+        self.code = code
+        self.message = message
+        self.data = data
+        super().__init__(f"[{code}] {message}")
+
+    @property
+    def name(self) -> str:
+        return ERROR_NAMES.get(self.code, "Unknown")
+
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {"code": self.code, "message": self.message}
+        if self.data is not None:
+            d["data"] = self.data
+        return d
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "JsonRpcError":
+        return cls(code=d["code"], message=d["message"], data=d.get("data"))
+
+    @classmethod
+    def out_of_range(cls, field: str, value: Any, min: Any, max: Any) -> "JsonRpcError":
+        """Build the standard OutOfRange error with the documented data shape."""
+        return cls(
+            ERROR_OUT_OF_RANGE,
+            f"{field}={value!r} is out of range [{min!r}, {max!r}]",
+            {"field": field, "value": value, "min": min, "max": max},
+        )
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, JsonRpcError):
+            return NotImplemented
+        return (self.code, self.message, self.data) == (other.code, other.message, other.data)
+
+
+# ---------------------------------------------------------------------------
+# Dataclass models
+# ---------------------------------------------------------------------------
+
+
+def _require_type(name: str, value: Any, types: type | tuple[type, ...]) -> None:
+    if not isinstance(value, types):
+        raise TypeError(f"{name} must be {types}, got {type(value).__name__}")
+
+
+def _require_keys(d: dict[str, Any], keys: tuple[str, ...], cls_name: str) -> None:
+    if not isinstance(d, dict):
+        raise TypeError(f"{cls_name}.from_dict() expects a dict, got {type(d).__name__}")
+    missing = [k for k in keys if k not in d]
+    if missing:
+        raise ValueError(f"{cls_name}.from_dict() missing required keys: {missing}")
+
+
+@dataclasses.dataclass
+class DaemonInfo:
+    name: str
+    version: str
+    platform: str  # "linux" | "windows"
+    mock: bool
+    pid: int
+    socket: str
+    driver: str
+
+    def __post_init__(self) -> None:
+        _require_type("name", self.name, str)
+        _require_type("version", self.version, str)
+        _require_type("platform", self.platform, str)
+        if self.platform not in ("linux", "windows"):
+            raise ValueError(f"platform must be 'linux' or 'windows', got {self.platform!r}")
+        _require_type("mock", self.mock, bool)
+        _require_type("pid", self.pid, int)
+        _require_type("socket", self.socket, str)
+        _require_type("driver", self.driver, str)
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "DaemonInfo":
+        _require_keys(d, ("name", "version", "platform", "mock", "pid", "socket", "driver"), cls.__name__)
+        return cls(
+            name=d["name"],
+            version=d["version"],
+            platform=d["platform"],
+            mock=d["mock"],
+            pid=d["pid"],
+            socket=d["socket"],
+            driver=d["driver"],
+        )
+
+
+@dataclasses.dataclass
+class GpuSupports:
+    power_cap: bool
+    voltage_offset: bool
+    clock_offset: bool
+    fan_control: bool
+    runtime_pm: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "GpuSupports":
+        _require_keys(
+            d,
+            ("power_cap", "voltage_offset", "clock_offset", "fan_control", "runtime_pm"),
+            cls.__name__,
+        )
+        return cls(
+            power_cap=bool(d["power_cap"]),
+            voltage_offset=bool(d["voltage_offset"]),
+            clock_offset=bool(d["clock_offset"]),
+            fan_control=bool(d["fan_control"]),
+            runtime_pm=bool(d["runtime_pm"]),
+        )
+
+
+@dataclasses.dataclass
+class GpuInfo:
+    id: str
+    name: str
+    vendor_id: str
+    device_id: str
+    subsystem: str | None
+    bus: str | None
+    driver: str
+    vram_mb: int | None
+    supports: GpuSupports
+
+    def __post_init__(self) -> None:
+        _require_type("id", self.id, str)
+        _require_type("name", self.name, str)
+        _require_type("vendor_id", self.vendor_id, str)
+        _require_type("device_id", self.device_id, str)
+        if self.subsystem is not None:
+            _require_type("subsystem", self.subsystem, str)
+        if self.bus is not None:
+            _require_type("bus", self.bus, str)
+        _require_type("driver", self.driver, str)
+        if self.vram_mb is not None:
+            _require_type("vram_mb", self.vram_mb, int)
+        _require_type("supports", self.supports, GpuSupports)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "vendor_id": self.vendor_id,
+            "device_id": self.device_id,
+            "subsystem": self.subsystem,
+            "bus": self.bus,
+            "driver": self.driver,
+            "vram_mb": self.vram_mb,
+            "supports": self.supports.to_dict(),
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "GpuInfo":
+        _require_keys(
+            d,
+            ("id", "name", "vendor_id", "device_id", "subsystem", "bus", "driver", "vram_mb", "supports"),
+            cls.__name__,
+        )
+        return cls(
+            id=d["id"],
+            name=d["name"],
+            vendor_id=d["vendor_id"],
+            device_id=d["device_id"],
+            subsystem=d["subsystem"],
+            bus=d["bus"],
+            driver=d["driver"],
+            vram_mb=d["vram_mb"],
+            supports=GpuSupports.from_dict(d["supports"]),
+        )
+
+
+@dataclasses.dataclass
+class Range:
+    """A generic {min, max} (and optionally default) numeric range."""
+
+    min: float
+    max: float
+    default: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {"min": self.min, "max": self.max}
+        if self.default is not None:
+            d["default"] = self.default
+        return d
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "Range":
+        _require_keys(d, ("min", "max"), cls.__name__)
+        return cls(min=d["min"], max=d["max"], default=d.get("default"))
+
+
+@dataclasses.dataclass
+class TempLimits:
+    max_safe: float
+    emergency: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "TempLimits":
+        _require_keys(d, ("max_safe", "emergency"), cls.__name__)
+        return cls(max_safe=d["max_safe"], emergency=d["emergency"])
+
+
+@dataclasses.dataclass
+class Limits:
+    gpu: str
+    power_cap_w: Range
+    voltage_offset_mv: Range
+    clock_offset_mhz: Range | None
+    fan_pwm_pct: Range
+    temp_c: TempLimits
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "gpu": self.gpu,
+            "power_cap_w": self.power_cap_w.to_dict(),
+            "voltage_offset_mv": self.voltage_offset_mv.to_dict(),
+            "clock_offset_mhz": self.clock_offset_mhz.to_dict() if self.clock_offset_mhz else None,
+            "fan_pwm_pct": self.fan_pwm_pct.to_dict(),
+            "temp_c": self.temp_c.to_dict(),
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "Limits":
+        _require_keys(
+            d,
+            ("gpu", "power_cap_w", "voltage_offset_mv", "clock_offset_mhz", "fan_pwm_pct", "temp_c"),
+            cls.__name__,
+        )
+        return cls(
+            gpu=d["gpu"],
+            power_cap_w=Range.from_dict(d["power_cap_w"]),
+            voltage_offset_mv=Range.from_dict(d["voltage_offset_mv"]),
+            clock_offset_mhz=Range.from_dict(d["clock_offset_mhz"]) if d["clock_offset_mhz"] else None,
+            fan_pwm_pct=Range.from_dict(d["fan_pwm_pct"]),
+            temp_c=TempLimits.from_dict(d["temp_c"]),
+        )
+
+
+FAN_MODE_AUTO = "auto"
+FAN_MODE_MANUAL = "manual"
+FAN_MODE_CURVE = "curve"
+FAN_MODES = frozenset({FAN_MODE_AUTO, FAN_MODE_MANUAL, FAN_MODE_CURVE})
+
+
+@dataclasses.dataclass
+class FanState:
+    mode: str  # "auto" | "manual" | "curve"
+    pwm_pct: int | None
+    curve: list[list[float]] | None  # [[temp_c, pwm_pct], ...]
+
+    def __post_init__(self) -> None:
+        if self.mode not in FAN_MODES:
+            raise ValueError(f"fan mode must be one of {sorted(FAN_MODES)}, got {self.mode!r}")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "pwm_pct": self.pwm_pct,
+            "curve": [list(p) for p in self.curve] if self.curve is not None else None,
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "FanState":
+        _require_keys(d, ("mode", "pwm_pct", "curve"), cls.__name__)
+        curve = d["curve"]
+        return cls(
+            mode=d["mode"],
+            pwm_pct=d["pwm_pct"],
+            curve=[list(p) for p in curve] if curve is not None else None,
+        )
+
+
+RUNTIME_PM_ACTIVE = "active"
+RUNTIME_PM_SUSPENDED = "suspended"
+RUNTIME_PM_UNKNOWN = "unknown"
+RUNTIME_PM_STATUSES = frozenset({RUNTIME_PM_ACTIVE, RUNTIME_PM_SUSPENDED, RUNTIME_PM_UNKNOWN})
+
+
+@dataclasses.dataclass
+class RuntimePmState:
+    status: str  # "active" | "suspended" | "unknown"
+    control: str | None
+
+    def __post_init__(self) -> None:
+        if self.status not in RUNTIME_PM_STATUSES:
+            raise ValueError(
+                f"runtime_pm.status must be one of {sorted(RUNTIME_PM_STATUSES)}, got {self.status!r}"
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "RuntimePmState":
+        _require_keys(d, ("status", "control"), cls.__name__)
+        return cls(status=d["status"], control=d["control"])
+
+
+@dataclasses.dataclass
+class GpuState:
+    gpu: str
+    power_cap_w: float
+    voltage_offset_mv: int
+    clock_offset_mhz: int | None
+    fan: FanState
+    profile: str | None
+    runtime_pm: RuntimePmState
+    stock: bool
+    ts: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "gpu": self.gpu,
+            "power_cap_w": self.power_cap_w,
+            "voltage_offset_mv": self.voltage_offset_mv,
+            "clock_offset_mhz": self.clock_offset_mhz,
+            "fan": self.fan.to_dict(),
+            "profile": self.profile,
+            "runtime_pm": self.runtime_pm.to_dict(),
+            "stock": self.stock,
+            "ts": self.ts,
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "GpuState":
+        _require_keys(
+            d,
+            ("gpu", "power_cap_w", "voltage_offset_mv", "clock_offset_mhz", "fan", "profile", "runtime_pm", "stock", "ts"),
+            cls.__name__,
+        )
+        return cls(
+            gpu=d["gpu"],
+            power_cap_w=d["power_cap_w"],
+            voltage_offset_mv=d["voltage_offset_mv"],
+            clock_offset_mhz=d["clock_offset_mhz"],
+            fan=FanState.from_dict(d["fan"]),
+            profile=d["profile"],
+            runtime_pm=RuntimePmState.from_dict(d["runtime_pm"]),
+            stock=d["stock"],
+            ts=d["ts"],
+        )
+
+
+@dataclasses.dataclass
+class TempSample:
+    junction: float | None
+    edge: float | None
+    memory: float | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "TempSample":
+        _require_keys(d, ("junction", "edge", "memory"), cls.__name__)
+        return cls(junction=d["junction"], edge=d["edge"], memory=d["memory"])
+
+
+@dataclasses.dataclass
+class ClockSample:
+    gfx: float | None
+    mem: float | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "ClockSample":
+        _require_keys(d, ("gfx", "mem"), cls.__name__)
+        return cls(gfx=d["gfx"], mem=d["mem"])
+
+
+@dataclasses.dataclass
+class TelemetrySample:
+    gpu: str
+    ts: float
+    awake: bool
+    temp_c: TempSample
+    power_w: float | None
+    fan_rpm: float | None
+    fan_pwm_pct: float | None
+    clock_mhz: ClockSample
+    busy_pct: float | None
+    vram_used_mb: float | None
+    voltage_mv: float | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "gpu": self.gpu,
+            "ts": self.ts,
+            "awake": self.awake,
+            "temp_c": self.temp_c.to_dict(),
+            "power_w": self.power_w,
+            "fan_rpm": self.fan_rpm,
+            "fan_pwm_pct": self.fan_pwm_pct,
+            "clock_mhz": self.clock_mhz.to_dict(),
+            "busy_pct": self.busy_pct,
+            "vram_used_mb": self.vram_used_mb,
+            "voltage_mv": self.voltage_mv,
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "TelemetrySample":
+        _require_keys(
+            d,
+            ("gpu", "ts", "awake", "temp_c", "power_w", "fan_rpm", "fan_pwm_pct", "clock_mhz", "busy_pct", "vram_used_mb", "voltage_mv"),
+            cls.__name__,
+        )
+        return cls(
+            gpu=d["gpu"],
+            ts=d["ts"],
+            awake=d["awake"],
+            temp_c=TempSample.from_dict(d["temp_c"]),
+            power_w=d["power_w"],
+            fan_rpm=d["fan_rpm"],
+            fan_pwm_pct=d["fan_pwm_pct"],
+            clock_mhz=ClockSample.from_dict(d["clock_mhz"]),
+            busy_pct=d["busy_pct"],
+            vram_used_mb=d["vram_used_mb"],
+            voltage_mv=d["voltage_mv"],
+        )
+
+
+PROFILE_SOURCE_USER = "user"
+PROFILE_SOURCE_BUILTIN = "builtin"
+PROFILE_SOURCE_BINNER = "binner"
+PROFILE_SOURCES = frozenset({PROFILE_SOURCE_USER, PROFILE_SOURCE_BUILTIN, PROFILE_SOURCE_BINNER})
+
+
+@dataclasses.dataclass
+class Profile:
+    name: str
+    description: str
+    power_cap_w: float | None
+    voltage_offset_mv: int | None
+    clock_offset_mhz: int | None
+    fan: FanState | None
+    created: str
+    source: str  # "user" | "builtin" | "binner"
+
+    def __post_init__(self) -> None:
+        _require_type("name", self.name, str)
+        if not self.name:
+            raise ValueError("Profile.name must not be empty")
+        if self.source not in PROFILE_SOURCES:
+            raise ValueError(f"Profile.source must be one of {sorted(PROFILE_SOURCES)}, got {self.source!r}")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "power_cap_w": self.power_cap_w,
+            "voltage_offset_mv": self.voltage_offset_mv,
+            "clock_offset_mhz": self.clock_offset_mhz,
+            "fan": self.fan.to_dict() if self.fan is not None else None,
+            "created": self.created,
+            "source": self.source,
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "Profile":
+        _require_keys(
+            d,
+            ("name", "description", "power_cap_w", "voltage_offset_mv", "clock_offset_mhz", "fan", "created", "source"),
+            cls.__name__,
+        )
+        fan = d["fan"]
+        return cls(
+            name=d["name"],
+            description=d["description"],
+            power_cap_w=d["power_cap_w"],
+            voltage_offset_mv=d["voltage_offset_mv"],
+            clock_offset_mhz=d["clock_offset_mhz"],
+            fan=FanState.from_dict(fan) if fan is not None else None,
+            created=d["created"],
+            source=d["source"],
+        )
+
+
+@dataclasses.dataclass
+class AutoSwitchRule:
+    process: str
+    profile: str
+    enabled: bool
+
+    def __post_init__(self) -> None:
+        _require_type("process", self.process, str)
+        _require_type("profile", self.profile, str)
+        _require_type("enabled", self.enabled, bool)
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "AutoSwitchRule":
+        _require_keys(d, ("process", "profile", "enabled"), cls.__name__)
+        return cls(process=d["process"], profile=d["profile"], enabled=bool(d["enabled"]))
+
+
+@dataclasses.dataclass
+class WatchdogState:
+    armed: bool
+    last_event: str | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "WatchdogState":
+        _require_keys(d, ("armed", "last_event"), cls.__name__)
+        return cls(armed=bool(d["armed"]), last_event=d["last_event"])
+
+
+@dataclasses.dataclass
+class DaemonStatus:
+    uptime_s: float
+    connections: int
+    driver: str
+    gpus: list[str]
+    watchdog: WatchdogState
+    applied: dict[str, GpuState]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "uptime_s": self.uptime_s,
+            "connections": self.connections,
+            "driver": self.driver,
+            "gpus": list(self.gpus),
+            "watchdog": self.watchdog.to_dict(),
+            "applied": {gpu: state.to_dict() for gpu, state in self.applied.items()},
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "DaemonStatus":
+        _require_keys(d, ("uptime_s", "connections", "driver", "gpus", "watchdog", "applied"), cls.__name__)
+        return cls(
+            uptime_s=d["uptime_s"],
+            connections=d["connections"],
+            driver=d["driver"],
+            gpus=list(d["gpus"]),
+            watchdog=WatchdogState.from_dict(d["watchdog"]),
+            applied={gpu: GpuState.from_dict(state) for gpu, state in d["applied"].items()},
+        )
+
+
+# ---------------------------------------------------------------------------
+# Message helpers
+# ---------------------------------------------------------------------------
+
+JSONRPC_VERSION = "2.0"
+
+
+def make_request(method: str, params: dict[str, Any] | None, id: int | str) -> dict[str, Any]:
+    """Build a JSON-RPC request (expects a response)."""
+    if id is None:
+        raise ValueError("make_request() requires a non-null id; use make_notification() for id-less messages")
+    return {
+        "jsonrpc": JSONRPC_VERSION,
+        "method": method,
+        "params": params if params is not None else {},
+        "id": id,
+    }
+
+
+def make_notification(method: str, params: dict[str, Any] | None) -> dict[str, Any]:
+    """Build a JSON-RPC notification (no id, no response expected)."""
+    return {
+        "jsonrpc": JSONRPC_VERSION,
+        "method": method,
+        "params": params if params is not None else {},
+    }
+
+
+def make_result(id: int | str, result: Any) -> dict[str, Any]:
+    """Build a successful JSON-RPC response."""
+    return {"jsonrpc": JSONRPC_VERSION, "id": id, "result": result}
+
+
+def make_error(id: int | str | None, error: JsonRpcError) -> dict[str, Any]:
+    """Build a JSON-RPC error response. `id` is None when the failing request
+    could not even be parsed enough to recover an id."""
+    return {"jsonrpc": JSONRPC_VERSION, "id": id, "error": error.to_dict()}
+
+
+def is_notification(msg: dict[str, Any]) -> bool:
+    """True if a decoded message has no 'id' key (a notification)."""
+    return "id" not in msg
+
+
+def is_error(msg: dict[str, Any]) -> bool:
+    """True if a decoded message is a JSON-RPC error response."""
+    return "error" in msg
+
+
+# ---------------------------------------------------------------------------
+# Endpoint resolution (docs/PROTOCOL.md endpoint table)
+# ---------------------------------------------------------------------------
+
+
+def _current_platform() -> str:
+    system = _platform.system()
+    if system == "Windows":
+        return "windows"
+    return "linux"
+
+
+def resolve_endpoint(mock: bool) -> str:
+    """Resolve the IPC endpoint for this platform.
+
+    Linux: UNIX socket path.
+      - production: /run/tunerd/tunerd.sock
+      - dev/--mock: $XDG_RUNTIME_DIR/tunerd.sock, falling back to
+        <tempdir>/tunerd-<uid>/tunerd.sock when XDG_RUNTIME_DIR is unset.
+    Windows: named pipe path.
+      - production: \\\\.\\pipe\\tunerd
+      - dev/--mock: \\\\.\\pipe\\tunerd-<username>
+    """
+    system = _current_platform()
+    if system == "windows":
+        if mock:
+            username = os.environ.get("USERNAME") or os.environ.get("USER") or "user"
+            return rf"\\.\pipe\tunerd-{username}"
+        return r"\\.\pipe\tunerd"
+
+    # linux
+    if not mock:
+        return "/run/tunerd/tunerd.sock"
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime_dir:
+        return os.path.join(runtime_dir, "tunerd.sock")
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    return os.path.join(tempfile.gettempdir(), f"tunerd-{uid}", "tunerd.sock")
