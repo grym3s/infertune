@@ -14,7 +14,7 @@ import subprocess
 import sys
 from typing import Callable
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QApplication
 
 from shared.protocol import resolve_endpoint
@@ -27,11 +27,24 @@ log = logging.getLogger("client.app")
 STYLES_PATH = os.path.join(os.path.dirname(__file__), "ui", "styles.qss")
 
 
+#: How long `--selftest` keeps the app alive before quitting, in
+#: milliseconds (packaging/radeontune.spec's PyInstaller build smoke test:
+#: "dist/radeontune/radeontune --mock must start offscreen for 5 s and
+#: exit 0").
+SELFTEST_DURATION_MS = 5000
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="radeontune", description="RadeonTune GUI client for tunerd.")
     parser.add_argument("--mock", action="store_true", help="connect to the dev/--mock tunerd endpoint")
     parser.add_argument("--socket", default=None, help="IPC endpoint path override")
     parser.add_argument("--gpu", default=None, help="GPU id to select initially (defaults to the first GPU reported)")
+    parser.add_argument(
+        "--selftest",
+        action="store_true",
+        help="start the window, wait a few seconds, then quit and exit 0 (packaging smoke test; "
+        "combine with QT_QPA_PLATFORM=offscreen)",
+    )
     return parser
 
 
@@ -132,6 +145,9 @@ def main(argv: list[str] | None = None, *, on_window_ready: Callable[["MainWindo
     window = MainWindow(bridge, initial_gpu=args.gpu, mock=args.mock, launch_tunerd_fn=launch_tunerd)
     window.show()
     bridge.start()
+
+    if args.selftest:
+        QTimer.singleShot(SELFTEST_DURATION_MS, app.quit)
 
     if on_window_ready is not None:
         on_window_ready(window, app)

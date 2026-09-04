@@ -1,0 +1,54 @@
+app-id: io.github.radeontune.RadeonTune
+runtime: org.kde.Platform
+runtime-version: '6.7'
+sdk: org.kde.Sdk
+command: radeontune
+finish-args:
+  # docs/PROTOCOL.md: the GUI talks to tunerd over a UNIX socket at
+  # /run/tunerd/tunerd.sock (production) or $XDG_RUNTIME_DIR/tunerd.sock
+  # (--mock); both live under the runtime dir, which is already exposed by
+  # --filesystem=xdg-run. The production socket additionally needs the
+  # sandboxed process to be in the host's `tunerd` group, which flatpak
+  # cannot grant on its own -- see packaging/install-linux.sh for the
+  # non-flatpak install path used for the privileged real-hardware case.
+  - --filesystem=xdg-run/tunerd:ro
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  - --device=dri
+  - --share=network
+  - --talk-name=org.freedesktop.Flatpak
+
+modules:
+  - name: radeontune
+    buildsystem: simple
+    build-commands:
+      # Vendor every Python dependency into the Flatpak's /app prefix via
+      # pip, then install the radeontune package itself the same way
+      # (docs body: "python deps vendored via pip module").
+      - python3 -m pip install --no-index --find-links="file://${PWD}/pip-dist" --prefix=/app -r requirements.txt
+      - python3 -m pip install --no-index --find-links="file://${PWD}/pip-dist" --prefix=/app --no-deps .
+      - install -Dm755 run.py /app/bin/radeontune-run.py
+      - install -Dm644 packaging/radeontune.svg /app/share/icons/hicolor/scalable/apps/io.github.radeontune.RadeonTune.svg
+      - install -Dm644 packaging/io.github.radeontune.RadeonTune.desktop /app/share/applications/io.github.radeontune.RadeonTune.desktop
+      - install -Dm644 packaging/io.github.radeontune.RadeonTune.metainfo.xml /app/share/metainfo/io.github.radeontune.RadeonTune.metainfo.xml
+      - mkdir -p /app/bin
+      # The sandbox cannot pkexec/sudo the host, so it only ever finds a
+      # daemon that is already running (the host's tunerd.service,
+      # installed separately via packaging/install-linux.sh) or falls back
+      # to --no-daemon so the GUI shows the connect/mock banner instead of
+      # spawning a doomed privilege-escalation attempt inside the sandbox.
+      - >-
+        printf '#!/bin/sh\nexec python3 /app/bin/radeontune-run.py --no-daemon "$@"\n'
+        > /app/bin/radeontune
+      - chmod 755 /app/bin/radeontune
+    sources:
+      - type: dir
+        path: ../..
+      # Wheel cache for the offline pip installs above. Populated at
+      # manifest-build time with:
+      #   pip download -r requirements.txt -d pip-dist
+      #   pip download . --no-deps -d pip-dist
+      - type: dir
+        path: pip-dist
+        dest: pip-dist

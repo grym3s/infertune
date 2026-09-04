@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=RadeonTune
+Comment=AMD Radeon GPU tuning
+Exec=radeontune
+Icon=io.github.radeontune.RadeonTune
+Terminal=false
+Categories=System;Settings;HardwareSettings;
+StartupWMClass=RadeonTune
