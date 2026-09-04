@@ -37,6 +37,13 @@ The client and the daemon import it; neither may hand-write a message shape.
 | `set_auto_switch` | `{rules: [AutoSwitchRule]}` | `{rules: [...]}` |
 | `daemon_status` | `{}` | `DaemonStatus` |
 | `shutdown` | `{}` | `{ok: true}` (only from the same UID / pipe owner) |
+| `mock_load` | `{gpu, pct: float\|null}` | `{ok: true}` |
+
+`mock_load` is a test seam exposed only when the daemon is running the mock
+driver (`--mock`): it pins (`pct` a number) or releases (`pct: null`) the
+mock driver's simulated load percent, letting `client/binner.py` run a
+deterministic workload phase without real hardware or a shell command. Any
+non-mock driver raises `Unsupported` (1003).
 
 Every mutating call is validated against `Limits` **and** `shared/safety.py`
 before it touches hardware, is applied atomically (all-or-nothing, previous

@@ -102,6 +102,12 @@ METHOD_DELETE_PROFILE = "delete_profile"
 METHOD_SET_AUTO_SWITCH = "set_auto_switch"
 METHOD_DAEMON_STATUS = "daemon_status"
 METHOD_SHUTDOWN = "shutdown"
+#: Mock-driver-only test seam (docs/PROTOCOL.md): pins/releases the mock
+#: driver's simulated load percent so the binner (client/binner.py) can run
+#: a deterministic workload phase without a real GPU. Raises Unsupported
+#: (1003) against any driver that does not expose
+#: `set_test_load_override()` (i.e. every non-mock driver).
+METHOD_MOCK_LOAD = "mock_load"
 
 #: All request methods client -> daemon.
 REQUEST_METHODS = frozenset(
@@ -126,6 +132,7 @@ REQUEST_METHODS = frozenset(
         METHOD_SET_AUTO_SWITCH,
         METHOD_DAEMON_STATUS,
         METHOD_SHUTDOWN,
+        METHOD_MOCK_LOAD,
     }
 )
 
