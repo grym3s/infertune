@@ -51,6 +51,20 @@ it"):
     `IADLXManualVRAMTuning` is intentionally not modeled (rule 1: the
     protocol is the single source of truth; nothing here invents a
     parallel shape for a capability the protocol doesn't expose).
+  - `daemon/drivers/base.py` (canonical, merged from wt/w2-daemon) does not
+    define driver-specific exception types; every driver raises
+    `shared.protocol.JsonRpcError` directly. `DriverError`/`Unsupported`
+    are kept as the two names `adlx_call()` maps ADLX_RESULT onto, but are
+    defined in this module as thin `JsonRpcError` subclasses (codes 1004 /
+    1003) so `ipc_server.py`'s error mapping reports the correct wire code.
+  - ADLX's only "hand the fan back to firmware" call is
+    `IADLXGPUTuningServices::ResetToFactory`, which also resets power cap,
+    voltage offset, and clock offset (there is no per-domain reset).
+    `set_fan_mode("auto")` must only affect the fan (docs/PROTOCOL.md), so
+    it snapshots the other three tuning domains via the binding's own
+    read-back before calling `ResetToFactory` and re-applies them after,
+    leaving `reset_defaults()` (which intentionally resets everything) as
+    the only unguarded caller of `ResetToFactory`.
 """
 
 from __future__ import annotations
@@ -79,9 +93,11 @@ from ctypes import (
 )
 from typing import Any, Protocol
 
-from daemon.drivers.base import BaseDriver, DriverError, Unsupported
+from daemon.drivers.base import BaseDriver
 from shared import safety
 from shared.protocol import (
+    ERROR_DRIVER_ERROR,
+    ERROR_UNSUPPORTED,
     FAN_MODE_AUTO,
     FAN_MODE_CURVE,
     FAN_MODE_MANUAL,
@@ -90,6 +106,7 @@ from shared.protocol import (
     GpuInfo,
     GpuState,
     GpuSupports,
+    JsonRpcError,
     Limits,
     Range,
     RuntimePmState,
@@ -98,6 +115,44 @@ from shared.protocol import (
     TempLimits,
     TempSample,
 )
+
+#: main's canonical `daemon/drivers/base.py` (merged from wt/w2-daemon) does
+#: not define driver-specific exception types: every driver raises
+#: `shared.protocol.JsonRpcError` directly (see `mock_driver.py`). This
+#: module keeps the `DriverError`/`Unsupported` names (the card spec calls
+#: for `adlx_call()` to map ADLX_RESULT onto exactly these two exceptions)
+#: but defines them here as thin `JsonRpcError` subclasses carrying the
+#: correct wire code, so `ipc_server.py`'s `except JsonRpcError` branch
+#: reports the right `error.code` (1003/1004) instead of falling through to
+#: the generic 1004 catch-all for every driver failure.
+
+
+class DriverError(JsonRpcError):
+    """A hardware/driver-level failure. Wire code 1004 (DriverError);
+    `detail` becomes `error.data.detail`.
+    """
+
+    def __init__(self, message: str, detail: str | None = None):
+        super().__init__(ERROR_DRIVER_ERROR, message)
+        self.message = message
+        self.detail = detail if detail is not None else message
+
+    def to_dict(self) -> dict[str, Any]:
+        d = super().to_dict()
+        d.setdefault("data", {})
+        if isinstance(d["data"], dict):
+            d["data"]["detail"] = self.detail
+        return d
+
+
+class Unsupported(JsonRpcError):
+    """The driver or attached hardware does not support the requested
+    capability. Wire code 1003 (Unsupported).
+    """
+
+    def __init__(self, message: str):
+        super().__init__(ERROR_UNSUPPORTED, message)
+        self.message = message
 
 #: The DLL every error message and discovery failure names.
 DLL_NAME = "amdadlx64.dll"
@@ -960,6 +1015,8 @@ class WinAdlxDriver(BaseDriver):
     method, naming `amdadlx64.dll`.
     """
 
+    name = "adlx"
+
     def __init__(self) -> None:
         self._binding: AdlxBinding | None = None
         self._binding_error: str | None = None
@@ -1050,7 +1107,14 @@ class WinAdlxDriver(BaseDriver):
     def get_state(self, gpu: str) -> GpuState:
         return self._read_state(gpu)
 
-    def get_telemetry(self, gpu: str) -> TelemetrySample:
+    def is_awake(self, gpu: str) -> bool:
+        # ADLX has no runtime-PM concept the daemon can observe (S2 applies
+        # only to the Linux amdgpu runtime PM sysfs knobs); a GPU managed by
+        # this driver is always considered awake.
+        self._lookup(gpu)
+        return True
+
+    def read_telemetry(self, gpu: str) -> TelemetrySample:
         import time
 
         record = self._lookup(gpu)
@@ -1097,8 +1161,17 @@ class WinAdlxDriver(BaseDriver):
         mode = self._fan_mode.get(gpu, FAN_MODE_AUTO)
         pwm_pct = int(round(curve[0][1])) if (mode == FAN_MODE_MANUAL and curve) else None
         fan = FanState(mode=mode, pwm_pct=pwm_pct, curve=curve if mode == FAN_MODE_CURVE else None)
+        power_default = None
+        try:
+            ranges = binding.get_ranges(record["native"])
+            power_range = ranges["power_cap_w"]
+            if power_range is not None:
+                power_default = power_range[2]
+        except Unsupported:
+            power_default = None
         stock = (
-            (voltage_mv is None or voltage_mv == 0)
+            (power_default is None or power_w is None or power_w == power_default)
+            and (voltage_mv is None or voltage_mv == 0)
             and (clock_mhz is None or clock_mhz == 0)
             and mode == FAN_MODE_AUTO
         )
@@ -1117,7 +1190,7 @@ class WinAdlxDriver(BaseDriver):
     # -- mutations (SAFETY S3: validate, snapshot, write, read back,
     #    restore on any failure) -----------------------------------------
 
-    def set_power_cap(self, gpu: str, watts: float) -> GpuState:
+    def set_power_cap(self, gpu: str, watts: float, *, wake: bool = False) -> GpuState:
         record = self._lookup(gpu)
         binding = self._ensure_binding()
         ranges = binding.get_ranges(record["native"])
@@ -1134,7 +1207,7 @@ class WinAdlxDriver(BaseDriver):
             raise
         return self._read_state(gpu)
 
-    def set_voltage_offset(self, gpu: str, mv: int) -> GpuState:
+    def set_voltage_offset(self, gpu: str, mv: int, *, wake: bool = False) -> GpuState:
         record = self._lookup(gpu)
         binding = self._ensure_binding()
         ranges = binding.get_ranges(record["native"])
@@ -1151,7 +1224,7 @@ class WinAdlxDriver(BaseDriver):
             raise
         return self._read_state(gpu)
 
-    def set_clock_offset(self, gpu: str, mhz: int) -> GpuState:
+    def set_clock_offset(self, gpu: str, mhz: int, *, wake: bool = False) -> GpuState:
         record = self._lookup(gpu)
         binding = self._ensure_binding()
         ranges = binding.get_ranges(record["native"])
@@ -1168,7 +1241,7 @@ class WinAdlxDriver(BaseDriver):
             raise
         return self._read_state(gpu)
 
-    def set_fan_mode(self, gpu: str, mode: str, pwm_pct: int | None = None) -> GpuState:
+    def set_fan_mode(self, gpu: str, mode: str, pwm_pct: int | None = None, *, wake: bool = False) -> GpuState:
         if mode not in (FAN_MODE_AUTO, FAN_MODE_MANUAL, FAN_MODE_CURVE):
             raise DriverError(f"unknown fan mode {mode!r}")
         record = self._lookup(gpu)
@@ -1177,7 +1250,22 @@ class WinAdlxDriver(BaseDriver):
         prev_mode = self._fan_mode.get(gpu, FAN_MODE_AUTO)
         try:
             if mode == FAN_MODE_AUTO:
+                # ADLX has no "hand the fan back to firmware" call other
+                # than IADLXGPUTuningServices::ResetToFactory, which resets
+                # power/voltage/clock tuning too (there is no per-domain
+                # reset in the API). set_fan_mode must only touch the fan
+                # (docs/PROTOCOL.md), so snapshot the other tuning domains
+                # here and re-apply them after the factory reset.
+                power_snapshot = binding.get_power_cap_w(record["native"])
+                voltage_snapshot = binding.get_voltage_offset_mv(record["native"])
+                clock_snapshot = binding.get_clock_offset_mhz(record["native"])
                 binding.reset_to_factory(record["native"])
+                if power_snapshot is not None:
+                    binding.set_power_cap_w(record["native"], power_snapshot)
+                if voltage_snapshot is not None:
+                    binding.set_voltage_offset_mv(record["native"], voltage_snapshot)
+                if clock_snapshot is not None:
+                    binding.set_clock_offset_mhz(record["native"], clock_snapshot)
             elif mode == FAN_MODE_MANUAL:
                 if pwm_pct is None:
                     raise DriverError("set_fan_mode(manual) requires pwm_pct")
@@ -1195,7 +1283,7 @@ class WinAdlxDriver(BaseDriver):
             raise
         return self._read_state(gpu)
 
-    def set_fan_curve(self, gpu: str, points: list[list[float]]) -> GpuState:
+    def set_fan_curve(self, gpu: str, points: list[list[float]], *, wake: bool = False) -> GpuState:
         validated = safety.validate_fan_curve(points)
         record = self._lookup(gpu)
         binding = self._ensure_binding()
@@ -1218,7 +1306,7 @@ class WinAdlxDriver(BaseDriver):
         except Unsupported:
             return None
 
-    def reset_defaults(self, gpu: str) -> GpuState:
+    def reset_defaults(self, gpu: str, *, wake: bool = False) -> GpuState:
         record = self._lookup(gpu)
         binding = self._ensure_binding()
         binding.reset_to_factory(record["native"])

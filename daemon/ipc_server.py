@@ -1,0 +1,625 @@
+"""JSON-RPC 2.0 server for tunerd: UNIX socket on Linux (SO_PEERCRED auth,
+S5 chmod), named pipe on Windows (loopback-TCP fallback only on win32 when
+the Proactor named-pipe API is unavailable). Dispatches every method in
+docs/PROTOCOL.md, tracks per-connection subscriptions, and runs one
+telemetry broadcast task per subscribed GPU at the maximum currently
+requested rate (0.5..2.0 Hz, capped by `--hz-max`).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import socket
+import struct
+import sys
+import time
+from typing import Any, Awaitable, Callable
+
+from shared.profiles import BUILTIN_PROFILE_NAMES, builtin_profiles
+from shared.protocol import (
+    AutoSwitchRule,
+    DaemonInfo,
+    DaemonStatus,
+    ERROR_DRIVER_ERROR,
+    ERROR_INVALID_PARAMS,
+    ERROR_LOCKED,
+    ERROR_METHOD_NOT_FOUND,
+    ERROR_UNAUTHORIZED,
+    FramingError,
+    JsonRpcError,
+    METHOD_APPLY_PROFILE,
+    METHOD_DAEMON_STATUS,
+    METHOD_DELETE_PROFILE,
+    METHOD_GET_LIMITS,
+    METHOD_GET_STATE,
+    METHOD_GET_TELEMETRY,
+    METHOD_HELLO,
+    METHOD_LIST_GPUS,
+    METHOD_LIST_PROFILES,
+    METHOD_RESET_DEFAULTS,
+    METHOD_SAVE_PROFILE,
+    METHOD_SET_AUTO_SWITCH,
+    METHOD_SET_CLOCK_OFFSET,
+    METHOD_SET_FAN_CURVE,
+    METHOD_SET_FAN_MODE,
+    METHOD_SET_POWER_CAP,
+    METHOD_SET_VOLTAGE_OFFSET,
+    METHOD_SHUTDOWN,
+    METHOD_SUBSCRIBE,
+    METHOD_UNSUBSCRIBE,
+    NOTIFY_STATE_CHANGED,
+    NOTIFY_TELEMETRY,
+    Profile,
+    REQUEST_METHODS,
+    decode,
+    encode,
+    make_error,
+    make_notification,
+    make_result,
+)
+
+from .drivers.base import BaseDriver
+from .state import DaemonState
+from .watchdog import Watchdog
+
+log = logging.getLogger("tunerd.ipc")
+
+#: Reported in DaemonInfo.version / DaemonStatus (kept in sync with pyproject.toml).
+DAEMON_VERSION = "0.1.0"
+
+MIN_TELEMETRY_HZ = 0.5
+MAX_TELEMETRY_HZ = 2.0
+
+
+class Connection:
+    """One connected client: its transport plus per-connection subscription
+    state (`gpu -> requested hz`)."""
+
+    def __init__(self, conn_id: int, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        self.id = conn_id
+        self.reader = reader
+        self.writer = writer
+        self.uid: int | None = None
+        self.subscriptions: dict[str, float] = {}
+        self._write_lock = asyncio.Lock()
+
+    async def send(self, msg: dict[str, Any]) -> None:
+        try:
+            data = encode(msg)
+        except FramingError:
+            log.warning("dropping outbound message that exceeds the framing cap")
+            return
+        async with self._write_lock:
+            if self.writer.is_closing():
+                return
+            try:
+                self.writer.write(data)
+                await self.writer.drain()
+            except (ConnectionResetError, BrokenPipeError, OSError):
+                pass
+
+
+class IpcServer:
+    """Owns the listening socket/pipe, every live `Connection`, and the
+    JSON-RPC method dispatch table."""
+
+    def __init__(
+        self,
+        driver: BaseDriver,
+        state: DaemonState,
+        socket_path: str,
+        *,
+        mock: bool,
+        platform: str,
+        hz_max: float = MAX_TELEMETRY_HZ,
+        on_shutdown: Callable[[], Awaitable[None]] | None = None,
+        watchdog: Watchdog | None = None,
+    ):
+        self.driver = driver
+        self.state = state
+        self.watchdog = watchdog
+        self.socket_path = socket_path
+        self.mock = mock
+        self.platform = platform
+        self.hz_max = max(MIN_TELEMETRY_HZ, min(MAX_TELEMETRY_HZ, hz_max))
+        self._on_shutdown = on_shutdown
+
+        self._server: asyncio.AbstractServer | None = None
+        self._connections: dict[int, Connection] = {}
+        self._next_conn_id = 0
+        self._telemetry_tasks: dict[str, asyncio.Task] = {}
+        self._start_ts = time.monotonic()
+        self._own_uid = os.getuid() if hasattr(os, "getuid") else None
+
+        self._dispatch: dict[str, Callable[[Connection, dict], Awaitable[Any]]] = {
+            METHOD_HELLO: self._h_hello,
+            METHOD_LIST_GPUS: self._h_list_gpus,
+            METHOD_GET_LIMITS: self._h_get_limits,
+            METHOD_GET_STATE: self._h_get_state,
+            METHOD_GET_TELEMETRY: self._h_get_telemetry,
+            METHOD_SUBSCRIBE: self._h_subscribe,
+            METHOD_UNSUBSCRIBE: self._h_unsubscribe,
+            METHOD_SET_POWER_CAP: self._h_set_power_cap,
+            METHOD_SET_VOLTAGE_OFFSET: self._h_set_voltage_offset,
+            METHOD_SET_CLOCK_OFFSET: self._h_set_clock_offset,
+            METHOD_SET_FAN_MODE: self._h_set_fan_mode,
+            METHOD_SET_FAN_CURVE: self._h_set_fan_curve,
+            METHOD_APPLY_PROFILE: self._h_apply_profile,
+            METHOD_RESET_DEFAULTS: self._h_reset_defaults,
+            METHOD_LIST_PROFILES: self._h_list_profiles,
+            METHOD_SAVE_PROFILE: self._h_save_profile,
+            METHOD_DELETE_PROFILE: self._h_delete_profile,
+            METHOD_SET_AUTO_SWITCH: self._h_set_auto_switch,
+            METHOD_DAEMON_STATUS: self._h_daemon_status,
+            METHOD_SHUTDOWN: self._h_shutdown,
+        }
+
+    # -- lifecycle ---------------------------------------------------------
+
+    async def start(self) -> None:
+        if self.platform == "windows":
+            await self._start_windows()
+        else:
+            await self._start_unix()
+
+    async def _start_unix(self) -> None:
+        directory = os.path.dirname(self.socket_path)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        if os.path.exists(self.socket_path):
+            os.remove(self.socket_path)
+        self._server = await asyncio.start_unix_server(self._client_connected, path=self.socket_path)
+        # docs/SAFETY.md S5: 0660 for the production root:tunerd socket,
+        # 0600 for the per-user --mock/dev socket.
+        os.chmod(self.socket_path, 0o600 if self.mock else 0o660)
+
+    async def _start_windows(self) -> None:
+        loop = asyncio.get_running_loop()
+        if sys.platform == "win32" and hasattr(loop, "start_serving_pipe"):
+            def factory() -> asyncio.StreamReaderProtocol:
+                reader = asyncio.StreamReader(loop=loop)
+                return asyncio.StreamReaderProtocol(reader, self._client_connected, loop=loop)
+
+            # Proactor event loop named-pipe server (docs/PROTOCOL.md
+            # \\.\pipe\tunerd[-<user>]); StreamReaderProtocol adapts the
+            # pipe transport onto the same reader/writer interface the
+            # UNIX-socket path uses, so _client_connected is shared.
+            self._server = await loop.start_serving_pipe(factory, self.socket_path)  # type: ignore[attr-defined]
+        elif sys.platform == "win32":
+            # Documented fallback: only ever taken on win32, only when this
+            # Python build's Proactor loop lacks start_serving_pipe. Binds
+            # loopback-only (no network exposure) on an OS-assigned port.
+            log.warning(
+                "start_serving_pipe unavailable on this Python build; "
+                "falling back to a loopback TCP listener for %s",
+                self.socket_path,
+            )
+            self._server = await asyncio.start_server(self._client_connected, host="127.0.0.1", port=0)
+        else:
+            raise RuntimeError("windows IPC transport requested on a non-Windows platform")
+
+    async def stop(self) -> None:
+        for task in list(self._telemetry_tasks.values()):
+            task.cancel()
+        for task in list(self._telemetry_tasks.values()):
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        self._telemetry_tasks.clear()
+        for conn in list(self._connections.values()):
+            conn.writer.close()
+        self._connections.clear()
+        if self._server is not None:
+            self._server.close()
+            try:
+                await self._server.wait_closed()
+            except Exception:
+                pass
+            self._server = None
+        if self.platform != "windows" and os.path.exists(self.socket_path):
+            try:
+                os.remove(self.socket_path)
+            except OSError:
+                pass
+
+    # -- connection handling -------------------------------------------
+
+    async def _client_connected(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        conn_id = self._next_conn_id
+        self._next_conn_id += 1
+        conn = Connection(conn_id, reader, writer)
+        if self.platform != "windows":
+            conn.uid = self._peer_uid(writer)
+        self._connections[conn_id] = conn
+        try:
+            while True:
+                line = await reader.readline()
+                if not line:
+                    break
+                await self._handle_line(conn, line)
+        except (ConnectionResetError, BrokenPipeError):
+            pass
+        finally:
+            for gpu in list(conn.subscriptions):
+                self._unsubscribe_conn(conn, gpu)
+            self._connections.pop(conn_id, None)
+            if not writer.is_closing():
+                writer.close()
+
+    @staticmethod
+    def _peer_uid(writer: asyncio.StreamWriter) -> int | None:
+        sock: socket.socket | None = writer.get_extra_info("socket")
+        if sock is None or not hasattr(socket, "SO_PEERCRED"):
+            return None
+        try:
+            creds = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+            _pid, uid, _gid = struct.unpack("3i", creds)
+            return uid
+        except OSError:
+            return None
+
+    async def _handle_line(self, conn: Connection, line: bytes) -> None:
+        try:
+            msg = decode(line)
+        except FramingError as exc:
+            await conn.send(make_error(None, JsonRpcError(ERROR_INVALID_PARAMS, f"framing error: {exc}")))
+            return
+
+        req_id = msg.get("id")
+        method = msg.get("method")
+        params = msg.get("params")
+        if params is None:
+            params = {}
+        if not isinstance(params, dict):
+            await conn.send(make_error(req_id, JsonRpcError(ERROR_INVALID_PARAMS, "'params' must be an object")))
+            return
+
+        handler = self._dispatch.get(method) if isinstance(method, str) else None
+        if handler is None:
+            await conn.send(make_error(req_id, JsonRpcError(ERROR_METHOD_NOT_FOUND, f"unknown method {method!r}")))
+            return
+
+        try:
+            result = await handler(conn, params)
+        except JsonRpcError as exc:
+            await conn.send(make_error(req_id, exc))
+            return
+        except Exception as exc:  # noqa: BLE001 - convert to a wire error, never crash the connection
+            log.exception("unhandled error dispatching %s", method)
+            await conn.send(make_error(req_id, JsonRpcError(ERROR_DRIVER_ERROR, str(exc))))
+            return
+        await conn.send(make_result(req_id, result))
+
+    # -- shared helpers ------------------------------------------------
+
+    async def _call_driver(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, lambda: fn(*args, **kwargs))
+
+    @staticmethod
+    def _require_gpu(params: dict) -> str:
+        gpu = params.get("gpu")
+        if not isinstance(gpu, str) or not gpu:
+            raise JsonRpcError(ERROR_INVALID_PARAMS, "missing or invalid 'gpu' param")
+        return gpu
+
+    def _check_not_locked(self, gpu: str) -> None:
+        if self.watchdog is not None and self.watchdog.is_locked(gpu):
+            raise JsonRpcError(ERROR_LOCKED, f"gpu {gpu} is held by the watchdog in an emergency state")
+
+    async def _after_mutation(self, state) -> None:
+        self.state.record_applied(state)
+        await self.notify_all(NOTIFY_STATE_CHANGED, state.to_dict())
+
+    async def notify_all(self, method: str, params: dict) -> None:
+        """Broadcast a notification to every connected client. Used for
+        state_changed/watchdog/daemon_log, which are not per-subscription."""
+        msg = make_notification(method, params)
+        for conn in list(self._connections.values()):
+            await conn.send(msg)
+
+    # -- telemetry subscriptions -----------------------------------------
+
+    def _unsubscribe_conn(self, conn: Connection, gpu: str) -> None:
+        conn.subscriptions.pop(gpu, None)
+        if not any(gpu in c.subscriptions for c in self._connections.values()):
+            task = self._telemetry_tasks.pop(gpu, None)
+            if task is not None:
+                task.cancel()
+
+    def _ensure_telemetry_task(self, gpu: str) -> None:
+        if gpu in self._telemetry_tasks:
+            return
+        self._telemetry_tasks[gpu] = asyncio.create_task(self._telemetry_loop(gpu), name=f"tunerd-telemetry-{gpu}")
+
+    async def _telemetry_loop(self, gpu: str) -> None:
+        try:
+            while True:
+                subscribers = [c for c in self._connections.values() if gpu in c.subscriptions]
+                if not subscribers:
+                    return
+                hz = max(c.subscriptions[gpu] for c in subscribers)
+                hz = max(MIN_TELEMETRY_HZ, min(MAX_TELEMETRY_HZ, hz, self.hz_max))
+                try:
+                    sample = await self._call_driver(self.driver.read_telemetry, gpu)
+                    notif = make_notification(NOTIFY_TELEMETRY, sample.to_dict())
+                    for conn in subscribers:
+                        await conn.send(notif)
+                except JsonRpcError as exc:
+                    log.warning("telemetry read failed for %s: %s", gpu, exc)
+                await asyncio.sleep(1.0 / hz)
+        except asyncio.CancelledError:
+            raise
+        finally:
+            self._telemetry_tasks.pop(gpu, None)
+
+    # -- method handlers ---------------------------------------------------
+
+    async def _h_hello(self, conn: Connection, params: dict) -> dict:
+        client = params.get("client")
+        version = params.get("version")
+        if not isinstance(client, str) or not isinstance(version, str):
+            raise JsonRpcError(ERROR_INVALID_PARAMS, "hello requires {client: str, version: str}")
+        info = DaemonInfo(
+            name="tunerd",
+            version=DAEMON_VERSION,
+            platform=self.platform,
+            mock=self.mock,
+            pid=os.getpid(),
+            socket=self.socket_path,
+            driver=self.driver.name,
+        )
+        return info.to_dict()
+
+    async def _h_list_gpus(self, conn: Connection, params: dict) -> list[dict]:
+        gpus = await self._call_driver(self.driver.list_gpus)
+        return [g.to_dict() for g in gpus]
+
+    async def _h_get_limits(self, conn: Connection, params: dict) -> dict:
+        gpu = self._require_gpu(params)
+        limits = await self._call_driver(self.driver.get_limits, gpu)
+        return limits.to_dict()
+
+    async def _h_get_state(self, conn: Connection, params: dict) -> dict:
+        gpu = self._require_gpu(params)
+        state = await self._call_driver(self.driver.get_state, gpu)
+        return state.to_dict()
+
+    async def _h_get_telemetry(self, conn: Connection, params: dict) -> dict:
+        gpu = self._require_gpu(params)
+        sample = await self._call_driver(self.driver.read_telemetry, gpu)
+        return sample.to_dict()
+
+    async def _h_subscribe(self, conn: Connection, params: dict) -> dict:
+        gpu = self._require_gpu(params)
+        hz = params.get("hz", 1.0)
+        if not isinstance(hz, (int, float)) or isinstance(hz, bool):
+            raise JsonRpcError(ERROR_INVALID_PARAMS, "'hz' must be a number")
+        # Validate the GPU exists before subscribing.
+        await self._call_driver(self.driver.get_limits, gpu)
+        conn.subscriptions[gpu] = max(MIN_TELEMETRY_HZ, min(MAX_TELEMETRY_HZ, float(hz)))
+        self._ensure_telemetry_task(gpu)
+        return {"subscribed": True}
+
+    async def _h_unsubscribe(self, conn: Connection, params: dict) -> dict:
+        gpu = self._require_gpu(params)
+        self._unsubscribe_conn(conn, gpu)
+        return {"subscribed": False}
+
+    async def _h_set_power_cap(self, conn: Connection, params: dict) -> dict:
+        gpu = self._require_gpu(params)
+        watts = params.get("watts")
+        if not isinstance(watts, (int, float)) or isinstance(watts, bool):
+            raise JsonRpcError(ERROR_INVALID_PARAMS, "'watts' must be a number")
+        wake = bool(params.get("wake", False))
+        self._check_not_locked(gpu)
+        state = await self._call_driver(self.driver.set_power_cap, gpu, float(watts), wake=wake)
+        await self._after_mutation(state)
+        return state.to_dict()
+
+    async def _h_set_voltage_offset(self, conn: Connection, params: dict) -> dict:
+        gpu = self._require_gpu(params)
+        mv = params.get("mv")
+        if not isinstance(mv, (int, float)) or isinstance(mv, bool):
+            raise JsonRpcError(ERROR_INVALID_PARAMS, "'mv' must be a number")
+        wake = bool(params.get("wake", False))
+        self._check_not_locked(gpu)
+        state = await self._call_driver(self.driver.set_voltage_offset, gpu, int(mv), wake=wake)
+        await self._after_mutation(state)
+        return state.to_dict()
+
+    async def _h_set_clock_offset(self, conn: Connection, params: dict) -> dict:
+        gpu = self._require_gpu(params)
+        mhz = params.get("mhz")
+        if not isinstance(mhz, (int, float)) or isinstance(mhz, bool):
+            raise JsonRpcError(ERROR_INVALID_PARAMS, "'mhz' must be a number")
+        wake = bool(params.get("wake", False))
+        self._check_not_locked(gpu)
+        state = await self._call_driver(self.driver.set_clock_offset, gpu, int(mhz), wake=wake)
+        await self._after_mutation(state)
+        return state.to_dict()
+
+    async def _h_set_fan_mode(self, conn: Connection, params: dict) -> dict:
+        gpu = self._require_gpu(params)
+        mode = params.get("mode")
+        if mode not in ("auto", "manual", "curve"):
+            raise JsonRpcError(ERROR_INVALID_PARAMS, "'mode' must be one of auto|manual|curve")
+        pwm_pct = params.get("pwm_pct")
+        if pwm_pct is not None and (not isinstance(pwm_pct, (int, float)) or isinstance(pwm_pct, bool)):
+            raise JsonRpcError(ERROR_INVALID_PARAMS, "'pwm_pct' must be a number")
+        wake = bool(params.get("wake", False))
+        self._check_not_locked(gpu)
+        state = await self._call_driver(
+            self.driver.set_fan_mode, gpu, mode, int(pwm_pct) if pwm_pct is not None else None, wake=wake
+        )
+        await self._after_mutation(state)
+        return state.to_dict()
+
+    async def _h_set_fan_curve(self, conn: Connection, params: dict) -> dict:
+        gpu = self._require_gpu(params)
+        points = params.get("points")
+        if not isinstance(points, list):
+            raise JsonRpcError(ERROR_INVALID_PARAMS, "'points' must be a list of [temp_c, pwm_pct] pairs")
+        wake = bool(params.get("wake", False))
+        self._check_not_locked(gpu)
+        state = await self._call_driver(self.driver.set_fan_curve, gpu, points, wake=wake)
+        await self._after_mutation(state)
+        return state.to_dict()
+
+    async def _apply_profile_fields(self, gpu: str, profile: Profile, wake: bool):
+        """Apply every non-null field of `profile` to `gpu`, all-or-nothing
+        (docs/SAFETY.md S3): snapshot first, best-effort restore on any
+        failure, then return the final read-back GpuState (with `profile`
+        set to the applied profile's name)."""
+        snapshot = await self._call_driver(self.driver.get_state, gpu)
+
+        async def _apply(target_state) -> None:
+            if profile.power_cap_w is not None:
+                await self._call_driver(self.driver.set_power_cap, gpu, target_state.power_cap_w, wake=wake)
+            if profile.voltage_offset_mv is not None:
+                await self._call_driver(self.driver.set_voltage_offset, gpu, target_state.voltage_offset_mv, wake=wake)
+            if profile.clock_offset_mhz is not None and target_state.clock_offset_mhz is not None:
+                await self._call_driver(self.driver.set_clock_offset, gpu, target_state.clock_offset_mhz, wake=wake)
+            if profile.fan is not None:
+                fan = target_state.fan
+                if fan.mode == "curve" and fan.curve:
+                    await self._call_driver(self.driver.set_fan_curve, gpu, fan.curve, wake=wake)
+                elif fan.mode == "manual" and fan.pwm_pct is not None:
+                    await self._call_driver(self.driver.set_fan_mode, gpu, "manual", fan.pwm_pct, wake=wake)
+                else:
+                    await self._call_driver(self.driver.set_fan_mode, gpu, "auto", wake=wake)
+
+        # A tiny shim so _apply() can read either the profile's requested
+        # values or the snapshot's, without duplicating the branching logic.
+        class _Target:
+            power_cap_w = profile.power_cap_w
+            voltage_offset_mv = profile.voltage_offset_mv
+            clock_offset_mhz = profile.clock_offset_mhz
+            fan = profile.fan
+
+        try:
+            await _apply(_Target)
+        except Exception:
+            try:
+
+                class _Snapshot:
+                    power_cap_w = snapshot.power_cap_w
+                    voltage_offset_mv = snapshot.voltage_offset_mv
+                    clock_offset_mhz = snapshot.clock_offset_mhz
+                    fan = snapshot.fan
+
+                # Re-run against the full snapshot so every field is restored,
+                # regardless of which profile fields were actually null.
+                await self._call_driver(self.driver.set_power_cap, gpu, snapshot.power_cap_w, wake=wake)
+                await self._call_driver(self.driver.set_voltage_offset, gpu, snapshot.voltage_offset_mv, wake=wake)
+                if snapshot.clock_offset_mhz is not None:
+                    await self._call_driver(self.driver.set_clock_offset, gpu, snapshot.clock_offset_mhz, wake=wake)
+                if snapshot.fan.mode == "curve" and snapshot.fan.curve:
+                    await self._call_driver(self.driver.set_fan_curve, gpu, snapshot.fan.curve, wake=wake)
+                elif snapshot.fan.mode == "manual" and snapshot.fan.pwm_pct is not None:
+                    await self._call_driver(self.driver.set_fan_mode, gpu, "manual", snapshot.fan.pwm_pct, wake=wake)
+                else:
+                    await self._call_driver(self.driver.set_fan_mode, gpu, "auto", wake=wake)
+            except Exception:
+                log.exception("profile-apply restore failed for %s", gpu)
+            raise
+
+        final = await self._call_driver(self.driver.get_state, gpu)
+        import dataclasses
+
+        return dataclasses.replace(final, profile=profile.name)
+
+    async def _h_apply_profile(self, conn: Connection, params: dict) -> dict:
+        gpu = self._require_gpu(params)
+        profile_dict = params.get("profile")
+        if not isinstance(profile_dict, dict):
+            raise JsonRpcError(ERROR_INVALID_PARAMS, "'profile' must be an object")
+        try:
+            profile = Profile.from_dict(profile_dict)
+        except (KeyError, ValueError, TypeError) as exc:
+            raise JsonRpcError(ERROR_INVALID_PARAMS, f"invalid profile: {exc}") from exc
+        from shared.profiles import validate_profile
+
+        validate_profile(profile)
+        wake = bool(params.get("wake", False))
+        self._check_not_locked(gpu)
+        final_state = await self._apply_profile_fields(gpu, profile, wake)
+        await self._after_mutation(final_state)
+        return final_state.to_dict()
+
+    async def _h_reset_defaults(self, conn: Connection, params: dict) -> dict:
+        gpu = self._require_gpu(params)
+        wake = bool(params.get("wake", False))
+        self._check_not_locked(gpu)
+        state = await self._call_driver(self.driver.reset_defaults, gpu, wake=wake)
+        await self._after_mutation(state)
+        return state.to_dict()
+
+    async def _h_list_profiles(self, conn: Connection, params: dict) -> list[dict]:
+        profiles = builtin_profiles() + self.state.profiles.load_all()
+        return [p.to_dict() for p in profiles]
+
+    async def _h_save_profile(self, conn: Connection, params: dict) -> dict:
+        profile_dict = params.get("profile")
+        if not isinstance(profile_dict, dict):
+            raise JsonRpcError(ERROR_INVALID_PARAMS, "'profile' must be an object")
+        try:
+            profile = Profile.from_dict(profile_dict)
+        except (KeyError, ValueError, TypeError) as exc:
+            raise JsonRpcError(ERROR_INVALID_PARAMS, f"invalid profile: {exc}") from exc
+        if profile.name in BUILTIN_PROFILE_NAMES:
+            raise JsonRpcError(ERROR_INVALID_PARAMS, f"cannot save over the builtin profile {profile.name!r}")
+        saved = self.state.profiles.save(profile)
+        return saved.to_dict()
+
+    async def _h_delete_profile(self, conn: Connection, params: dict) -> dict:
+        name = params.get("name")
+        if not isinstance(name, str) or not name:
+            raise JsonRpcError(ERROR_INVALID_PARAMS, "'name' must be a non-empty string")
+        if name in BUILTIN_PROFILE_NAMES:
+            raise JsonRpcError(ERROR_INVALID_PARAMS, f"cannot delete the builtin profile {name!r}")
+        deleted = self.state.profiles.delete(name)
+        return {"deleted": deleted}
+
+    async def _h_set_auto_switch(self, conn: Connection, params: dict) -> dict:
+        rules_raw = params.get("rules")
+        if not isinstance(rules_raw, list):
+            raise JsonRpcError(ERROR_INVALID_PARAMS, "'rules' must be a list")
+        try:
+            rules = [AutoSwitchRule.from_dict(r) for r in rules_raw]
+        except (KeyError, ValueError, TypeError) as exc:
+            raise JsonRpcError(ERROR_INVALID_PARAMS, f"invalid auto-switch rule: {exc}") from exc
+        saved = self.state.set_auto_switch(rules)
+        return {"rules": [r.to_dict() for r in saved]}
+
+    async def _h_daemon_status(self, conn: Connection, params: dict) -> dict:
+        gpus = await self._call_driver(self.driver.list_gpus)
+        watchdog_state = self.watchdog.status() if self.watchdog is not None else None
+        if watchdog_state is None:
+            from shared.protocol import WatchdogState
+
+            watchdog_state = WatchdogState(armed=False, last_event=None)
+        status = DaemonStatus(
+            uptime_s=time.monotonic() - self._start_ts,
+            connections=len(self._connections),
+            driver=self.driver.name,
+            gpus=[g.id for g in gpus],
+            watchdog=watchdog_state,
+            applied=self.state.all_applied(),
+        )
+        return status.to_dict()
+
+    async def _h_shutdown(self, conn: Connection, params: dict) -> dict:
+        if self.platform != "windows":
+            # docs/SAFETY.md S5: only the socket owner's UID may shut the daemon down.
+            if self._own_uid is None or conn.uid is None or conn.uid != self._own_uid:
+                raise JsonRpcError(ERROR_UNAUTHORIZED, "shutdown must come from the socket owner's UID")
+        # Windows named-pipe access control is enforced by the pipe's DACL
+        # at connect time, not per-request, so any connected pipe client is
+        # by construction the pipe owner (docs/PROTOCOL.md).
+        if self._on_shutdown is not None:
+            asyncio.create_task(self._on_shutdown())
+        return {"ok": True}

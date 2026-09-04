@@ -16,7 +16,7 @@ import copy
 import pytest
 
 from daemon.drivers import win_adlx as w
-from daemon.drivers.base import DriverError, Unsupported
+from daemon.drivers.win_adlx import DriverError, Unsupported
 from shared import safety
 from shared.protocol import FAN_MODE_AUTO, FAN_MODE_CURVE, FAN_MODE_MANUAL
 
@@ -263,7 +263,7 @@ def test_lookup_unknown_gpu_raises_driver_error(driver):
 
 
 def test_get_telemetry_maps_all_fields(driver):
-    sample = driver.get_telemetry("0")
+    sample = driver.read_telemetry("0")
     assert sample.gpu == "0"
     assert sample.awake is True
     assert sample.temp_c.junction == 68.5
@@ -282,7 +282,7 @@ def test_get_telemetry_maps_all_fields(driver):
 
 def test_get_telemetry_fan_pwm_reflects_manual_flat_curve(fake_binding, driver):
     driver.set_fan_mode("0", "manual", pwm_pct=55)
-    sample = driver.get_telemetry("0")
+    sample = driver.read_telemetry("0")
     assert sample.fan_pwm_pct == 55.0
 
 
@@ -307,6 +307,13 @@ def test_get_state_reports_stock_false_after_voltage_mutation(fake_binding, driv
     assert state.voltage_offset_mv == -50
 
 
+def test_get_state_reports_stock_false_after_power_cap_mutation(fake_binding, driver):
+    driver.set_power_cap("0", 300.0)
+    state = driver.get_state("0")
+    assert state.stock is False
+    assert state.power_cap_w == 300.0
+
+
 # ---------------------------------------------------------------------------
 # Mutations: call sequence + read-back
 # ---------------------------------------------------------------------------
@@ -318,7 +325,7 @@ def test_set_power_cap_validates_snapshots_writes_reads_back(fake_binding, drive
     names = [c[0] for c in fake_binding.calls]
     assert "get_ranges" in names
     assert names.index("get_power_cap_w") < names.index("set_power_cap_w")
-    assert names[-1] == "get_fan_curve"  # read-back via get_state, which reads every field
+    assert "get_fan_curve" in names[-2:]  # read-back via get_state, which reads every field
 
 
 def test_set_power_cap_out_of_range_rejected_before_any_write(fake_binding, driver):
@@ -424,6 +431,24 @@ def test_set_fan_mode_auto_resets_to_factory(fake_binding, driver):
     assert any(c[0] == "reset_to_factory" for c in fake_binding.calls)
 
 
+def test_set_fan_mode_auto_preserves_voltage_power_and_clock_offsets(fake_binding, driver):
+    # ADLX's only "hand fan back to firmware" call is ResetToFactory, which
+    # also resets power/voltage/clock tuning as a side effect. set_fan_mode
+    # must only affect the fan (docs/PROTOCOL.md): the driver has to
+    # snapshot and re-apply the other domains around the reset.
+    driver.set_power_cap("0", 300.0)
+    driver.set_voltage_offset("0", -100)
+    driver.set_clock_offset("0", 150)
+    state = driver.set_fan_mode("0", "auto")
+    assert state.fan.mode == FAN_MODE_AUTO
+    assert state.power_cap_w == 300.0
+    assert state.voltage_offset_mv == -100
+    assert state.clock_offset_mhz == 150
+    assert fake_binding._power_cap["0"] == 300.0
+    assert fake_binding._voltage["0"] == -100
+    assert fake_binding._clock["0"] == 150
+
+
 def test_set_fan_mode_unknown_mode_rejected(fake_binding, driver):
     with pytest.raises(DriverError, match="unknown fan mode"):
         driver.set_fan_mode("0", "bogus")
@@ -511,7 +536,8 @@ def test_driver_list_gpus_empty_and_methods_unsupported_without_dll(monkeypatch)
     for method, args in [
         ("get_limits", ("0",)),
         ("get_state", ("0",)),
-        ("get_telemetry", ("0",)),
+        ("read_telemetry", ("0",)),
+        ("is_awake", ("0",)),
         ("set_power_cap", ("0", 200.0)),
         ("set_voltage_offset", ("0", -50)),
         ("set_clock_offset", ("0", 50)),

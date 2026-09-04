@@ -1,0 +1,265 @@
+"""Starts tunerd --mock in-process on a tmp UNIX socket and exercises the
+full JSON-RPC surface over a real asyncio socket connection: hello,
+list_gpus, get_limits, get_state, subscribe (>=3 telemetry notifications
+with changing values at ~2 Hz), set_power_cap, set_voltage_offset,
+set_fan_curve (valid + OutOfRange + malformed), apply_profile,
+reset_defaults, daemon_status, and shutdown authorization.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+
+import pytest
+
+from daemon.drivers import select_driver
+from daemon.ipc_server import IpcServer
+from daemon.state import DaemonState
+from daemon.watchdog import Watchdog
+from shared.protocol import ERROR_OUT_OF_RANGE, ERROR_UNAUTHORIZED
+
+
+class RpcClient:
+    """A tiny raw JSON-RPC line client for exercising IpcServer directly."""
+
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        self.reader = reader
+        self.writer = writer
+        self._next_id = 1
+        self._pending_notifications: list[dict] = []
+
+    async def call(self, method: str, params: dict | None = None) -> dict:
+        req_id = self._next_id
+        self._next_id += 1
+        msg = {"jsonrpc": "2.0", "method": method, "params": params or {}, "id": req_id}
+        self.writer.write((json.dumps(msg) + "\n").encode())
+        await self.writer.drain()
+        while True:
+            line = await asyncio.wait_for(self.reader.readline(), timeout=5.0)
+            resp = json.loads(line)
+            if resp.get("id") == req_id:
+                return resp
+            if "id" not in resp:
+                # A notification arrived interleaved with our response;
+                # buffer it so read_notification() can still see it.
+                self._pending_notifications.append(resp)
+                continue
+            # A response for some other id (shouldn't happen on our own
+            # reader, but be defensive rather than deadlocking).
+            continue
+
+    async def read_notification(self, method: str | None = None, timeout: float = 5.0) -> dict:
+        for i, msg in enumerate(self._pending_notifications):
+            if method is None or msg.get("method") == method:
+                return self._pending_notifications.pop(i)
+        while True:
+            line = await asyncio.wait_for(self.reader.readline(), timeout=timeout)
+            msg = json.loads(line)
+            if "id" in msg:
+                continue
+            if method is None or msg.get("method") == method:
+                return msg
+            self._pending_notifications.append(msg)
+
+
+@pytest.fixture
+async def daemon_env(tmp_path):
+    socket_path = str(tmp_path / "tunerd.sock")
+    driver = select_driver(True, "linux")
+    state = DaemonState(str(tmp_path / "state"))
+    gpu_ids = [g.id for g in driver.list_gpus()]
+
+    stopped = asyncio.Event()
+
+    async def on_shutdown():
+        stopped.set()
+
+    server = IpcServer(driver, state, socket_path, mock=True, platform="linux", hz_max=2.0, on_shutdown=on_shutdown)
+    watchdog = Watchdog(driver, state, server.notify_all, gpu_ids, poll_interval_s=5.0)
+    server.watchdog = watchdog
+    await watchdog.start()
+    await server.start()
+    try:
+        yield server, driver, socket_path, gpu_ids, stopped
+    finally:
+        await watchdog.stop()
+        await server.stop()
+
+
+async def _connect(socket_path: str) -> RpcClient:
+    reader, writer = await asyncio.open_unix_connection(path=socket_path)
+    return RpcClient(reader, writer)
+
+
+@pytest.mark.asyncio
+async def test_hello(daemon_env):
+    server, driver, socket_path, gpu_ids, stopped = daemon_env
+    client = await _connect(socket_path)
+    resp = await client.call("hello", {"client": "pytest", "version": "0.0"})
+    assert "result" in resp
+    info = resp["result"]
+    assert info["name"] == "tunerd"
+    assert info["mock"] is True
+    assert info["driver"] == "mock"
+    client.writer.close()
+
+
+@pytest.mark.asyncio
+async def test_list_gpus_and_limits_and_state(daemon_env):
+    server, driver, socket_path, gpu_ids, stopped = daemon_env
+    client = await _connect(socket_path)
+    resp = await client.call("list_gpus")
+    gpus = resp["result"]
+    assert len(gpus) == len(gpu_ids)
+    gpu = gpus[0]["id"]
+
+    limits_resp = await client.call("get_limits", {"gpu": gpu})
+    assert limits_resp["result"]["gpu"] == gpu
+    assert limits_resp["result"]["power_cap_w"]["max"] > limits_resp["result"]["power_cap_w"]["min"]
+
+    state_resp = await client.call("get_state", {"gpu": gpu})
+    assert state_resp["result"]["gpu"] == gpu
+    assert state_resp["result"]["stock"] is True
+    client.writer.close()
+
+
+@pytest.mark.asyncio
+async def test_subscribe_receives_multiple_changing_telemetry(daemon_env):
+    server, driver, socket_path, gpu_ids, stopped = daemon_env
+    gpu = gpu_ids[0]
+    driver.set_test_load_override(gpu, 60.0)
+    client = await _connect(socket_path)
+    resp = await client.call("subscribe", {"gpu": gpu, "hz": 2.0})
+    assert resp["result"] == {"subscribed": True}
+
+    samples = []
+    for _ in range(4):
+        notif = await client.read_notification("telemetry", timeout=5.0)
+        samples.append(notif["params"])
+
+    assert len(samples) >= 3
+    assert all(s["gpu"] == gpu for s in samples)
+    timestamps = [s["ts"] for s in samples]
+    assert timestamps == sorted(timestamps)
+    assert len(set(round(t, 3) for t in timestamps)) > 1
+
+    unsub = await client.call("unsubscribe", {"gpu": gpu})
+    assert unsub["result"] == {"subscribed": False}
+    client.writer.close()
+
+
+@pytest.mark.asyncio
+async def test_set_power_cap_and_voltage_offset(daemon_env):
+    server, driver, socket_path, gpu_ids, stopped = daemon_env
+    gpu = gpu_ids[0]
+    client = await _connect(socket_path)
+
+    limits = (await client.call("get_limits", {"gpu": gpu}))["result"]
+    target = (limits["power_cap_w"]["min"] + limits["power_cap_w"]["max"]) / 2
+
+    resp = await client.call("set_power_cap", {"gpu": gpu, "watts": target})
+    assert resp["result"]["power_cap_w"] == target
+
+    resp2 = await client.call("set_voltage_offset", {"gpu": gpu, "mv": -80})
+    assert resp2["result"]["voltage_offset_mv"] == -80
+
+    # state_changed notifications were broadcast for both mutations.
+    n1 = await client.read_notification("state_changed")
+    assert n1["params"]["gpu"] == gpu
+    client.writer.close()
+
+
+@pytest.mark.asyncio
+async def test_set_fan_curve_valid_and_errors(daemon_env):
+    server, driver, socket_path, gpu_ids, stopped = daemon_env
+    gpu = gpu_ids[0]
+    client = await _connect(socket_path)
+
+    ok = await client.call("set_fan_curve", {"gpu": gpu, "points": [[30, 20], [60, 40], [90, 85]]})
+    assert ok["result"]["fan"]["mode"] == "curve"
+
+    bad_range = await client.call(
+        "set_fan_curve", {"gpu": gpu, "points": [[30, 20], [60, 40], [90, 10]]}
+    )
+    assert "error" in bad_range
+    assert bad_range["error"]["code"] == ERROR_OUT_OF_RANGE
+
+    bad_shape = await client.call("set_fan_curve", {"gpu": gpu, "points": [[30, 20]]})
+    assert "error" in bad_shape
+    assert bad_shape["error"]["code"] == ERROR_OUT_OF_RANGE
+    client.writer.close()
+
+
+@pytest.mark.asyncio
+async def test_apply_profile_and_reset_defaults(daemon_env):
+    server, driver, socket_path, gpu_ids, stopped = daemon_env
+    gpu = gpu_ids[0]
+    client = await _connect(socket_path)
+
+    profiles_resp = await client.call("list_profiles")
+    profiles = profiles_resp["result"]
+    assert any(p["name"] == "Efficiency" for p in profiles)
+    efficiency = next(p for p in profiles if p["name"] == "Efficiency")
+
+    applied = await client.call("apply_profile", {"gpu": gpu, "profile": efficiency})
+    assert applied["result"]["voltage_offset_mv"] == -100
+    assert applied["result"]["profile"] == "Efficiency"
+    assert applied["result"]["fan"]["mode"] == "curve"
+
+    reset = await client.call("reset_defaults", {"gpu": gpu})
+    assert reset["result"]["voltage_offset_mv"] == 0
+    assert reset["result"]["stock"] is True
+    client.writer.close()
+
+
+@pytest.mark.asyncio
+async def test_daemon_status(daemon_env):
+    server, driver, socket_path, gpu_ids, stopped = daemon_env
+    client = await _connect(socket_path)
+    resp = await client.call("daemon_status")
+    status = resp["result"]
+    assert status["driver"] == "mock"
+    assert set(status["gpus"]) == set(gpu_ids)
+    assert status["watchdog"]["armed"] is True
+    assert status["connections"] >= 1
+    client.writer.close()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_authorized_from_socket_owner(daemon_env):
+    server, driver, socket_path, gpu_ids, stopped = daemon_env
+    client = await _connect(socket_path)
+    resp = await client.call("shutdown")
+    assert resp["result"] == {"ok": True}
+    await asyncio.wait_for(stopped.wait(), timeout=5.0)
+    client.writer.close()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_rejected_from_other_uid(daemon_env, monkeypatch):
+    server, driver, socket_path, gpu_ids, stopped = daemon_env
+    client = await _connect(socket_path)
+    # Force the peer-uid check to look like a different user.
+    monkeypatch.setattr(IpcServer, "_peer_uid", staticmethod(lambda writer: os.getuid() + 12345))
+    # Reconnect so the new connection picks up the patched uid resolution.
+    client.writer.close()
+    client = await _connect(socket_path)
+    resp = await client.call("shutdown")
+    assert "error" in resp
+    assert resp["error"]["code"] == ERROR_UNAUTHORIZED
+    assert not stopped.is_set()
+    client.writer.close()
+
+
+@pytest.mark.asyncio
+async def test_locked_gpu_rejects_mutations(daemon_env):
+    server, driver, socket_path, gpu_ids, stopped = daemon_env
+    gpu = gpu_ids[0]
+    server.watchdog._locked[gpu] = True
+    client = await _connect(socket_path)
+    resp = await client.call("set_voltage_offset", {"gpu": gpu, "mv": -50})
+    assert "error" in resp
+    assert resp["error"]["code"] == 1006
+    client.writer.close()
