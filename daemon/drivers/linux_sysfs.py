@@ -56,14 +56,19 @@ import os
 import pathlib
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as dataclasses_replace
+from typing import TYPE_CHECKING
 
 from daemon.drivers.base import BaseDriver
+from shared import safety
 from shared.protocol import (
     ERROR_DRIVER_ERROR,
     ERROR_GPU_ASLEEP,
     ERROR_GPU_NOT_FOUND,
     ERROR_UNSUPPORTED,
+    LIMITS_SOURCE_CACHED,
+    LIMITS_SOURCE_LIVE,
+    LIMITS_SOURCE_UNKNOWN,
     ClockSample,
     FanState,
     GpuInfo,
@@ -76,6 +81,9 @@ from shared.protocol import (
     TempLimits,
     TempSample,
 )
+
+if TYPE_CHECKING:
+    from daemon.state import DaemonState, LimitsCache
 
 #: PCI vendor id for AMD.
 VENDOR_AMD = "0x1002"
@@ -141,11 +149,19 @@ class _GpuHandle:
     clock_offset_range_mhz: tuple[float, float] | None
     temp_labels: dict[str, str] = field(default_factory=dict)  # label -> "tempN"
     fully_probed: bool = True
+    #: Cached from the last awake full probe (docs/SAFETY.md S2): reading
+    #: mem_info_vram_total is only ever safe while awake, so a suspended
+    #: reused-handle must reuse this cached value instead of re-reading it.
+    vram_mb: int | None = None
 
     # Cached "last known while awake" state, used so get_state() can answer
-    # without touching hwmon while the card is suspended.
-    last_power_cap_w: float = 0.0
-    last_voltage_offset_mv: int = 0
+    # without touching hwmon while the card is suspended. None means
+    # "genuinely unknown" (never observed while awake and no on-disk
+    # cache yet) and must never be reported to callers as 0 (docs/SAFETY.md
+    # S2 / W3b): a fabricated 0 W power cap or 0 mV offset both read as
+    # valid, safety.clamp()-acceptable values.
+    last_power_cap_w: float | None = None
+    last_voltage_offset_mv: int | None = None
     last_clock_offset_mhz: int | None = None
     last_fan: FanState = field(default_factory=lambda: FanState(mode="auto", pwm_pct=None, curve=None))
     last_stock: bool = True
@@ -156,12 +172,30 @@ class LinuxSysfsDriver(BaseDriver):
 
     name = "amdgpu"
 
-    def __init__(self, sysfs_root: str | os.PathLike = "/sys", require_root: bool = True):
+    def __init__(
+        self,
+        sysfs_root: str | os.PathLike = "/sys",
+        require_root: bool = True,
+        state: "DaemonState | None" = None,
+    ):
         self._root = sysfs_root if isinstance(sysfs_root, pathlib.PurePath) else pathlib.Path(sysfs_root)
         self._pci_devices_dir = self._root / "bus" / "pci" / "devices"
         self._require_root_check = require_root
         self._handles: dict[str, _GpuHandle] = {}
         self._fan_curves: dict[str, list[list[float]]] = {}
+        #: docs/SAFETY.md S2 / W3b: the daemon's persisted state, used for
+        #: (a) the per-GPU-identity `Limits` cache so a card that has never
+        #: been probed while awake can still answer get_limits with real
+        #: ranges, and (b) the last-applied `GpuState` so get_state while
+        #: asleep never fabricates zeros. Optional so tests can construct a
+        #: driver with no persistence at all (falls back to nulls/unknown).
+        self._state = state
+        self._limits_cache = state.limits_cache if state is not None else None
+        #: GPU ids whose Limits cache has already been refreshed since the
+        #: last time they were observed asleep (or since driver start);
+        #: cleared whenever the card is next seen suspended so the next
+        #: wake triggers exactly one refresh (comment thread item (b)).
+        self._awake_refreshed: set[str] = set()
 
     # -----------------------------------------------------------------
     # Low-level sysfs I/O (every read/write funnels through these two so
@@ -245,25 +279,59 @@ class LinuxSysfsDriver(BaseDriver):
         prior = self._handles.get(pci_id)
         if status == "suspended":
             # S2: never probe hwmon / pp_* while asleep. Reuse the previous
-            # full probe if we have one; otherwise report a minimally
-            # populated handle and mark it for re-probe once seen awake.
+            # full probe if we have one; otherwise build a capability-only
+            # handle using PM-safe *existence* checks (os.path.exists /
+            # os.stat on hwmon/power1_cap*, pwm1, pwm1_enable,
+            # pp_od_clk_voltage): stat() on a sysfs attribute does not
+            # invoke the attribute's show() method and does not wake the
+            # card, unlike read_text(). This lets `supports.*` and the
+            # GUI reflect real capabilities instead of going dark just
+            # because the card happens to be asleep the first time it's
+            # seen (W3b).
             if prior is not None and prior.fully_probed:
+                self._awake_refreshed.discard(pci_id)
                 return _GpuHandle(
                     **{**prior.__dict__, "supports_runtime_pm": supports_runtime_pm}
                 )
+            # Card asleep and never fully probed (or a previous probe was
+            # itself only existence-based): mark it for re-probe once
+            # actually seen awake, but still report best-effort capability
+            # existence right now so list_gpus()/get_limits() don't have
+            # to lie about the card supporting nothing.
+            self._awake_refreshed.discard(pci_id)
+            hwmon_dir = self._find_hwmon_dir(device_dir)  # directory listing only, no attribute content read
+            supports_power_cap = bool(
+                hwmon_dir
+                and (hwmon_dir / "power1_cap_min").exists()
+                and (hwmon_dir / "power1_cap_max").exists()
+            )
+            supports_fan_control = bool(
+                hwmon_dir and (hwmon_dir / "pwm1").exists() and (hwmon_dir / "pwm1_enable").exists()
+            )
+            od_path = device_dir / "pp_od_clk_voltage"
+            has_od = od_path.exists()
+            # Existence alone can't distinguish the RDNA3/4 offset form
+            # from the legacy absolute-clock form (that needs the file's
+            # *contents*, which S2 forbids reading here); optimistically
+            # report support when the file exists. `_probe_device` runs
+            # again and corrects this the first time the card is seen
+            # awake.
+            supports_voltage_offset = has_od
+            supports_clock_offset = has_od
+            name = VENDOR_PRODUCT_TABLE.get(device_id, f"AMD GPU {device_id}")
             return _GpuHandle(
                 pci_id=pci_id,
                 device_dir=device_dir,
-                hwmon_dir=None,
+                hwmon_dir=hwmon_dir,
                 vendor_id=vendor_id,
                 device_id=device_id,
                 subsystem=subsystem,
-                name=self._read(device_dir / "product_name") if (device_dir / "product_name").exists() else VENDOR_PRODUCT_TABLE.get(device_id, f"AMD GPU {device_id}"),
+                name=name,
                 supports_runtime_pm=supports_runtime_pm,
-                supports_power_cap=False,
-                supports_voltage_offset=False,
-                supports_clock_offset=False,
-                supports_fan_control=False,
+                supports_power_cap=supports_power_cap,
+                supports_voltage_offset=supports_voltage_offset,
+                supports_clock_offset=supports_clock_offset,
+                supports_fan_control=supports_fan_control,
                 power_cap_range_w=None,
                 voltage_offset_range_mv=None,
                 clock_offset_range_mhz=None,
@@ -298,6 +366,14 @@ class LinuxSysfsDriver(BaseDriver):
 
         supports_fan_control = bool(hwmon_dir and (hwmon_dir / "pwm1").exists())
 
+        vram_mb = None
+        vram_total_path = device_dir / "mem_info_vram_total"
+        if vram_total_path.exists():
+            try:
+                vram_mb = int(int(self._read(vram_total_path)) / (1024 * 1024))
+            except (OSError, ValueError):
+                vram_mb = None
+
         return _GpuHandle(
             pci_id=pci_id,
             device_dir=device_dir,
@@ -316,8 +392,9 @@ class LinuxSysfsDriver(BaseDriver):
             clock_offset_range_mhz=od_info.sclk_offset_range if od_info else None,
             temp_labels=temp_labels,
             fully_probed=True,
-            last_power_cap_w=power_cap_range_w[2] if power_cap_range_w else 0.0,
-            last_voltage_offset_mv=int(od_info.vddgfx_offset_mv) if od_info and od_info.vddgfx_offset_mv is not None else 0,
+            vram_mb=vram_mb,
+            last_power_cap_w=power_cap_range_w[2] if power_cap_range_w else None,
+            last_voltage_offset_mv=int(od_info.vddgfx_offset_mv) if od_info and od_info.vddgfx_offset_mv is not None else (0 if supports_voltage_offset else None),
             last_clock_offset_mhz=int(od_info.sclk_offset_mhz) if od_info and od_info.sclk_offset_mhz is not None else None,
         )
 
@@ -373,13 +450,10 @@ class LinuxSysfsDriver(BaseDriver):
         return info
 
     def _handle_to_gpu_info(self, handle: _GpuHandle) -> GpuInfo:
-        vram_mb = None
-        vram_total_path = handle.device_dir / "mem_info_vram_total"
-        if handle.fully_probed and vram_total_path.exists():
-            try:
-                vram_mb = int(int(self._read(vram_total_path)) / (1024 * 1024))
-            except (OSError, ValueError):
-                vram_mb = None
+        # docs/SAFETY.md S2: vram total is only ever read during a real
+        # (awake) `_probe_device` call and cached on the handle
+        # (`handle.vram_mb`); never re-read here, since this method also
+        # runs for a suspended card's reused handle.
         return GpuInfo(
             id=handle.pci_id,
             name=handle.name,
@@ -388,7 +462,7 @@ class LinuxSysfsDriver(BaseDriver):
             subsystem=handle.subsystem,
             bus=handle.pci_id,
             driver=AMDGPU_DRIVER_NAME,
-            vram_mb=vram_mb,
+            vram_mb=handle.vram_mb,
             supports=_supports_from_handle(handle),
         )
 
@@ -431,17 +505,25 @@ class LinuxSysfsDriver(BaseDriver):
     # Limits / state / telemetry
     # -----------------------------------------------------------------
 
-    def get_limits(self, gpu: str) -> Limits:
-        handle = self._get_handle(gpu)
+    @staticmethod
+    def _gpu_identity(handle: _GpuHandle) -> str:
+        """Stable per-GPU identity for the Limits cache (docs/SAFETY.md S2 /
+        W3b): vendor:device:subsystem, never a PCI address (which can
+        change slot) and never a cardN index."""
+        return f"{handle.vendor_id}:{handle.device_id}:{handle.subsystem or ''}"
+
+    def _build_live_limits(self, handle: _GpuHandle) -> Limits:
+        """Build a `Limits` from a fully-probed (awake-read) handle. Never
+        called for a handle that was only existence-probed while asleep."""
         power_cap_w = (
             Range(min=handle.power_cap_range_w[0], max=handle.power_cap_range_w[1], default=handle.power_cap_range_w[2])
             if handle.power_cap_range_w
-            else Range(min=0.0, max=0.0, default=0.0)
+            else Range(min=None, max=None, default=None)
         )
         voltage_offset_mv = (
             Range(min=handle.voltage_offset_range_mv[0], max=handle.voltage_offset_range_mv[1])
             if handle.voltage_offset_range_mv
-            else Range(min=0.0, max=0.0)
+            else Range(min=None, max=None)
         )
         clock_offset_mhz = (
             Range(min=handle.clock_offset_range_mhz[0], max=handle.clock_offset_range_mhz[1])
@@ -451,30 +533,110 @@ class LinuxSysfsDriver(BaseDriver):
         fan_pwm_pct = Range(min=0.0, max=100.0)
         temp_c = TempLimits(max_safe=90.0, emergency=95.0)
         return Limits(
-            gpu=gpu,
+            gpu=handle.pci_id,
             power_cap_w=power_cap_w,
             voltage_offset_mv=voltage_offset_mv,
             clock_offset_mhz=clock_offset_mhz,
             fan_pwm_pct=fan_pwm_pct,
             temp_c=temp_c,
+            source=LIMITS_SOURCE_LIVE,
+        )
+
+    def _refresh_limits_cache(self, handle: _GpuHandle) -> None:
+        """Persist the live Limits for `handle` to the on-disk per-identity
+        cache (docs card body: "the daemon must refresh the cache
+        automatically on the first awake telemetry read"). No-op if this
+        driver has no `DaemonState` (e.g. a bare test driver) or the
+        handle hasn't actually been probed while awake yet."""
+        if self._limits_cache is None or not handle.fully_probed:
+            return
+        self._limits_cache.save(self._gpu_identity(handle), self._build_live_limits(handle))
+        self._awake_refreshed.add(handle.pci_id)
+
+    def _reprobe_on_wake(self, handle: _GpuHandle) -> _GpuHandle:
+        """If `handle` was only existence-probed (built while the card was
+        suspended), and the caller has already established the card is now
+        actually awake, run one real full probe (reads hwmon/pp_* content,
+        legitimate now that we're awake) so capabilities/ranges are fresh,
+        and refresh the on-disk Limits cache for this wake. A no-op once
+        `fully_probed` is already True."""
+        if handle.fully_probed:
+            return handle
+        fresh = self._probe_device(handle.device_dir)
+        if fresh is None or not fresh.fully_probed:
+            return handle
+        self._handles[handle.pci_id] = fresh
+        self._refresh_limits_cache(fresh)
+        return fresh
+
+    def get_limits(self, gpu: str) -> Limits:
+        handle = self._get_handle(gpu)
+        awake, _, _ = self._read_pm_state(handle)
+
+        if awake:
+            handle = self._reprobe_on_wake(handle)
+            if handle.fully_probed:
+                if handle.pci_id not in self._awake_refreshed:
+                    self._refresh_limits_cache(handle)
+                return dataclasses_replace(self._build_live_limits(handle), gpu=gpu)
+            # Awake but genuinely un-probeable (e.g. hwmon never appeared);
+            # fall through to the cached/unknown path below like an asleep
+            # card would, since there is nothing live to report.
+
+        # Asleep (or awake-but-unprobeable): S2 forbids reading hwmon/pp_*
+        # here while asleep, so answer from the per-identity cache if one
+        # exists; otherwise the range is genuinely unknown -> nulls, never
+        # fabricated zeros (docs/SAFETY.md S1: a 0 W cap must never look
+        # like a valid, safety.clamp()-acceptable value).
+        identity = self._gpu_identity(handle)
+        cached = self._limits_cache.load(identity) if self._limits_cache is not None else None
+        if cached is not None:
+            return dataclasses_replace(cached, gpu=gpu, source=LIMITS_SOURCE_CACHED)
+        return Limits(
+            gpu=gpu,
+            power_cap_w=Range(min=None, max=None, default=None),
+            voltage_offset_mv=Range(min=None, max=None),
+            clock_offset_mhz=Range(min=None, max=None) if handle.supports_clock_offset else None,
+            fan_pwm_pct=Range(min=0.0, max=100.0),
+            temp_c=TempLimits(max_safe=90.0, emergency=95.0),
+            source=LIMITS_SOURCE_UNKNOWN,
         )
 
     def get_state(self, gpu: str) -> GpuState:
         handle = self._get_handle(gpu)
         awake, pm_state, _ = self._read_pm_state(handle)
 
-        if not awake:
+        if awake:
+            handle = self._reprobe_on_wake(handle)
+        else:
             # S2: no hwmon/pp_* reads while suspended; answer from the
-            # last-known-while-awake cache.
+            # in-process last-known-while-awake cache, falling back to the
+            # daemon's persisted last-applied GpuState (docs/SAFETY.md S4)
+            # for any field this process hasn't itself observed awake yet.
+            # A field stays `None` (never a fabricated 0.0) only when
+            # neither source has ever recorded it.
+            power_cap_w = handle.last_power_cap_w
+            voltage_offset_mv = handle.last_voltage_offset_mv
+            clock_offset_mhz = handle.last_clock_offset_mhz
+            fan = handle.last_fan
+            stock = handle.last_stock
+            persisted = self._state.last_applied(gpu) if self._state is not None else None
+            if persisted is not None:
+                if power_cap_w is None:
+                    power_cap_w = persisted.power_cap_w
+                if voltage_offset_mv is None:
+                    voltage_offset_mv = persisted.voltage_offset_mv
+                if clock_offset_mhz is None:
+                    clock_offset_mhz = persisted.clock_offset_mhz
             return GpuState(
                 gpu=gpu,
-                power_cap_w=handle.last_power_cap_w,
-                voltage_offset_mv=handle.last_voltage_offset_mv,
-                clock_offset_mhz=handle.last_clock_offset_mhz,
-                fan=handle.last_fan,
+                power_cap_w=power_cap_w,
+                voltage_offset_mv=voltage_offset_mv,
+                clock_offset_mhz=clock_offset_mhz,
+                fan=fan,
                 profile=None,
                 runtime_pm=pm_state,
-                stock=handle.last_stock,
+                stock=stock,
                 ts=time.time(),
             )
 
@@ -555,6 +717,18 @@ class LinuxSysfsDriver(BaseDriver):
                 vram_used_mb=None,
                 voltage_mv=None,
             )
+
+        # docs card body: "the daemon must refresh the cache automatically
+        # on the first awake telemetry read". If this handle was only
+        # existence-probed (built while asleep, W3b), do the one real
+        # probe now and persist the resulting Limits.
+        handle = self._reprobe_on_wake(handle)
+        # Even an already-fully-probed handle should get its Limits cache
+        # refreshed the first time telemetry observes it awake this run
+        # (e.g. daemon restarted while the card was already awake, so the
+        # cache on disk may be stale or missing).
+        if handle.pci_id not in self._awake_refreshed:
+            self._refresh_limits_cache(handle)
 
         hwmon = handle.hwmon_dir
         temp_c = TempSample(
@@ -654,21 +828,50 @@ class LinuxSysfsDriver(BaseDriver):
     # on failure -> return read-back GpuState)
     # -----------------------------------------------------------------
 
-    def _assert_awake_for_mutation(self, handle: _GpuHandle, wake: bool = False) -> None:
+    def _assert_awake_for_mutation(self, handle: _GpuHandle, wake: bool = False) -> bool:
+        """Returns whether the GPU was awake. Raises GpuAsleep unless the
+        card is awake or the caller passed `wake=True` (docs/SAFETY.md S2:
+        "if the write path needs the card awake, raise GpuAsleep unless
+        params carry wake:true")."""
         awake, _, _ = self._read_pm_state(handle)
         if not awake and not wake:
             raise JsonRpcError(ERROR_GPU_ASLEEP, f"GPU {handle.pci_id} is runtime-suspended; wake it before mutating state, or pass wake=true")
         # Note: this driver cannot programmatically force a wake through
         # sysfs alone (the amdgpu runtime PM core wakes the device on the
         # next actual register access a write triggers); `wake=True` simply
-        # permits the write to proceed instead of short-circuiting here.
+        # permits the write to proceed instead of short-circuiting here (a
+        # sysfs read/write of a hwmon attribute is itself what wakes the
+        # card).
+        return awake
+
+    def _validate_against_cached_limits(self, gpu: str, *, power_cap_w: float | None = None,
+                                         voltage_offset_mv: int | None = None, clock_offset_mhz: int | None = None) -> None:
+        """docs/SAFETY.md S2: "Mutations on a sleeping GPU: validate
+        against cached limits". Called only on the asleep+wake=true path.
+        If no cache exists yet (`get_limits` would answer `source="unknown"`
+        with null ranges), there is nothing to validate against here; the
+        write-then-read-back check each mutation already performs is the
+        remaining safety net in that case."""
+        limits = self.get_limits(gpu)
+        if limits.source == LIMITS_SOURCE_UNKNOWN:
+            return
+        if power_cap_w is not None:
+            safety.validate_power_cap_w(power_cap_w, limits.power_cap_w.min, limits.power_cap_w.max)
+        if voltage_offset_mv is not None:
+            safety.validate_voltage_offset_mv(voltage_offset_mv, limits.voltage_offset_mv.min, limits.voltage_offset_mv.max)
+        if clock_offset_mhz is not None:
+            driver_min = limits.clock_offset_mhz.min if limits.clock_offset_mhz else None
+            driver_max = limits.clock_offset_mhz.max if limits.clock_offset_mhz else None
+            safety.validate_clock_offset_mhz(clock_offset_mhz, driver_min, driver_max)
 
     def set_power_cap(self, gpu: str, watts: float, *, wake: bool = False) -> GpuState:
         handle = self._get_handle(gpu)
         self._require_root()
-        self._assert_awake_for_mutation(handle, wake)
+        awake = self._assert_awake_for_mutation(handle, wake)
         if not handle.supports_power_cap or not handle.hwmon_dir:
             raise JsonRpcError(ERROR_UNSUPPORTED, f"GPU {gpu} does not report a power cap range")
+        if not awake:
+            self._validate_against_cached_limits(gpu, power_cap_w=watts)
 
         cap_path = handle.hwmon_dir / "power1_cap"
         snapshot = self._read(cap_path) if cap_path.exists() else None
@@ -686,17 +889,27 @@ class LinuxSysfsDriver(BaseDriver):
             if isinstance(exc, JsonRpcError):
                 raise
             raise JsonRpcError(ERROR_DRIVER_ERROR, f"failed to set power cap for {gpu}: {exc}") from exc
+        # A successful write while asleep+wake=True is confirmed by the
+        # driver's own read-back above, but the fake/real sysfs PM status
+        # file doesn't necessarily flip to "active" synchronously with a
+        # single register write, so get_state()'s own suspended-branch
+        # read would otherwise still answer from the *pre*-write cache.
+        # Update the in-memory cache directly so the read-back below is
+        # never stale.
+        handle.last_power_cap_w = new_uw / 1_000_000
         return self.get_state(gpu)
 
     def set_voltage_offset(self, gpu: str, mv: int, *, wake: bool = False) -> GpuState:
         handle = self._get_handle(gpu)
         self._require_root()
-        self._assert_awake_for_mutation(handle, wake)
+        awake = self._assert_awake_for_mutation(handle, wake)
         if not handle.supports_voltage_offset:
             raise JsonRpcError(ERROR_UNSUPPORTED, f"GPU {gpu} does not support a voltage offset")
+        if not awake:
+            self._validate_against_cached_limits(gpu, voltage_offset_mv=mv)
 
         od_path = handle.device_dir / "pp_od_clk_voltage"
-        snapshot_mv = handle.last_voltage_offset_mv
+        snapshot_mv = handle.last_voltage_offset_mv or 0
         try:
             self.write_sysfs(od_path, f"vo {int(mv)}\n")
             self.write_sysfs(od_path, "c\n")
@@ -712,14 +925,17 @@ class LinuxSysfsDriver(BaseDriver):
             if isinstance(exc, JsonRpcError):
                 raise
             raise JsonRpcError(ERROR_DRIVER_ERROR, f"failed to set voltage offset for {gpu}: {exc}") from exc
+        handle.last_voltage_offset_mv = int(mv)
         return self.get_state(gpu)
 
     def set_clock_offset(self, gpu: str, mhz: int, *, wake: bool = False) -> GpuState:
         handle = self._get_handle(gpu)
         self._require_root()
-        self._assert_awake_for_mutation(handle, wake)
+        awake = self._assert_awake_for_mutation(handle, wake)
         if not handle.supports_clock_offset:
             raise JsonRpcError(ERROR_UNSUPPORTED, f"GPU {gpu} does not support a clock offset")
+        if not awake:
+            self._validate_against_cached_limits(gpu, clock_offset_mhz=mhz)
 
         od_path = handle.device_dir / "pp_od_clk_voltage"
         snapshot_mhz = handle.last_clock_offset_mhz or 0
@@ -738,6 +954,7 @@ class LinuxSysfsDriver(BaseDriver):
             if isinstance(exc, JsonRpcError):
                 raise
             raise JsonRpcError(ERROR_DRIVER_ERROR, f"failed to set clock offset for {gpu}: {exc}") from exc
+        handle.last_clock_offset_mhz = int(mhz)
         return self.get_state(gpu)
 
     def set_fan_mode(self, gpu: str, mode: str, pwm_pct: int | None = None, *, wake: bool = False) -> GpuState:

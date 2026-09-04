@@ -368,10 +368,16 @@ class GpuInfo:
 
 @dataclasses.dataclass
 class Range:
-    """A generic {min, max} (and optionally default) numeric range."""
+    """A generic {min, max} (and optionally default) numeric range.
 
-    min: float
-    max: float
+    `min`/`max` are `None` when the range is genuinely unknown (e.g. a
+    Linux GPU that has never been probed while awake and has no cached
+    Limits yet, docs/SAFETY.md S2 / W3b): callers must treat a `None`
+    bound as "unknown", never as 0.
+    """
+
+    min: float | None
+    max: float | None
     default: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -400,6 +406,18 @@ class TempLimits:
         return cls(max_safe=d["max_safe"], emergency=d["emergency"])
 
 
+#: Valid values for `Limits.source` (docs/PROTOCOL.md, docs/SAFETY.md S2):
+#: "live" the values were just read from awake hardware (the default, for
+#: every driver that doesn't set it explicitly, e.g. mock/ADLX); "cached"
+#: the GPU is asleep and these are the last known-while-awake values loaded
+#: from disk; "unknown" no cache exists yet (never-probed sleeping GPU) and
+#: the ranges are nulls, not zeros.
+LIMITS_SOURCE_LIVE = "live"
+LIMITS_SOURCE_CACHED = "cached"
+LIMITS_SOURCE_UNKNOWN = "unknown"
+LIMITS_SOURCES = frozenset({LIMITS_SOURCE_LIVE, LIMITS_SOURCE_CACHED, LIMITS_SOURCE_UNKNOWN})
+
+
 @dataclasses.dataclass
 class Limits:
     gpu: str
@@ -408,9 +426,16 @@ class Limits:
     clock_offset_mhz: Range | None
     fan_pwm_pct: Range
     temp_c: TempLimits
+    #: Optional; defaults to "live" for every driver/wire message that
+    #: doesn't specify it (docs/PROTOCOL.md).
+    source: str = LIMITS_SOURCE_LIVE
+
+    def __post_init__(self) -> None:
+        if self.source not in LIMITS_SOURCES:
+            raise ValueError(f"Limits.source must be one of {sorted(LIMITS_SOURCES)}, got {self.source!r}")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "gpu": self.gpu,
             "power_cap_w": self.power_cap_w.to_dict(),
             "voltage_offset_mv": self.voltage_offset_mv.to_dict(),
@@ -418,6 +443,9 @@ class Limits:
             "fan_pwm_pct": self.fan_pwm_pct.to_dict(),
             "temp_c": self.temp_c.to_dict(),
         }
+        if self.source != LIMITS_SOURCE_LIVE:
+            d["source"] = self.source
+        return d
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "Limits":
@@ -433,6 +461,7 @@ class Limits:
             clock_offset_mhz=Range.from_dict(d["clock_offset_mhz"]) if d["clock_offset_mhz"] else None,
             fan_pwm_pct=Range.from_dict(d["fan_pwm_pct"]),
             temp_c=TempLimits.from_dict(d["temp_c"]),
+            source=d.get("source", LIMITS_SOURCE_LIVE),
         )
 
 
@@ -499,8 +528,11 @@ class RuntimePmState:
 @dataclasses.dataclass
 class GpuState:
     gpu: str
-    power_cap_w: float
-    voltage_offset_mv: int
+    #: `None` only when the value is genuinely unknown: an asleep GPU with
+    #: no last-applied/last-read state cached anywhere yet (docs/SAFETY.md
+    #: S2 / W3b). Never a fabricated 0.
+    power_cap_w: float | None
+    voltage_offset_mv: int | None
     clock_offset_mhz: int | None
     fan: FanState
     profile: str | None
