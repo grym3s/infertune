@@ -62,6 +62,37 @@ _PENDING_GPU = "pending"
 
 LaunchTunerdFn = Callable[..., tuple[bool, str]]
 
+#: Substrings that mark a disconnect reason as "the daemon is running but
+#: this session's connect failed with EACCES/PermissionError" (docs body
+#: item 4) rather than "no daemon is listening at all". `IpcBridge`
+#: forwards `str(exc)` from `AsyncIpcClient.connect()`'s failure, which for
+#: a permission-denied UNIX-socket connect is a `PermissionError`
+#: (`str(...)` renders as e.g. "[Errno 13] Permission denied") or, on some
+#: platforms, an OSError whose message mentions "Permission denied".
+_PERMISSION_DENIED_MARKERS = ("permission denied", "errno 13")
+
+
+def _looks_like_permission_denied(reason: str) -> bool:
+    lowered = reason.lower()
+    return any(marker in lowered for marker in _PERMISSION_DENIED_MARKERS)
+
+
+def _permission_denied_message(reason: str) -> str:
+    groups_hint = ""
+    try:
+        import grp
+        import os as _os
+
+        names = sorted({grp.getgrgid(g).gr_name for g in _os.getgroups()} if hasattr(_os, "getgroups") else set())
+        if names:
+            groups_hint = f" Your current groups: {', '.join(names)}."
+    except Exception:
+        pass
+    return (
+        "tunerd is running but your session lacks the tunerd group \u2014 log out and back in "
+        f"(or run: newgrp tunerd) and reconnect.{groups_hint} ({reason})"
+    )
+
 
 class ConnectionBanner(QWidget):
     """Top banner shown while disconnected, with "Launch tunerd" and "Use
@@ -83,8 +114,14 @@ class ConnectionBanner(QWidget):
         layout.addWidget(self.mock_button)
         self.set_message("Not connected to tunerd.")
 
-    def set_message(self, text: str) -> None:
+    def set_message(self, text: str, *, offer_launch: bool = True) -> None:
+        """Update the banner text. `offer_launch=False` (docs body item 4:
+        the EACCES/group-membership case) hides the "Launch tunerd" action
+        entirely, since escalating via pkexec/sudo in that case would spawn
+        a second daemon rather than fix the real problem; only "Use mock
+        mode" remains available."""
         self.text_label.setText(text)
+        self.launch_button.setVisible(offer_launch)
 
 
 class WatchdogAlertBar(QWidget):
@@ -351,7 +388,14 @@ class MainWindow(QMainWindow):
 
     def _on_disconnected(self, reason: str) -> None:
         self.connection_label.setText("disconnected")
-        self.banner.set_message(f"Not connected to tunerd: {reason}")
+        if _looks_like_permission_denied(reason):
+            # docs body item 4: the socket exists and a daemon is
+            # listening, this session just isn't in the tunerd group yet;
+            # never offer to escalate (that would spawn a second daemon
+            # instead of fixing the real problem).
+            self.banner.set_message(_permission_denied_message(reason), offer_launch=False)
+        else:
+            self.banner.set_message(f"Not connected to tunerd: {reason}")
         self.banner.setVisible(True)
         self.daemon_page.set_connected(False)
 

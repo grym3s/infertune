@@ -53,7 +53,11 @@ radeontune/
 3. Every control → IPC call → read-back `GpuState` updates the widgets
    (`state_changed`). No widget stores a value the daemon did not confirm.
 4. Connection loss → banner with **Launch tunerd** / **Use mock mode** buttons;
-   charts freeze with a "disconnected" marker; reconnect with backoff.
+   charts freeze with a "disconnected" marker; reconnect with backoff. An
+   EACCES/PermissionError connect failure (socket exists, this session
+   just isn't in the `tunerd` group yet) hides "Launch tunerd" — offers
+   "Use mock mode" only, and never escalates via pkexec/sudo, since doing
+   so would start a second daemon instead of fixing group membership.
 
 ## Threading
 - Daemon: asyncio; driver calls run in `loop.run_in_executor` (sysfs/ADLX are

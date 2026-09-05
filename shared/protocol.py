@@ -622,6 +622,12 @@ class TelemetrySample:
     busy_pct: float | None
     vram_used_mb: float | None
     voltage_mv: float | None
+    #: Optional (docs/PROTOCOL.md): seconds since the sensor values in this
+    #: sample were actually read from hardware, versus repeated verbatim to
+    #: hold the subscriber's notification cadence while the daemon backs
+    #: off idle sensor reads (docs/SAFETY.md S2/S4). 0.0 for a fresh
+    #: live/asleep read; defaults to 0.0 for any wire message that omits it.
+    stale_s: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -636,6 +642,7 @@ class TelemetrySample:
             "busy_pct": self.busy_pct,
             "vram_used_mb": self.vram_used_mb,
             "voltage_mv": self.voltage_mv,
+            "stale_s": self.stale_s,
         }
 
     @classmethod
@@ -657,6 +664,7 @@ class TelemetrySample:
             busy_pct=d["busy_pct"],
             vram_used_mb=d["vram_used_mb"],
             voltage_mv=d["voltage_mv"],
+            stale_s=float(d.get("stale_s", 0.0)),
         )
 
 

@@ -13,7 +13,13 @@ import signal
 import sys
 import tempfile
 
-from shared.protocol import resolve_endpoint
+from shared.protocol import (
+    METHOD_HELLO,
+    decode,
+    encode,
+    make_request,
+    resolve_endpoint,
+)
 
 from .drivers import select_driver
 from .ipc_server import IpcServer
@@ -21,6 +27,16 @@ from .state import DaemonState
 from .watchdog import Watchdog
 
 log = logging.getLogger("tunerd")
+
+#: Exit code used when an existing tunerd is already answering `hello` on
+#: this endpoint (docs body item 3): startup must never spawn a second
+#: daemon against the same socket/pipe.
+EXIT_ALREADY_RUNNING = 3
+
+#: Timeout for the startup hello probe against a possibly-already-running
+#: daemon, in seconds.
+_STARTUP_PROBE_TIMEOUT_S = 2.0
+
 
 
 def _platform_name() -> str:
@@ -69,18 +85,70 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-async def amain(args: argparse.Namespace) -> None:
+async def _probe_existing_daemon(socket_path: str, platform_name: str, *, timeout: float = _STARTUP_PROBE_TIMEOUT_S) -> bool:
+    """True if something already answers `hello` at `socket_path` (docs body
+    item 3). Self-contained (no dependency on `client.ipc_client`) so a
+    frozen `tunerd` bundle, which does not ship the `client` package
+    (packaging/radeontune.spec), can still run this check. Any failure to
+    connect/handshake (including a stale socket file with nothing
+    listening) is treated as "no existing daemon", never raised.
+    """
+
+    async def _connect():
+        if platform_name == "windows":
+            loop = asyncio.get_running_loop()
+            if hasattr(loop, "connect_pipe"):
+                reader = asyncio.StreamReader(loop=loop)
+                protocol = asyncio.StreamReaderProtocol(reader, loop=loop)
+                transport, _ = await loop.connect_pipe(lambda: protocol, socket_path)  # type: ignore[attr-defined]
+                writer = asyncio.StreamWriter(transport, protocol, reader, loop)
+                return reader, writer
+            host, port_str = socket_path.rsplit(":", 1)
+            return await asyncio.open_connection(host=host, port=int(port_str))
+        return await asyncio.open_unix_connection(path=socket_path)
+
+    try:
+        reader, writer = await asyncio.wait_for(_connect(), timeout=timeout)
+    except Exception:
+        return False
+    try:
+        msg = make_request(METHOD_HELLO, {"client": "tunerd-startup-probe", "version": "0.0"}, 1)
+        writer.write(encode(msg))
+        await writer.drain()
+        line = await asyncio.wait_for(reader.readline(), timeout=timeout)
+        if not line:
+            return False
+        resp = decode(line)
+        return "result" in resp
+    except Exception:
+        return False
+    finally:
+        try:
+            writer.close()
+        except Exception:
+            pass
+
+
+async def amain(args: argparse.Namespace) -> int:
     logging.basicConfig(level=getattr(logging, args.log_level), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
     platform_name = _platform_name()
     state_dir = args.state_dir or _default_state_dir(args.mock)
     state = DaemonState(state_dir)
 
+    socket_path = args.socket or resolve_endpoint(args.mock)
+
+    if await _probe_existing_daemon(socket_path, platform_name):
+        log.error(
+            "tunerd is already running and answering hello at %s; refusing to start a second daemon "
+            "against the same endpoint",
+            socket_path,
+        )
+        return EXIT_ALREADY_RUNNING
+
     driver = select_driver(args.mock, platform_name, state)
     gpu_infos = driver.list_gpus()
     gpu_ids = [g.id for g in gpu_infos]
-
-    socket_path = args.socket or resolve_endpoint(args.mock)
 
     stop_event = asyncio.Event()
 
@@ -96,7 +164,7 @@ async def amain(args: argparse.Namespace) -> None:
         hz_max=args.hz_max,
         on_shutdown=trigger_shutdown,
     )
-    watchdog = Watchdog(driver, state, server.notify_all, gpu_ids)
+    watchdog = Watchdog(driver, state, server.notify_all, gpu_ids, telemetry_source=server)
     server.watchdog = watchdog
 
     loop = asyncio.get_running_loop()
@@ -138,15 +206,15 @@ async def amain(args: argparse.Namespace) -> None:
 
     await watchdog.stop()
     await server.stop()
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
-        asyncio.run(amain(args))
+        return asyncio.run(amain(args))
     except KeyboardInterrupt:
-        pass
-    return 0
+        return 0
 
 
 if __name__ == "__main__":

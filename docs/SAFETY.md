@@ -27,6 +27,13 @@ drivers, the watchdog, and the GUI.
 - Sensor reads re-arm the card's autosuspend: the telemetry poller reads
   sensors at the subscribed rate only while `awake`; when the card is asleep
   it polls only the PM files (every 2 s) and resumes sensor reads on wake.
+  With subscribers and the card awake but idle (`gpu_busy_percent` < 5 %),
+  the daemon backs off to one real sensor read every 9 s (longer than the
+  5 s autosuspend re-arm window) while still emitting `telemetry`
+  notifications at the subscribed rate by repeating the last sample with
+  `awake`/`stale_s` set (docs/PROTOCOL.md). With no subscriber at all, the
+  poll loop reads only the four PM files above — never hwmon/pp_*/
+  gpu_busy_percent/mem_info_* — until something subscribes.
 - Mutations on a sleeping GPU: validate against cached limits; if the write
   requires the card awake, return `GpuAsleep` unless the request carries
   `wake: true`.
@@ -44,6 +51,24 @@ drivers, the watchdog, and the GUI.
   crash recovery on start (re-apply the last applied `GpuState` from
   `state.json` only if the GPU identity matches).
 - Emergency actions never raise; they log and notify.
+- Idle safety (docs card W12): the watchdog itself must never be the
+  thing that keeps a GPU awake. When a GPU has telemetry subscribers, the
+  watchdog's thermal check piggy-backs on the samples that subscription
+  loop already reads (`IpcServer.latest_sample()`) instead of reading
+  sensors on its own. With no subscriber, it reads sensors at most every
+  30 s, and only after confirming via the PM-safe-only `is_awake()` check
+  that the card is already active — it never wakes a sleeping card just
+  to look at its temperature. Trade-off: a GPU that has no telemetry
+  subscriber and does not wake on its own can, in principle, sit in a
+  genuine thermal emergency for up to 30 s before the watchdog's next
+  rate-limited check notices it (rather than being caught within one
+  `poll_interval_s` tick as before). This is accepted deliberately: the
+  alternative — the watchdog polling sensors on every tick regardless of
+  subscribers — is exactly the bug this card exists to fix (a poll that
+  re-arms amdgpu's autosuspend every 1 s and never lets the card sleep,
+  per S2). A GUI or CLI actively watching a GPU (i.e. subscribed) still
+  gets the full, tight thermal-emergency detection latency via the
+  piggybacked subscriber cadence.
 
 ## S5 Privilege
 - `tunerd` is the only process that writes hardware. RadeonTune (GUI/CLI)

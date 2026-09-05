@@ -11,13 +11,28 @@ Thermal emergency handling and the 30s recovery hold are timed through an
 injectable `time_fn` (defaults to `time.monotonic`) so tests can advance a
 fake clock instantly instead of sleeping for real seconds; `poll_interval_s`
 governs only how often the loop wakes up to *check*, independent of that.
+
+docs/SAFETY.md S2/S4 idle safety: the watchdog itself must never be the
+thing that keeps a GPU awake. When a GPU has telemetry subscribers (per
+`telemetry_source.has_subscribers()`), the watchdog's thermal check
+piggy-backs on the samples that loop already read (`latest_sample()`) —
+it never reads sensors on its own for that GPU. With no subscriber, it
+reads sensors at most every `NO_SUBSCRIBER_SENSOR_INTERVAL_S` and only
+after confirming (via the PM-safe-only `driver.is_awake()`) that the card
+is already active; it never wakes a sleeping card just to check its
+temperature. See docs/SAFETY.md S4 for the trade-off this implies: a GPU
+with no subscriber and no watchdog-triggered wake can, in principle, stay
+in a genuine thermal emergency undetected until either something
+subscribes or the card wakes on its own; this is accepted because the
+alternative (periodic watchdog-only sensor polling) is exactly the bug
+this card fixes (a poll that never lets the card sleep).
 """
 
 from __future__ import annotations
 
 import asyncio
 import time
-from typing import Awaitable, Callable
+from typing import Any, Awaitable, Callable
 
 from shared import safety
 from shared.protocol import (
@@ -37,7 +52,19 @@ from .state import DaemonState
 #: How often the watchdog polls each known GPU's telemetry, in seconds.
 DEFAULT_POLL_INTERVAL_S = 1.0
 
+#: With no telemetry subscriber, the minimum spacing between the
+#: watchdog's own sensor reads, in seconds (docs body item 1).
+NO_SUBSCRIBER_SENSOR_INTERVAL_S = 30.0
+
 NotifyFn = Callable[[str, dict], Awaitable[None]]
+
+#: `telemetry_source` (constructor arg below) is duck-typed rather than a
+#: formal ABC/Protocol: any object exposing `has_subscribers(gpu) -> bool`
+#: and `latest_sample(gpu) -> TelemetrySample | None` works (normally
+#: `daemon.ipc_server.IpcServer`, or the fake used by
+#: tests/test_watchdog.py). This lets the watchdog piggy-back its thermal
+#: check on subscriber-driven sensor reads instead of polling sensors
+#: itself (docs/SAFETY.md S2/S4).
 
 
 class Watchdog:
@@ -53,6 +80,7 @@ class Watchdog:
         *,
         poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
         time_fn: Callable[[], float] = time.monotonic,
+        telemetry_source: Any | None = None,
     ):
         self._driver = driver
         self._state = state
@@ -60,6 +88,14 @@ class Watchdog:
         self._gpu_ids = list(gpu_ids)
         self._poll_interval_s = poll_interval_s
         self._time = time_fn
+        #: Optional source of subscriber telemetry (normally the
+        #: `IpcServer`); when set, lets the watchdog piggy-back its
+        #: thermal check on subscriber-driven sensor reads instead of
+        #: polling sensors itself (docs/SAFETY.md S2/S4).
+        self._telemetry_source = telemetry_source
+        #: Last time (per `time_fn`) the watchdog itself read sensors for
+        #: a gpu with no telemetry subscriber (docs body item 1).
+        self._last_own_sensor_read: dict[str, float] = {}
 
         self._locked: dict[str, bool] = {gpu: False for gpu in self._gpu_ids}
         self._recover_since: dict[str, float | None] = {gpu: None for gpu in self._gpu_ids}
@@ -152,10 +188,8 @@ class Watchdog:
                     await self._log("error", f"watchdog check failed for {gpu}: {exc}")
 
     async def _check_gpu(self, gpu: str) -> None:
-        try:
-            telemetry = await self._call_driver(self._driver.read_telemetry, gpu)
-        except Exception as exc:
-            await self._handle_driver_reset(gpu, exc)
+        telemetry = await self._get_telemetry_for_check(gpu)
+        if telemetry is None:
             return
 
         if not telemetry.awake:
@@ -171,6 +205,45 @@ class Watchdog:
 
         if safety.is_thermal_emergency(junction, edge):
             await self._trigger_emergency(gpu)
+
+    async def _get_telemetry_for_check(self, gpu: str):
+        """Return the `TelemetrySample` to run the thermal check against,
+        or `None` if there is nothing safe to check right now.
+
+        docs/SAFETY.md S2/S4: piggy-backs on subscriber telemetry whenever
+        one exists (never reads sensors itself in that case); with no
+        subscriber, reads sensors at most every
+        `NO_SUBSCRIBER_SENSOR_INTERVAL_S` and only when the PM-safe-only
+        `is_awake()` check already reports the card active — it never
+        wakes a sleeping card just to look at its temperature.
+        """
+        source = self._telemetry_source
+        if source is not None and source.has_subscribers(gpu):
+            try:
+                return source.latest_sample(gpu)
+            except Exception as exc:
+                await self._handle_driver_reset(gpu, exc)
+                return None
+
+        # No subscriber: rate-limited, wake-never sensor read.
+        now = self._time()
+        last = self._last_own_sensor_read.get(gpu)
+        if last is not None and (now - last) < NO_SUBSCRIBER_SENSOR_INTERVAL_S:
+            return None
+        try:
+            awake = await self._call_driver(self._driver.is_awake, gpu)
+        except Exception as exc:
+            await self._handle_driver_reset(gpu, exc)
+            return None
+        if not awake:
+            # Never wake the card just to check it (docs/SAFETY.md S2).
+            return None
+        self._last_own_sensor_read[gpu] = now
+        try:
+            return await self._call_driver(self._driver.read_telemetry, gpu)
+        except Exception as exc:
+            await self._handle_driver_reset(gpu, exc)
+            return None
 
     async def _check_recovery(self, gpu: str, junction: float | None, edge: float | None) -> None:
         ref_temp = junction if junction is not None else edge
