@@ -1,0 +1,30 @@
+[Unit]
+Description=tunerD - AMD Radeon GPU tuning daemon (user session, mock driver)
+Documentation=https://github.com/radeontune/radeontune
+
+[Service]
+Type=simple
+ExecStart=%h/.local/share/radeontune/venv/bin/tunerd --mock
+WorkingDirectory=%h/.local/share/radeontune
+Restart=on-failure
+RestartSec=2
+
+# User-session unit: no root, no system 'tunerd' group, no /run/tunerd
+# RuntimeDirectory (that machinery is system-only, see packaging/tunerd.service
+# and docs/PROTOCOL.md). shared.protocol.resolve_endpoint(mock=True) resolves
+# to $XDG_RUNTIME_DIR/tunerd.sock; systemd --user already sets
+# XDG_RUNTIME_DIR=/run/user/<uid> for this unit, so --mock lands the socket
+# at exactly /run/user/<uid>/tunerd.sock with no extra wiring. Real-hardware
+# (non-mock) tuning still requires the privileged system service in
+# packaging/tunerd.service; this unit intentionally only ever runs --mock,
+# since an unprivileged user session has no sysfs write access to amdgpu.
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+
+[Install]
+WantedBy=default.target

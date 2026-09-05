@@ -60,10 +60,36 @@ def load_stylesheet(path: str = STYLES_PATH) -> str:
         return ""
 
 
+def _frozen_tunerd_path() -> str | None:
+    """Path to the sibling `tunerd` executable when running as a PyInstaller
+    bundle (packaging/radeontune.spec builds `dist/radeontune/radeontune`
+    and `dist/tunerd/tunerd` as sibling one-dir bundles), else None.
+
+    A frozen `radeontune` has no `daemon` package to run with `-m` (that
+    module tree was never bundled into this executable's Analysis -- see
+    radeontune.spec, which only lists `client.*` hiddenimports for it), so
+    it must exec the separately-frozen `tunerd` binary instead.
+    """
+    if not getattr(sys, "frozen", False):
+        return None
+    radeontune_dir = os.path.dirname(sys.executable)
+    exe_name = "tunerd.exe" if sys.platform == "win32" else "tunerd"
+    candidate = os.path.join(os.path.dirname(radeontune_dir), "tunerd", exe_name)
+    return candidate if os.path.isfile(candidate) else None
+
+
 def _tunerd_launch_argv(mock: bool) -> list[str]:
-    """Build the argv used to launch tunerd as a subprocess, using this
-    same interpreter (docs/ARCHITECTURE.md: `.venv/bin/python -m daemon.tunerd`)."""
-    argv = [sys.executable, "-m", "daemon.tunerd"]
+    """Build the argv used to launch tunerd as a subprocess.
+
+    Source/venv installs re-invoke this same interpreter
+    (docs/ARCHITECTURE.md: `.venv/bin/python -m daemon.tunerd`). A frozen
+    `radeontune` bundle instead execs the sibling `dist/tunerd/tunerd`
+    binary (see `_frozen_tunerd_path`); if that binary is missing, fall
+    back to `-m daemon.tunerd` so the failure surfaces as a clear
+    FileNotFoundError rather than silently launching nothing.
+    """
+    frozen_tunerd = _frozen_tunerd_path()
+    argv = [frozen_tunerd] if frozen_tunerd else [sys.executable, "-m", "daemon.tunerd"]
     if mock:
         argv.append("--mock")
     return argv

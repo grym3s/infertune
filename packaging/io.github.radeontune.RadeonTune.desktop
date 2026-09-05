@@ -2,7 +2,7 @@
 Type=Application
 Name=RadeonTune
 Comment=AMD Radeon GPU tuning
-Exec=radeontune
+Exec=@RADEONTUNE_EXEC@
 Icon=io.github.radeontune.RadeonTune
 Terminal=false
 Categories=System;Settings;HardwareSettings;
