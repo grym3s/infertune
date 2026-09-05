@@ -30,7 +30,7 @@ modules:
       - python3 -m pip install --no-index --find-links="file://${PWD}/pip-dist" --prefix=/app --no-deps .
       - install -Dm755 run.py /app/bin/radeontune-run.py
       - install -Dm644 packaging/radeontune.svg /app/share/icons/hicolor/scalable/apps/io.github.radeontune.RadeonTune.svg
-      - install -Dm644 packaging/io.github.radeontune.RadeonTune.desktop /app/share/applications/io.github.radeontune.RadeonTune.desktop
+      - sed 's#@RADEONTUNE_EXEC@#radeontune#' packaging/io.github.radeontune.RadeonTune.desktop > /app/share/applications/io.github.radeontune.RadeonTune.desktop
       - install -Dm644 packaging/io.github.radeontune.RadeonTune.metainfo.xml /app/share/metainfo/io.github.radeontune.RadeonTune.metainfo.xml
       - mkdir -p /app/bin
       # The sandbox cannot pkexec/sudo the host, so it only ever finds a

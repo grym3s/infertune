@@ -39,7 +39,12 @@ against the mock driver — `tests/test_full_app.py`)
 
 ## Install
 
-### Linux
+Three install paths, from lightest to heaviest. All three ship the same
+desktop entry (`packaging/io.github.radeontune.RadeonTune.desktop`) and
+the same icon (`packaging/radeontune.svg`, installed as
+`io.github.radeontune.RadeonTune.svg`) — only the `Exec=` command differs.
+
+### 1. Run from source (no install)
 
 ```sh
 git clone https://github.com/radeontune/radeontune
@@ -52,9 +57,37 @@ python3 -m venv .venv
 .venv/bin/python run.py --mock
 ```
 
-For a system install (systemd service + `tunerd` group + socket
-permissions + desktop launcher, so you can run against real hardware
-without typing a password every time):
+### 2. User install (no sudo, no root)
+
+```sh
+git clone https://github.com/radeontune/radeontune
+cd radeontune
+./packaging/install-user.sh
+```
+
+This installs into `$XDG_DATA_HOME/radeontune` (default
+`~/.local/share/radeontune`), creates a private venv there, and drops a
+desktop entry into `~/.local/share/applications` plus the icon into
+`~/.local/share/icons/hicolor/scalable/apps` — no sudo, no system group,
+no system service. Running it again is safe (idempotent); remove
+everything it installed with:
+
+```sh
+./packaging/install-user.sh --uninstall
+```
+
+It also installs `packaging/tunerd-user.service` to
+`~/.config/systemd/user/tunerd.service` (a user-session daemon at
+`$XDG_RUNTIME_DIR/tunerd.sock`, mock driver only — see that file's
+comments for why real-hardware tuning still needs the privileged system
+service below) but deliberately does **not** enable or start it. Opt in
+yourself when you're ready:
+
+```sh
+systemctl --user enable --now tunerd
+```
+
+### 3. System install (real hardware, no password per launch)
 
 ```sh
 sudo ./packaging/install-linux.sh
@@ -64,7 +97,9 @@ sudo ./packaging/install-linux.sh
 This installs the app to `/opt/radeontune`, creates the `tunerd` system
 group, installs and enables `tunerd.service` (see `packaging/tunerd.service`
 — `RuntimeDirectory=tunerd`, `ProtectSystem=strict`,
-`ReadWritePaths=/sys`), and adds a desktop launcher + icon.
+`ReadWritePaths=/sys`), and adds the desktop launcher + icon. Needs root
+because it creates a system group and a system systemd unit; use path 2
+above if you only want the mock driver or a user-session daemon.
 
 A Flatpak manifest is also provided at
 `packaging/flatpak/io.github.radeontune.RadeonTune.yml` for a sandboxed GUI
@@ -95,6 +130,20 @@ powershell -ExecutionPolicy Bypass -File packaging\windows\install-service.ps1
 ./dist/radeontune/radeontune --mock
 ./dist/tunerd/tunerd --mock          # the daemon, standalone
 ```
+
+`dist/radeontune/radeontune` and `dist/tunerd/tunerd` are sibling one-dir
+PyInstaller bundles built from the same source tree. The frozen
+`radeontune` binary has no `daemon` package bundled into it (only
+`client.*`/`shared.*` — see `packaging/radeontune.spec`), so it cannot
+run a daemon with `python -m daemon.tunerd` the way the source/venv
+launchers do. Instead, `packaging/entrypoints/radeontune_main.py` probes
+the resolved endpoint on startup and, if nothing answers, execs the
+sibling `dist/tunerd/tunerd` binary next to it (same directory layout as
+above) before starting the GUI — so `./dist/radeontune/radeontune --mock`
+is self-sufficient as long as `dist/tunerd/` sits next to `dist/
+radeontune/`, exactly as `pyinstaller packaging/radeontune.spec` lays
+them out. If you move or ship only `dist/radeontune/`, start
+`dist/tunerd/tunerd` yourself first.
 
 ## `run.py` usage
 

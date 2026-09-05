@@ -84,28 +84,25 @@ systemctl restart tunerd.service || {
 }
 
 # -- desktop file + icon ----------------------------------------------------
+# packaging/io.github.radeontune.RadeonTune.desktop is the single source of
+# truth for the shipped desktop entry (also used by install-user.sh and the
+# flatpak manifest); we only substitute the Exec= placeholder for this
+# install's launcher path so Icon/Name/Categories/etc. never drift.
 ICON_SRC="$REPO_ROOT/packaging/radeontune.svg"
 ICON_DIR="/usr/share/icons/hicolor/scalable/apps"
+ICON_NAME="io.github.radeontune.RadeonTune"
 if [[ -f "$ICON_SRC" ]]; then
     mkdir -p "$ICON_DIR"
-    install -m 0644 "$ICON_SRC" "$ICON_DIR/radeontune.svg"
+    install -m 0644 "$ICON_SRC" "$ICON_DIR/$ICON_NAME.svg"
     command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f /usr/share/icons/hicolor >/dev/null 2>&1 || true
 fi
 
+DESKTOP_SRC="$REPO_ROOT/packaging/io.github.radeontune.RadeonTune.desktop"
 DESKTOP_DIR="/usr/share/applications"
+DESKTOP_NAME="io.github.radeontune.RadeonTune.desktop"
 mkdir -p "$DESKTOP_DIR"
-cat > "$DESKTOP_DIR/radeontune.desktop" <<EOF
-[Desktop Entry]
-Type=Application
-Name=RadeonTune
-Comment=AMD Radeon GPU tuning
-Exec=$PREFIX/venv/bin/python $PREFIX/run.py
-Icon=radeontune
-Terminal=false
-Categories=System;Settings;HardwareSettings;
-StartupWMClass=RadeonTune
-EOF
-chmod 0644 "$DESKTOP_DIR/radeontune.desktop"
+sed "s#@RADEONTUNE_EXEC@#$PREFIX/venv/bin/python $PREFIX/run.py#" "$DESKTOP_SRC" > "$DESKTOP_DIR/$DESKTOP_NAME"
+chmod 0644 "$DESKTOP_DIR/$DESKTOP_NAME"
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1 || true
 
 echo "==> done."
