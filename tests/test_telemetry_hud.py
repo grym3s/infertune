@@ -14,11 +14,14 @@ pytest.importorskip("pytestqt")
 
 from client.ipc_client import IpcBridge
 from client.ui.widgets.telemetry_hud import (
+    DEFAULT_WINDOW_S,
     GAP_THRESHOLD_S,
-    WINDOW_S,
+    WINDOW_OPTIONS_S,
     TelemetryHud,
     _CHART_METRICS,
 )
+
+WINDOW_S = DEFAULT_WINDOW_S  # kept as a local alias so existing assertions below read unchanged
 
 
 def test_hud_receives_samples_and_charts_grow(qtbot, daemon_thread):
@@ -124,14 +127,16 @@ def test_interpolated_curve_never_extrapolates_beyond_last_sample(qtbot):
     _feed_samples(hud, "gpu-0", samples)
     hud._render_once()
 
-    last_ts = samples[-1][0]
+    # x is relative time ("now" pinned at 0, always <= 0-ish); the newest
+    # raw sample can never be strictly in the future of "now", so no
+    # finite display value should ever land past x=0.
     for metric in _CHART_METRICS:
         disp_x, disp_y = hud.display_series(metric)
         for x, y in zip(disp_x, disp_y):
-            if x > last_ts + 1e-9:
+            if x > 1e-6:
                 assert math.isnan(y), (
-                    f"{metric}: display curve has a real value {y} at x={x} "
-                    f"beyond the last raw sample at {last_ts}"
+                    f"{metric}: display curve has a real value {y} at x={x}, "
+                    f"beyond \"now\" (x=0)"
                 )
 
 
@@ -173,18 +178,26 @@ def test_gap_respected_not_interpolated_across_sleep(qtbot):
     gap_end = second_run[0][0]
     assert gap_end - gap_start > GAP_THRESHOLD_S
 
+    # x is relative time; shift the absolute gap bounds by the same "now"
+    # reference the render used (approximately the last raw sample, since
+    # the render happens immediately after feeding with negligible
+    # wall-clock elapsed).
+    now_ref = second_run[-1][0]
+    rel_gap_start = gap_start - now_ref
+    rel_gap_end = gap_end - now_ref
+
     for metric in _CHART_METRICS:
         disp_x, disp_y = hud.display_series(metric)
         for x, y in zip(disp_x, disp_y):
-            if gap_start + 1.0 < x < gap_end - 1.0:
+            if rel_gap_start + 1.0 < x < rel_gap_end - 1.0:
                 assert math.isnan(y), (
                     f"{metric}: display curve interpolated across the "
                     f"asleep gap at x={x} -> {y}"
                 )
         # Both runs still show up as real values somewhere.
         finite_x = [x for x, y in zip(disp_x, disp_y) if not math.isnan(y)]
-        assert any(x <= gap_start for x in finite_x)
-        assert any(x >= gap_end for x in finite_x)
+        assert any(x <= rel_gap_start for x in finite_x)
+        assert any(x >= rel_gap_end for x in finite_x)
 
     # The asleep/awake InfiniteLine markers are still drawn.
     assert any(len(lines) >= 1 for lines in hud._asleep_markers.values())
@@ -206,7 +219,14 @@ def test_raw_toggle_restores_raw_polyline(qtbot):
     assert hud.is_raw_mode() is True
     disp_x, disp_y = hud.display_series(metric)
     finite_pairs = [(x, y) for x, y in zip(disp_x, disp_y) if not math.isnan(y)]
-    assert [x for x, _ in finite_pairs] == raw_times
+    # x is relative time now; the spacing between consecutive points and
+    # the values must still match the raw sample buffer exactly, even
+    # though the offset from "now" has some tiny wall-clock slack.
+    assert len(finite_pairs) == len(raw_times)
+    disp_deltas = [round(b - a, 6) for a, b in zip([x for x, _ in finite_pairs], [x for x, _ in finite_pairs][1:])]
+    raw_deltas = [round(b - a, 6) for a, b in zip(raw_times, raw_times[1:])]
+    assert disp_deltas == raw_deltas
+    assert all(x <= 1e-3 for x, _ in finite_pairs)
     assert [y for _, y in finite_pairs] == raw_values
 
     hud.raw_checkbox.setChecked(False)
@@ -279,3 +299,98 @@ def test_render_callback_is_fast(qtbot):
     hud._render_once()
     elapsed_ms = (time.perf_counter() - start) * 1000.0
     assert elapsed_ms < 50.0, f"render callback took {elapsed_ms:.2f} ms"
+
+
+def test_axis_ticks_and_view_range_stay_fixed_across_render_ticks(qtbot):
+    """W6c: the x-axis tick labels and view range must never change from
+    one render tick to the next; only the plotted trace moves left."""
+    hud = TelemetryHud()
+    qtbot.addWidget(hud)
+    hud.set_gpu("gpu-0")
+
+    samples = [(float(i), 20.0 + i) for i in range(10)]
+    _feed_samples(hud, "gpu-0", samples)
+    hud._render_once()
+
+    metric = _CHART_METRICS[0]
+    plot = hud.plots[metric]
+    ticks_before = hud.axis_ticks(metric)
+    range_before = plot.viewRange()[0]
+
+    for _ in range(5):
+        time.sleep(0.02)
+        hud._render_once()
+
+    ticks_after = hud.axis_ticks(metric)
+    range_after = plot.viewRange()[0]
+
+    assert ticks_after == ticks_before
+    assert range_after == pytest.approx(range_before, abs=1e-6)
+    assert range_before == pytest.approx((-DEFAULT_WINDOW_S, 0.0), abs=1e-6)
+
+    # Tick labels are the fixed "-N s" / "now" strings, not raw epoch-like
+    # sample timestamps.
+    labels = [label for _pos, label in ticks_before]
+    assert "now" in labels
+    assert all(label == "now" or label.endswith(" s") for label in labels)
+
+
+def test_newest_sample_maps_to_x_leq_zero_and_moves_left_over_time(qtbot):
+    hud = TelemetryHud()
+    qtbot.addWidget(hud)
+    hud.set_gpu("gpu-0")
+    hud.raw_checkbox.setChecked(True)
+
+    now = time.time()
+    samples = [(now - 4.0 + i, 20.0 + i) for i in range(5)]
+    _feed_samples(hud, "gpu-0", samples)
+    hud._render_once()
+
+    metric = _CHART_METRICS[0]
+    disp_x, _disp_y = hud.display_series(metric)
+    assert disp_x, "expected at least one displayed point"
+    newest_x_first = disp_x[-1]
+    assert newest_x_first <= 1e-6
+
+    time.sleep(0.2)
+    hud._render_once()
+    disp_x2, _disp_y2 = hud.display_series(metric)
+    newest_x_second = disp_x2[-1]
+
+    # No new samples arrived, so the same raw point ages further into the
+    # past (more negative) as wall-clock time passes: the trace slides
+    # left while the axis itself hasn't moved.
+    assert newest_x_second < newest_x_first
+    assert newest_x_second <= 1e-6
+
+
+def test_window_selector_changes_range_and_tick_set(qtbot):
+    hud = TelemetryHud()
+    qtbot.addWidget(hud)
+    hud.set_gpu("gpu-0")
+
+    assert hud.window_s == DEFAULT_WINDOW_S
+    metric = _CHART_METRICS[0]
+    plot = hud.plots[metric]
+    assert plot.viewRange()[0] == pytest.approx((-DEFAULT_WINDOW_S, 0.0), abs=1e-6)
+    ticks_120 = hud.axis_ticks(metric)
+
+    new_window = 300.0
+    assert new_window in WINDOW_OPTIONS_S
+    hud.set_window_s(new_window)
+
+    assert hud.window_s == new_window
+    assert plot.viewRange()[0] == pytest.approx((-new_window, 0.0), abs=1e-6)
+    ticks_300 = hud.axis_ticks(metric)
+    assert ticks_300 != ticks_120
+    positions_300 = [pos for pos, _label in ticks_300]
+    assert min(positions_300) == pytest.approx(-new_window, abs=1e-6)
+    assert max(positions_300) == pytest.approx(0.0, abs=1e-6)
+
+    # The raw sample buffer independently retains history for every
+    # WINDOW_OPTIONS_S value, not just whatever window happens to be
+    # selected right now (spec item 2: "sample buffer keeps at least 300 s").
+    samples = [(float(i), 20.0 + i) for i in range(0, 320, 5)]
+    _feed_samples(hud, "gpu-0", samples)
+    times, _values = hud.chart_series(metric)
+    assert times[-1] - times[0] >= max(WINDOW_OPTIONS_S) - 10.0

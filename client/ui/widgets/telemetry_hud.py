@@ -1,8 +1,8 @@
 """TelemetryHud: live gauges + pyqtgraph strip charts for one GPU, fed by
 `IpcBridge.telemetry` notifications (docs/ARCHITECTURE.md: gauges for
-junction temp, power, fan rpm, gfx clock, busy%; four 120 s strip charts;
-awake/asleep marker; every value comes from a real `TelemetrySample`, never
-a hardcoded constant).
+junction temp, power, fan rpm, gfx clock, busy%; strip charts with a
+selectable rolling window; awake/asleep marker; every value comes from a
+real `TelemetrySample`, never a hardcoded constant).
 
 The UI thread never blocks: `on_telemetry()` is a plain slot invoked by Qt's
 queued signal delivery from `IpcBridge`, so it only ever does O(1) label/
@@ -10,12 +10,21 @@ buffer updates (append to a deque, update a gauge label). Actual chart
 rendering is decoupled onto a ~30 fps `QTimer` (W6b): the daemon only ever
 emits samples at 0.5-2 Hz (docs/PROTOCOL.md), so redrawing the strip charts
 straight off `on_telemetry()` made the trace visibly step every ~500 ms.
-Instead the render timer scrolls the x-axis in wall-clock time and
-re-evaluates a monotone-cubic interpolation of the raw sample buffer onto a
-dense grid for the visible 120 s window, so the line glides between
-samples. The raw sample buffer (`chart_series()`), tooltip values, and test
-assertions are always the untouched raw data; only the *displayed* curve
-and the gauge numbers are smoothed.
+Instead the render timer re-evaluates a monotone-cubic interpolation of the
+raw sample buffer onto a dense grid for the visible window, so the line
+glides between samples. The raw sample buffer (`chart_series()`), tooltip
+values, and test assertions are always the untouched raw data; only the
+*displayed* curve and the gauge numbers are smoothed.
+
+W6c: the x-axis is plotted in RELATIVE time (seconds before "now", always
+<= 0) instead of the sample's absolute epoch-like timestamp. The view range
+is pinned at [-window, 0] and the tick positions/labels are fixed via
+`AxisItem.setTicks`; only the trace's data values move each render tick, so
+the axis itself never appears to race. A header combo box lets the operator
+pick the visible window (30/60/120/300 s, default 120); the raw sample
+buffer always retains at least `BUFFER_S` seconds regardless of the
+selected window, so switching to a wider window doesn't need new samples
+before it fills in.
 """
 
 from __future__ import annotations
@@ -28,6 +37,7 @@ import pyqtgraph as pg
 from PySide6.QtCore import QEvent, Qt, QTimer, Slot
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -56,20 +66,34 @@ try:
 except ImportError:
     HAS_OPENGL = False
 
-#: Strip chart time window, seconds (docs/ARCHITECTURE.md "120 s window").
-WINDOW_S = 120.0
+#: Selectable strip-chart display windows, seconds (W6c spec item 2).
+WINDOW_OPTIONS_S: tuple[float, ...] = (30.0, 60.0, 120.0, 300.0)
+
+#: Default visible window (docs/ARCHITECTURE.md "120 s window").
+DEFAULT_WINDOW_S = 120.0
+
+#: The raw sample buffer always retains at least this much history so that
+#: switching to a wider display window shows real back-history immediately
+#: instead of needing to wait for new samples to accumulate (W6c spec item
+#: 2: "the sample buffer keeps at least 300 s").
+BUFFER_S = max(WINDOW_OPTIONS_S)
 
 #: Render loop cadence (W6b spec: "~30 fps (configurable)").
 DEFAULT_RENDER_FPS = 30
 
-#: Points on the dense interpolation grid spanning the visible window.
+#: Points on the dense interpolation grid per second of visible window.
 #: Fixed regardless of how many raw samples are currently buffered, so the
 #: display curve is always densely sampled (spec: ">= 10x more points than
 #: raw samples over the window"). The protocol's fastest allowed subscribe
-#: rate is 2 Hz (docs/PROTOCOL.md), i.e. up to ~240 raw samples across a
-#: 120 s window; 1500 grid points (12.5/s) comfortably clears 10x that
-#: while staying cheap for numpy to evaluate every render tick.
-DISPLAY_POINTS = 1500
+#: rate is 2 Hz (docs/PROTOCOL.md); 12.5 points/s comfortably clears 10x
+#: that (1500 points over the default 120 s window) while staying cheap for
+#: numpy to evaluate every render tick, and scales with the selected window
+#: so a 300 s view stays just as densely sampled as the 120 s default.
+DISPLAY_POINTS_PER_S = 12.5
+
+#: Floor on the interpolation grid size so tiny windows still render a
+#: visibly smooth curve.
+MIN_DISPLAY_POINTS = 200
 
 #: A gap between two consecutive raw samples of a metric wider than this is
 #: an awake/asleep transition, not a slow sample: never interpolate across
@@ -96,6 +120,22 @@ _GAUGE_SPECS = {
 #: The four metrics charted as strip charts (docs body: "four ... strip
 #: charts (temp, power, fan rpm, gfx clock)"; busy% is gauge-only).
 _CHART_METRICS = ("junction_c", "power_w", "fan_rpm", "gfx_mhz")
+
+
+def _build_ticks(window_s: float) -> list[tuple[float, str]]:
+    """Fixed tick positions/labels for a relative-time x-axis spanning
+    [-window_s, 0]: five evenly spaced ticks, "now" at 0 and "-N s"
+    elsewhere (W6c spec item 1: "e.g. -120, -90, -60, -30, 0 for 120 s").
+    """
+    step = window_s / 4.0
+    ticks: list[tuple[float, str]] = []
+    for i in range(5):
+        pos = -window_s + i * step
+        if i == 4:
+            pos = 0.0
+        label = "now" if pos == 0.0 else f"{pos:.0f} s"
+        ticks.append((pos, label))
+    return ticks
 
 
 class Gauge(QFrame):
@@ -140,14 +180,17 @@ class Gauge(QFrame):
 
 class TelemetryHud(QWidget):
     """Dashboard page: a row of `Gauge`s plus four pyqtgraph strip charts
-    (120 s rolling window), all fed by `on_telemetry()`.
+    (selectable rolling window), all fed by `on_telemetry()`.
 
     A `QTimer`-driven render loop (~`render_fps`) redraws the four strip
     charts independently of when samples actually arrive, so the trace
     scrolls smoothly in wall-clock time between the daemon's 0.5-2 Hz
-    telemetry notifications. The timer only ever runs while the widget is
-    genuinely on screen: it stops on `hideEvent` and whenever the containing
-    top-level window is minimized, and restarts on `showEvent` / restore.
+    telemetry notifications. The x-axis is relative time ([-window, 0],
+    "now" pinned at x=0): the view range and tick labels never change from
+    one render tick to the next, only the plotted data slides left (W6c).
+    The timer only ever runs while the widget is genuinely on screen: it
+    stops on `hideEvent` and whenever the containing top-level window is
+    minimized, and restarts on `showEvent` / restore.
     """
 
     def __init__(
@@ -160,10 +203,15 @@ class TelemetryHud(QWidget):
         self._gpu: str | None = None
         self._sample_count = 0
         self._asleep_markers: dict[str, list[pg.InfiniteLine]] = {m: [] for m in _CHART_METRICS}
+        self._asleep_marker_ts: dict[str, list[float]] = {m: [] for m in _CHART_METRICS}
         self._was_awake: bool | None = None
 
         self._times: dict[str, deque] = {m: deque() for m in _CHART_METRICS}
         self._values: dict[str, deque] = {m: deque() for m in _CHART_METRICS}
+
+        #: Selected strip-chart display window (W6c spec item 2), remembered
+        #: for the lifetime of this widget (i.e. per session).
+        self._window_s: float = DEFAULT_WINDOW_S
 
         #: Wall-clock anchor for the continuously-scrolling x-axis: the ts
         #: of the most recent sample (any metric) and the local monotonic
@@ -176,6 +224,12 @@ class TelemetryHud(QWidget):
         #: The raw sample buffers above, and everything `chart_series()`
         #: returns, are never touched by this.
         self._gauge_ema: dict[str, float | None] = {key: None for key in _GAUGE_SPECS}
+
+        #: The exact (pos, label) tick set last applied to each plot's
+        #: bottom axis, cached here (rather than reaching into pyqtgraph's
+        #: private AxisItem internals) so `axis_ticks()` can assert it is
+        #: stable across render ticks.
+        self._axis_ticks: dict[str, list[tuple[float, str]]] = {m: [] for m in _CHART_METRICS}
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(12, 12, 12, 12)
@@ -195,6 +249,17 @@ class TelemetryHud(QWidget):
         self._awake_label.setStyleSheet("color: #b7bcc7;")
         header_row.addWidget(self._awake_label)
         header_row.addStretch(1)
+
+        window_label = QLabel("Window:")
+        window_label.setStyleSheet("color: #b7bcc7;")
+        header_row.addWidget(window_label)
+        self.window_combo = QComboBox()
+        for window_s in WINDOW_OPTIONS_S:
+            self.window_combo.addItem(f"{int(window_s)} s", window_s)
+        self.window_combo.setCurrentIndex(WINDOW_OPTIONS_S.index(DEFAULT_WINDOW_S))
+        self.window_combo.currentIndexChanged.connect(self._on_window_changed)
+        header_row.addWidget(self.window_combo)
+
         self.raw_checkbox = QCheckBox("Raw")
         self.raw_checkbox.setToolTip(
             "Show the raw sample polyline instead of the smoothed interpolated trace"
@@ -213,17 +278,23 @@ class TelemetryHud(QWidget):
             plot.showGrid(x=True, y=True, alpha=0.2)
             plot.setBackground("#171a21")
             plot.getAxis("left").setPen(pg.mkPen("#b7bcc7"))
-            plot.getAxis("bottom").setPen(pg.mkPen("#b7bcc7"))
+            bottom_axis = plot.getAxis("bottom")
+            bottom_axis.setPen(pg.mkPen("#b7bcc7"))
+            #: Fixed tick set only (W6c spec item 3): no auto range, no
+            #: auto SI-prefix relabeling as the values change each frame.
+            bottom_axis.enableAutoSIPrefix(False)
             if use_opengl and HAS_OPENGL:
                 plot.useOpenGL(True)
             plot_item = plot.getPlotItem()
             plot_item.setClipToView(True)
             plot_item.setDownsampling(auto=True, mode="peak")
+            plot_item.getViewBox().setMouseEnabled(x=False, y=False)
             curve = plot.plot([], [], pen=pg.mkPen("#ff6a00", width=2), connect="finite")
             self.plots[key] = plot
             self.curves[key] = curve
             chart_grid.addWidget(plot, i // 2, i % 2)
         outer.addLayout(chart_grid)
+        self._apply_window_axis()
 
         self._render_interval_ms = max(1, round(1000.0 / render_fps))
         self._render_timer = QTimer(self)
@@ -251,6 +322,7 @@ class TelemetryHud(QWidget):
             for line in self._asleep_markers[key]:
                 self.plots[key].removeItem(line)
             self._asleep_markers[key].clear()
+            self._asleep_marker_ts[key].clear()
         for key, gauge in self.gauges.items():
             gauge.set_value(None)
             self._gauge_ema[key] = None
@@ -261,6 +333,19 @@ class TelemetryHud(QWidget):
         return self._sample_count
 
     @property
+    def window_s(self) -> float:
+        """Currently selected strip-chart display window, seconds."""
+        return self._window_s
+
+    def set_window_s(self, window_s: float) -> None:
+        """Programmatically select the display window (must be one of
+        `WINDOW_OPTIONS_S`); keeps the header combo box in sync."""
+        idx = self.window_combo.findData(window_s)
+        if idx < 0:
+            raise ValueError(f"window_s must be one of {WINDOW_OPTIONS_S}, got {window_s}")
+        self.window_combo.setCurrentIndex(idx)
+
+    @property
     def render_timer(self) -> QTimer:
         """Exposed for tests: assert the render loop starts/stops with
         widget visibility without reaching into a private attribute."""
@@ -269,13 +354,15 @@ class TelemetryHud(QWidget):
     def chart_series(self, metric: str) -> tuple[list[float], list[float]]:
         """Return (times, values) currently buffered for `metric`; this is
         always the raw, un-interpolated, un-smoothed sample data (used by
-        tests and tooltips), regardless of what the chart is displaying."""
+        tests and tooltips), regardless of what the chart is displaying.
+        Times are absolute sample timestamps (not relative to "now")."""
         return list(self._times[metric]), list(self._values[metric])
 
     def display_series(self, metric: str) -> tuple[list[float], list[float]]:
         """Return the (x, y) actually plotted on `metric`'s curve right
         now: the dense interpolated grid normally, or the raw gapped
-        polyline when the "Raw" toggle is checked."""
+        polyline when the "Raw" toggle is checked. x is relative time in
+        seconds before "now" (<= 0)."""
         x, y = self.curves[metric].getData()
         if x is None:
             return [], []
@@ -283,6 +370,12 @@ class TelemetryHud(QWidget):
 
     def is_raw_mode(self) -> bool:
         return self.raw_checkbox.isChecked()
+
+    def axis_ticks(self, metric: str) -> list[tuple[float, str]]:
+        """The fixed (pos, label) tick set currently applied to `metric`'s
+        bottom axis; exposed for tests asserting the tick set is stable
+        across render ticks and changes only when the window changes."""
+        return list(self._axis_ticks[metric])
 
     @Slot(object)
     def on_telemetry(self, sample: TelemetrySample) -> None:
@@ -314,20 +407,25 @@ class TelemetryHud(QWidget):
             if value is not None:
                 self._times[key].append(sample.ts)
                 self._values[key].append(value)
-                while self._times[key] and sample.ts - self._times[key][0] > WINDOW_S:
+                #: The raw buffer always retains BUFFER_S seconds (W6c spec
+                #: item 2), independent of whichever window is currently
+                #: selected for display, so switching to a wider window
+                #: doesn't need to wait for new samples to backfill it.
+                while self._times[key] and sample.ts - self._times[key][0] > BUFFER_S:
                     self._times[key].popleft()
                     self._values[key].popleft()
 
         if self._was_awake is not None and self._was_awake != sample.awake:
             for key in _CHART_METRICS:
                 line = pg.InfiniteLine(
-                    pos=sample.ts,
+                    pos=0.0,
                     angle=90,
                     pen=pg.mkPen("#5c6270", style=Qt.DashLine),
                     label="asleep" if not sample.awake else "awake",
                 )
                 self.plots[key].addItem(line)
                 self._asleep_markers[key].append(line)
+                self._asleep_marker_ts[key].append(sample.ts)
         self._was_awake = sample.awake
 
         # Between-sample rendering is the render timer's job; but draw
@@ -342,6 +440,26 @@ class TelemetryHud(QWidget):
     def _on_raw_toggled(self, _checked: bool) -> None:
         self._render_once()
 
+    @Slot(int)
+    def _on_window_changed(self, index: int) -> None:
+        window_s = self.window_combo.itemData(index)
+        if window_s is None:
+            return
+        self._window_s = float(window_s)
+        self._apply_window_axis()
+        self._render_once()
+
+    def _apply_window_axis(self) -> None:
+        """Apply the currently selected window to every plot's fixed view
+        range and tick set (W6c spec item 3). Called once at construction
+        and again only when the window selector changes -- never on every
+        render tick -- so the axis never appears to move on its own."""
+        ticks = _build_ticks(self._window_s)
+        for key, plot in self.plots.items():
+            plot.getAxis("bottom").setTicks([ticks])
+            plot.setXRange(-self._window_s, 0.0, padding=0)
+            self._axis_ticks[key] = ticks
+
     def _on_render_tick(self) -> None:
         self._render_once()
 
@@ -349,22 +467,29 @@ class TelemetryHud(QWidget):
         if self._last_sample_ts is None:
             return
         elapsed = time.monotonic() - self._last_sample_wall
-        view_end = self._last_sample_ts + max(0.0, elapsed)
-        view_start = view_end - WINDOW_S
+        now_ts = self._last_sample_ts + max(0.0, elapsed)
+        window = self._window_s
+        num_points = max(MIN_DISPLAY_POINTS, round(window * DISPLAY_POINTS_PER_S))
 
         raw_mode = self.raw_checkbox.isChecked()
         for key in _CHART_METRICS:
             times = list(self._times[key])
             values = list(self._values[key])
+            #: Transform to relative time (W6c spec item 1) each tick: the
+            #: view range and ticks stay fixed at [-window, 0]; only these
+            #: x values (and hence where the trace lands) change.
+            rel_times = [t - now_ts for t in times]
             if raw_mode:
-                x, y = build_raw_gapped(times, values, GAP_THRESHOLD_S)
+                x, y = build_raw_gapped(rel_times, values, GAP_THRESHOLD_S)
             else:
                 grid_x, grid_y = build_interp_grid(
-                    times, values, GAP_THRESHOLD_S, view_start, view_end, DISPLAY_POINTS
+                    rel_times, values, GAP_THRESHOLD_S, -window, 0.0, num_points
                 )
                 x, y = grid_x, grid_y
             self.curves[key].setData(x, y, connect="finite")
-            self.plots[key].setXRange(view_start, view_end, padding=0)
+            self.plots[key].setXRange(-window, 0.0, padding=0)
+            for line, ts in zip(self._asleep_markers[key], self._asleep_marker_ts[key]):
+                line.setPos(ts - now_ts)
 
     # -- visibility-gated timer -----------------------------------------
 
