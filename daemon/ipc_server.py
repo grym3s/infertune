@@ -4,11 +4,22 @@ the Proactor named-pipe API is unavailable). Dispatches every method in
 docs/PROTOCOL.md, tracks per-connection subscriptions, and runs one
 telemetry broadcast task per subscribed GPU at the maximum currently
 requested rate (0.5..2.0 Hz, capped by `--hz-max`).
+
+Adaptive idle back-off (docs/SAFETY.md S2/S4): while `gpu_busy_percent` is
+below `IDLE_BUSY_THRESHOLD_PCT`, the per-GPU telemetry task keeps notifying
+subscribers at their requested rate but only actually re-reads sensors at
+most once every `IDLE_SENSOR_INTERVAL_S` (9 s, longer than amdgpu's 5 s
+autosuspend re-arm window); the notifications in between repeat the last
+sample with `awake`/`stale_s` set so nobody sees a frozen HUD. This class
+also exposes `has_subscribers()`/`latest_sample()` so `Watchdog` can
+piggy-back its own thermal check on these samples instead of reading
+sensors itself.
 """
 
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import os
 import socket
@@ -74,6 +85,17 @@ DAEMON_VERSION = "0.1.0"
 MIN_TELEMETRY_HZ = 0.5
 MAX_TELEMETRY_HZ = 2.0
 
+#: Busy-percent threshold below which a subscribed GPU is considered idle
+#: for cadence purposes (docs body item 2). At/above this, sensors are
+#: read at the full subscribed rate; below it, reads back off.
+IDLE_BUSY_THRESHOLD_PCT = 5.0
+
+#: Minimum spacing between real sensor reads while idle, in seconds.
+#: Deliberately longer than amdgpu's ~5 s autosuspend re-arm window so an
+#: idle subscriber does not itself keep the card perpetually awake
+#: (docs/SAFETY.md S2/S4).
+IDLE_SENSOR_INTERVAL_S = 9.0
+
 
 class Connection:
     """One connected client: its transport plus per-connection subscription
@@ -132,6 +154,12 @@ class IpcServer:
         self._connections: dict[int, Connection] = {}
         self._next_conn_id = 0
         self._telemetry_tasks: dict[str, asyncio.Task] = {}
+        #: Last sample actually read from hardware per gpu (subscribed
+        #: cadence loop only; docs body item 1/2), used both to repeat a
+        #: sample with `stale_s` set while backed off, and to let the
+        #: watchdog piggy-back its thermal check on subscriber telemetry
+        #: instead of polling sensors itself.
+        self._latest_samples: dict[str, tuple[Any, float]] = {}
         self._start_ts = time.monotonic()
         self._own_uid = os.getuid() if hasattr(os, "getuid") else None
 
@@ -339,6 +367,8 @@ class IpcServer:
         self._telemetry_tasks[gpu] = asyncio.create_task(self._telemetry_loop(gpu), name=f"tunerd-telemetry-{gpu}")
 
     async def _telemetry_loop(self, gpu: str) -> None:
+        last_sample = None
+        last_read_monotonic: float | None = None
         try:
             while True:
                 subscribers = [c for c in self._connections.values() if gpu in c.subscriptions]
@@ -346,18 +376,60 @@ class IpcServer:
                     return
                 hz = max(c.subscriptions[gpu] for c in subscribers)
                 hz = max(MIN_TELEMETRY_HZ, min(MAX_TELEMETRY_HZ, hz, self.hz_max))
-                try:
-                    sample = await self._call_driver(self.driver.read_telemetry, gpu)
+
+                now = time.monotonic()
+                # Adaptive cadence (docs/SAFETY.md S2/S4, docs body item 2):
+                # a real sensor read happens every tick while busy, but at
+                # most once per IDLE_SENSOR_INTERVAL_S while idle/unknown,
+                # since the read itself re-arms amdgpu's autosuspend.
+                should_read = last_sample is None
+                if not should_read:
+                    assert last_sample is not None
+                    busy = last_sample.busy_pct
+                    if busy is not None and busy >= IDLE_BUSY_THRESHOLD_PCT:
+                        should_read = True
+                    elif last_read_monotonic is None or (now - last_read_monotonic) >= IDLE_SENSOR_INTERVAL_S:
+                        should_read = True
+
+                sample = None
+                if should_read:
+                    try:
+                        fresh = await self._call_driver(self.driver.read_telemetry, gpu)
+                        sample = dataclasses.replace(fresh, stale_s=0.0)
+                        last_sample = sample
+                        last_read_monotonic = now
+                        self._latest_samples[gpu] = (sample, now)
+                    except JsonRpcError as exc:
+                        log.warning("telemetry read failed for %s: %s", gpu, exc)
+                elif last_sample is not None:
+                    stale_s = now - last_read_monotonic if last_read_monotonic is not None else 0.0
+                    sample = dataclasses.replace(last_sample, ts=time.time(), stale_s=stale_s)
+
+                if sample is not None:
                     notif = make_notification(NOTIFY_TELEMETRY, sample.to_dict())
                     for conn in subscribers:
                         await conn.send(notif)
-                except JsonRpcError as exc:
-                    log.warning("telemetry read failed for %s: %s", gpu, exc)
                 await asyncio.sleep(1.0 / hz)
         except asyncio.CancelledError:
             raise
         finally:
             self._telemetry_tasks.pop(gpu, None)
+            self._latest_samples.pop(gpu, None)
+
+    def has_subscribers(self, gpu: str) -> bool:
+        """True if at least one connection currently subscribes to `gpu`'s
+        telemetry (used by `Watchdog` to decide whether it may piggy-back
+        its thermal check on this loop's samples instead of reading
+        sensors itself, docs/SAFETY.md S2/S4)."""
+        return gpu in self._telemetry_tasks
+
+    def latest_sample(self, gpu: str):
+        """Most recent real (non-repeated) `TelemetrySample` this loop
+        actually read for `gpu`, or `None` if nobody subscribes / nothing
+        has been read yet."""
+        entry = self._latest_samples.get(gpu)
+        return entry[0] if entry is not None else None
+
 
     # -- method handlers ---------------------------------------------------
 

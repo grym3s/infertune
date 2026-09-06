@@ -27,6 +27,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import atexit
+import grp
+import os
 import shutil
 import subprocess
 import sys
@@ -41,6 +43,11 @@ DAEMON_START_TIMEOUT_S = 8.0
 
 #: Probe timeout for a single `hello` attempt, in seconds.
 HELLO_PROBE_TIMEOUT_S = 1.0
+
+#: `probe_daemon_status()` results (docs body item 4).
+DAEMON_STATUS_CONNECTED = "connected"
+DAEMON_STATUS_PERMISSION_DENIED = "permission_denied"
+DAEMON_STATUS_NOT_RUNNING = "not_running"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -85,6 +92,76 @@ async def _probe_hello(endpoint: str, *, timeout: float = HELLO_PROBE_TIMEOUT_S)
 
 def probe_daemon(endpoint: str) -> bool:
     return asyncio.run(_probe_hello(endpoint))
+
+
+#: Substrings that mark a connect failure's `str(exc)` as EACCES/permission
+#: denied (docs body item 4), so the caller can distinguish "the daemon is
+#: running but this session can't authenticate" from "no daemon at all".
+_PERMISSION_DENIED_MARKERS = ("permission denied", "errno 13")
+
+
+def _looks_like_permission_denied(reason: str) -> bool:
+    lowered = reason.lower()
+    return any(marker in lowered for marker in _PERMISSION_DENIED_MARKERS)
+
+
+def current_group_names() -> list[str]:
+    """The caller's current supplementary + primary group names (`id -nG`
+    equivalent), used to build the EACCES hint message (docs body item 4).
+    Never raises: an unresolvable gid is just skipped."""
+    names: list[str] = []
+    for gid in os.getgroups() if hasattr(os, "getgroups") else []:
+        try:
+            names.append(grp.getgrgid(gid).gr_name)
+        except (KeyError, OverflowError):
+            continue
+    try:
+        names.append(grp.getgrgid(os.getgid()).gr_name)
+    except (KeyError, OverflowError):
+        pass
+    return names
+
+
+def _group_permission_hint(endpoint: str) -> str:
+    groups = current_group_names()
+    groups_str = ", ".join(sorted(set(groups))) or "(none)"
+    return (
+        f"tunerd is running but your session lacks the tunerd group \u2014 log out and back in "
+        f"(or run: newgrp tunerd) and reconnect. Endpoint: {endpoint!r}. Your current groups: {groups_str}."
+    )
+
+
+async def _probe_daemon_status(endpoint: str, *, timeout: float = HELLO_PROBE_TIMEOUT_S) -> str:
+    """Distinguish "no daemon" from "daemon running but this session can't
+    authenticate" (docs body item 4): a `hello` connect failing with
+    `PermissionError`/`EACCES` means the socket exists and a daemon is
+    listening, it is just that this process's group membership predates
+    the daemon's `chmod 0660 root:tunerd` (or a fresh `usermod -aG` that
+    hasn't taken effect in this login session yet) -- escalating via
+    pkexec/sudo in that case would silently start a *second* daemon
+    instead of fixing the real problem, so the caller must never do that."""
+    from client.ipc_client import AsyncIpcClient
+
+    client = AsyncIpcClient(endpoint, request_timeout=timeout)
+    try:
+        await client.connect(timeout=timeout)
+        return DAEMON_STATUS_CONNECTED
+    except PermissionError:
+        return DAEMON_STATUS_PERMISSION_DENIED
+    except OSError as exc:
+        if getattr(exc, "errno", None) == 13 or _looks_like_permission_denied(str(exc)):  # EACCES
+            return DAEMON_STATUS_PERMISSION_DENIED
+        return DAEMON_STATUS_NOT_RUNNING
+    except Exception:
+        return DAEMON_STATUS_NOT_RUNNING
+    finally:
+        await client.close()
+
+
+def probe_daemon_status(endpoint: str) -> str:
+    return asyncio.run(_probe_daemon_status(endpoint))
+
+
 
 
 def _tunerd_argv(*, mock: bool, socket: str | None) -> list[str]:
@@ -186,36 +263,48 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.no_daemon:
         print(f"run.py: --no-daemon set; not starting tunerd (endpoint: {endpoint}).")
-    elif probe_daemon(endpoint):
-        print(f"run.py: tunerd already answering hello at {endpoint}; not starting another one.")
     else:
-        daemon_proc, fell_back_to_mock, message = spawn_daemon(mock=args.mock, socket=args.socket)
-        print(f"run.py: {message}")
-        if fell_back_to_mock and not args.mock:
+        status = probe_daemon_status(endpoint)
+        if status == DAEMON_STATUS_CONNECTED:
+            print(f"run.py: tunerd already answering hello at {endpoint}; not starting another one.")
+        elif status == DAEMON_STATUS_PERMISSION_DENIED:
+            # docs body item 4: the socket exists and a daemon is
+            # listening; escalating via pkexec/sudo here would spawn a
+            # second daemon instead of fixing the real problem (a session
+            # whose group membership predates joining `tunerd`), so we
+            # never do that. Fall back to --mock only.
+            print(f"run.py: {_group_permission_hint(endpoint)}", file=sys.stderr)
+            print("run.py: falling back to --mock (no privileged tunerd will be started).", file=sys.stderr)
             effective_mock = True
             endpoint = args.socket or resolve_endpoint(True)
-        if daemon_proc is not None:
-            ready = wait_for_daemon(endpoint)
-            if not ready:
-                print(
-                    f"run.py: tunerd did not answer hello at {endpoint} within {DAEMON_START_TIMEOUT_S:.0f}s; "
-                    "starting the GUI anyway (it will keep retrying).",
-                    file=sys.stderr,
-                )
+        else:
+            daemon_proc, fell_back_to_mock, message = spawn_daemon(mock=args.mock, socket=args.socket)
+            print(f"run.py: {message}")
+            if fell_back_to_mock and not args.mock:
+                effective_mock = True
+                endpoint = args.socket or resolve_endpoint(True)
+            if daemon_proc is not None:
+                ready = wait_for_daemon(endpoint)
+                if not ready:
+                    print(
+                        f"run.py: tunerd did not answer hello at {endpoint} within {DAEMON_START_TIMEOUT_S:.0f}s; "
+                        "starting the GUI anyway (it will keep retrying).",
+                        file=sys.stderr,
+                    )
 
-        if daemon_proc is not None and not args.keep_daemon:
+            if daemon_proc is not None and not args.keep_daemon:
 
-            def _stop_daemon() -> None:
-                if daemon_proc.poll() is not None:
-                    return
-                daemon_proc.terminate()
-                try:
-                    daemon_proc.wait(timeout=5.0)
-                except subprocess.TimeoutExpired:
-                    daemon_proc.kill()
-                    daemon_proc.wait(timeout=5.0)
+                def _stop_daemon() -> None:
+                    if daemon_proc.poll() is not None:
+                        return
+                    daemon_proc.terminate()
+                    try:
+                        daemon_proc.wait(timeout=5.0)
+                    except subprocess.TimeoutExpired:
+                        daemon_proc.kill()
+                        daemon_proc.wait(timeout=5.0)
 
-            atexit.register(_stop_daemon)
+                atexit.register(_stop_daemon)
 
     from client.app import main as gui_main
 

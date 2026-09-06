@@ -46,6 +46,23 @@ class _Notifier:
         self.events.append((method, params))
 
 
+class _AlwaysSubscribedTelemetrySource:
+    """Fake `IpcServer`-shaped telemetry source that emulates a GUI already
+    subscribed to every GPU: `latest_sample()` reads fresh telemetry from
+    `driver` on every call. Used by tests that want the watchdog's thermal
+    check to observe temperature every poll tick, matching the piggybacked
+    cadence a real subscriber would provide (docs/SAFETY.md S2/S4)."""
+
+    def __init__(self, driver):
+        self._driver = driver
+
+    def has_subscribers(self, gpu: str) -> bool:
+        return True
+
+    def latest_sample(self, gpu: str):
+        return self._driver.read_telemetry(gpu)
+
+
 @pytest.fixture
 def watchdog_env(tmp_path):
     clock = _FakeClock()
@@ -54,7 +71,13 @@ def watchdog_env(tmp_path):
     state = DaemonState(str(tmp_path / "state"))
     notifier = _Notifier()
     watchdog = Watchdog(
-        driver, state, notifier, [gpu], poll_interval_s=0.01, time_fn=clock
+        driver,
+        state,
+        notifier,
+        [gpu],
+        poll_interval_s=0.01,
+        time_fn=clock,
+        telemetry_source=_AlwaysSubscribedTelemetrySource(driver),
     )
     return driver, gpu, state, notifier, watchdog, clock
 

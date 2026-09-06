@@ -22,7 +22,7 @@ The client and the daemon import it; neither may hand-write a message shape.
 | `get_limits` | `{gpu: str}` | `Limits` |
 | `get_state` | `{gpu: str}` | `GpuState` |
 | `get_telemetry` | `{gpu: str}` | `TelemetrySample` |
-| `subscribe` | `{gpu: str, hz: float}` (0.5–2.0) | `{subscribed: true}` then `telemetry` notifications |
+| `subscribe` | `{gpu: str, hz: float}` (0.5–2.0) | `{subscribed: true}` then `telemetry` notifications (adaptive cadence: sensor reads slow to at most 1 per 9 s below 5 % busy, docs/SAFETY.md S2/S4, `stale_s` marks a repeated sample) |
 | `unsubscribe` | `{gpu: str}` | `{subscribed: false}` |
 | `set_power_cap` | `{gpu, watts: float}` | `GpuState` |
 | `set_voltage_offset` | `{gpu, mv: int}` | `GpuState` |
@@ -76,7 +76,7 @@ GpuState       {gpu, power_cap_w|null, voltage_offset_mv|null, clock_offset_mhz|
                 stock:bool, ts:float}
 TelemetrySample{gpu, ts:float, awake:bool, temp_c:{junction,edge,memory}|nulls,
                 power_w, fan_rpm, fan_pwm_pct, clock_mhz:{gfx,mem}, busy_pct,
-                vram_used_mb, voltage_mv}
+                vram_used_mb, voltage_mv, stale_s?:float (optional, default 0.0)}
 Profile        {name, description, power_cap_w|null, voltage_offset_mv|null,
                 clock_offset_mhz|null, fan:{mode, pwm_pct|null, curve|null}|null,
                 created:str, source:"user"|"builtin"|"binner"}
