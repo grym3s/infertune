@@ -1,5 +1,7 @@
 # Builder rules (every kanban card on the radeontune board)
 
+**Repo location (moved 2026-09-09):** `~/AI Projects/radeontune` (was `~/src/radeontune`). The path contains a space — quote it in shell commands and in `--workspace "worktree:/home/grymes/AI Projects/radeontune"`. The installed copy the systemd unit runs is still `/opt/radeontune` and is unaffected.
+
 1. Read `docs/ARCHITECTURE.md`, `docs/PROTOCOL.md`, `docs/SAFETY.md` before
    writing code. `shared/protocol.py` is the contract; if it is missing a
    field you need, add it there **and** document it in PROTOCOL.md in the same
