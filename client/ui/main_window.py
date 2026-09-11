@@ -42,6 +42,7 @@ from shared.protocol import (
 
 from .widgets.binner_page import BinnerPage
 from .widgets.fan_curve_editor import FanCurveEditor
+from .widgets.headroom_page import HeadroomPage
 from .widgets.models_page import ModelsPage
 from .widgets.oc_sliders import OcSliders
 from .widgets.profile_manager import ProfileManager
@@ -49,7 +50,7 @@ from .widgets.telemetry_hud import TelemetryHud
 
 log = logging.getLogger("client.ui.main_window")
 
-NAV_PAGES = ["Dashboard", "Tuning", "Fan", "Profiles", "Binner", "Models", "Daemon"]
+NAV_PAGES = ["Dashboard", "Tuning", "Fan", "Profiles", "Binner", "Models", "Headroom", "Daemon"]
 
 #: How often DaemonPage polls `daemon_status` for a live uptime/connections
 #: readout (in addition to the manual Refresh button and daemon_log tail).
@@ -330,6 +331,7 @@ class MainWindow(QMainWindow):
         self.profiles_page = ProfileManager(bridge, _PENDING_GPU)
         self.binner_page = BinnerPage(bridge, bridge.endpoint, _PENDING_GPU)
         self.models_page = ModelsPage()
+        self.headroom_page = HeadroomPage(bridge)
         self.daemon_page = DaemonPage(bridge, launch_tunerd_fn=launch_tunerd_fn, mock=mock)
 
         for widget in (
@@ -339,6 +341,7 @@ class MainWindow(QMainWindow):
             self.profiles_page,
             self.binner_page,
             self.models_page,
+            self.headroom_page,
             self.daemon_page,
         ):
             self.stack.addWidget(widget)

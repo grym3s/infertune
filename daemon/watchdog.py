@@ -112,6 +112,11 @@ class Watchdog:
         self._guard_held: dict[str, bool] = {gpu: False for gpu in self._gpu_ids}
         self._guard_last_vram: dict[str, int | None] = {gpu: None for gpu in self._gpu_ids}
         self._guard_last_gtt: dict[str, int | None] = {gpu: None for gpu in self._gpu_ids}
+        #: Whether the guard has actually evaluated each GPU at least once.
+        #: Read-only bookkeeping for `guard_status()`: it lets a client tell
+        #: "the guard never ran" apart from "the guard ran and saw nothing",
+        #: so an unrun guard is reported honestly instead of as a fake value.
+        self._guard_evaluated: dict[str, bool] = {gpu: False for gpu in self._gpu_ids}
 
         self._locked: dict[str, bool] = {gpu: False for gpu in self._gpu_ids}
         self._recover_since: dict[str, float | None] = {gpu: None for gpu in self._gpu_ids}
@@ -126,6 +131,31 @@ class Watchdog:
 
     def status(self) -> WatchdogState:
         return WatchdogState(armed=self._armed, last_event=self._last_event)
+
+    def guard_status(self) -> dict:
+        """Read-only snapshot of the VRAM eviction guard's current state.
+
+        Purely observational: it returns the guard's enable flag and margin
+        plus, per GPU, whether the guard is currently holding the card
+        awake, the last VRAM and GTT values it saw, and whether the guard
+        has evaluated that GPU at all. A GPU the guard has never looked at
+        reports `evaluated=False` with null measurements, rather than a
+        fabricated reading. This method never reads hardware and never
+        changes any enforcement state.
+        """
+        gpus: dict[str, dict] = {}
+        for gpu in self._gpu_ids:
+            gpus[gpu] = {
+                "holding": bool(self._guard_held.get(gpu, False)),
+                "vram_used_bytes": self._guard_last_vram.get(gpu),
+                "gtt_total_bytes": self._guard_last_gtt.get(gpu),
+                "evaluated": bool(self._guard_evaluated.get(gpu, False)),
+            }
+        return {
+            "enabled": bool(self._guard.evict_guard),
+            "margin": float(self._guard.evict_guard_margin),
+            "gpus": gpus,
+        }
 
     # -- lifecycle --------------------------------------------------------
 
@@ -345,6 +375,10 @@ class Watchdog:
         measurements seen while awake, and no new hold is engaged.
         """
         held = self._guard_held.get(gpu, False)
+        # Observational only: record that the guard actually looked at this
+        # GPU, so `guard_status()` can distinguish "never ran" from "ran and
+        # saw nothing". This does not affect the enforcement below.
+        self._guard_evaluated[gpu] = True
         try:
             awake = await self._call_driver(self._driver.is_awake, gpu)
         except Exception as exc:
