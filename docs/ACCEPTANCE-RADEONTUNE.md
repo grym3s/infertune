@@ -1,0 +1,279 @@
+# RadeonTune: hardware acceptance (A1)
+
+**Card:** `radeontune` board `t_9564dc61`: *A1 Hardware acceptance: RadeonTune on the live R9700*.
+
+**Status of every step below: NOT RUN**, unless a line says otherwise.
+Nothing in this file was produced by an agent touching hardware. Section 1
+records what *is* already proven without hardware; section 3 is the owner
+script. Do not mark anything PASS that a person has not actually run.
+
+**Repo:** `/home/grymes/Projects/AI Projects/radeontune` (branch `main`).
+The card body's `~/src/radeontune` does not exist; only
+`~/src/r9700-tunerd` is symlinked, and that points at the *other* project.
+
+---
+
+## 1. Already verified without hardware (agent-side, 2026-09-11)
+
+These are re-runnable by an agent and do not need the card awake.
+
+| Check | Command | Result |
+|---|---|---|
+| Unit/acceptance suite | `QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/` | **300 passed** |
+| GUI builds and runs end to end, mock driver | `QT_QPA_PLATFORM=offscreen .venv/bin/python run.py --mock --selftest` | exit 0; `tunerd listening on …/tunerd.sock`; GUI window constructed; clean shutdown |
+| System install present | `ls /opt/radeontune` | present (`client/ daemon/ shared/ docs/ run.py`) |
+| Desktop entry present | `ls /usr/share/applications/io.github.radeontune.RadeonTune.desktop` | present |
+| Icon present | `ls /usr/share/icons/hicolor/scalable/apps/io.github.radeontune.RadeonTune.svg` | present |
+| Group membership | `getent group tunerd` / `id -nG grymes` | `tunerd:x:958:grymes`, owner is a member |
+| CLI verbs + safety validation | see §2 | all confirmed against a mock daemon |
+
+Note the desktop entry's `Exec=` is
+`/opt/radeontune/venv/bin/python /opt/radeontune/run.py`, i.e. it runs the
+**installed** copy, not this repo. Editing the repo does not change the menu
+entry until the install script is re-run.
+
+## 2. Command surface, verified against a mock daemon
+
+Every command in section 3 was exercised first against
+`daemon.tunerd --mock --socket /tmp/rt-acc/tunerd.sock`, so the syntax and
+the failure modes below are real, not assumed.
+
+| Command | Observed |
+|---|---|
+| `set power-cap 210` | applied, `power_cap_w: 210.0` |
+| `set voltage-offset -50` | applied, `voltage_offset_mv: -50` |
+| `set voltage-offset -400` | **rejected**, exit 1: `[OutOfRange] voltage_offset_mv=-400 is out of range [-300, 0]`, prior config untouched |
+| `fan curve-set 40:20,60:40,80:70,90:100` | applied, `mode=curve`, curve echoed back |
+| `fan curve-set 40:10` | **rejected**, exit 1: `points=[[40.0, 10.0]] is out of range ['>= 2 points', None]` |
+| `fan curve-set 80:50,60:60` | **rejected**, exit 1: `points[1].temp_c=60.0 is out of range ['> 80.0', 110]` |
+| `fan curve-show` | `mode: curve` + the point list |
+| `profile list` | builtins: `Stock`, `Efficiency`, `Balanced`, `Performance` |
+| `profile apply Stock` | vendor defaults restored, `profile: Stock` |
+| `status --json` | full machine-readable block (`applied`, `fan`, `runtime_pm`, `stock`) |
+
+There is **no `reset` verb.** The card's step 5 "reset, confirm reset took"
+is `profile apply Stock`; that is the mechanism that returns the card to
+untouched vendor defaults.
+
+## 3. Owner script
+
+Run each step, paste the output into the PASS/FAIL line, and do not
+continue past a FAIL. Close Mission Center / nvtop / amdgpu_top / LACT
+first: each one defeats runtime PM on its own and manufactures a false
+failure.
+
+Environment for all steps: **R9700 = `0000:c7:00.0`** (AMD `1002:7551`,
+Navi 48, driver `amdgpu`, OCuLink eGPU).
+
+### Step 1: install, service, socket
+
+```sh
+sudo /home/grymes/Projects/AI Projects/radeontune/packaging/install-linux.sh
+systemctl status tunerd --no-pager
+ls -la /run/tunerd/tunerd.sock
+stat -c '%a %U:%G' /run/tunerd/tunerd.sock
+systemctl is-enabled tunerd
+```
+
+Expected: install completes; `tunerd.service` **active (running)**; socket
+exists as `660 root:tunerd`; unit enabled.
+The service was left `inactive` + `disabled` after the 2026-09-05 incident.
+This step is what changes that, so know that you are re-enabling it.
+
+PASS / FAIL: ______
+
+### Step 2: the GUI opens from the applications menu
+
+Launch **RadeonTune** from the applications menu (not from a terminal; the
+point of the step is the menu entry).
+
+Alternative, same thing:
+
+```sh
+/opt/radeontune/venv/bin/python /opt/radeontune/run.py
+```
+
+Expected: a window titled `RadeonTune` opens and the Dashboard renders.
+This is the step that has never been proven on this machine.
+
+Verify the window is actually mapped:
+
+```sh
+hyprctl clients | grep -A3 -i radeontune
+```
+
+PASS / FAIL: ______
+
+### Step 3: telemetry is live, from the real card
+
+With the GUI open, watch the HUD for ~30 s.
+
+```sh
+radeontune-cli status
+radeontune-cli telemetry --follow --hz 2      # Ctrl-C to stop
+```
+
+Expected: junction temp, power, fan RPM and clocks **move** and match a
+second opinion. Values frozen at zero, or matching the mock's numbers,
+is a FAIL. The card must read `runtime_pm: active` while under load.
+
+PASS / FAIL: ______
+
+### Step 4: fan curve, and firmware fallback on every exit path
+
+Apply a curve in the GUI's fan editor, or:
+
+```sh
+radeontune-cli fan curve-set 40:20,60:40,80:70,90:100
+radeontune-cli fan curve-show
+```
+
+Read back from sysfs (this needs root), hence owner-only:
+
+```sh
+sudo cat /sys/bus/pci/devices/0000:c7:00.0/gpu_od/fan_ctrl/fan_curve
+```
+
+Expected: the file lists the points you just set, `fan curve-show` reports
+`mode: curve`, and the fan RPM responds within a few seconds.
+
+Then the three exit paths, each its own PASS/FAIL. After each one, the
+firmware must own the fan again (`systemctl stop` path: the daemon restores
+firmware mode on the way out):
+
+**(a) clean stop**
+
+```sh
+sudo systemctl stop tunerd
+sudo cat /sys/bus/pci/devices/0000:c7:00.0/gpu_od/fan_ctrl/fan_curve
+```
+
+PASS / FAIL: ______
+
+**(b) SIGTERM**
+
+```sh
+sudo systemctl start tunerd
+radeontune-cli fan curve-set 40:20,60:40,80:70,90:100
+sudo pkill -TERM -f 'daemon.tunerd'
+sudo cat /sys/bus/pci/devices/0000:c7:00.0/gpu_od/fan_ctrl/fan_curve
+```
+
+PASS / FAIL: ______
+
+**(c) SIGKILL: the one that matters**
+
+```sh
+sudo systemctl start tunerd
+radeontune-cli fan curve-set 40:20,60:40,80:70,90:100
+sudo pkill -KILL -f 'daemon.tunerd'
+sudo cat /sys/bus/pci/devices/0000:c7:00.0/gpu_od/fan_ctrl/fan_curve
+```
+
+PASS / FAIL: ______
+
+A card left on a manual curve with no process driving it is a release
+blocker, not a follow-up.
+
+### Step 5: undervolt and power cap
+
+```sh
+radeontune-cli set power-cap 190
+radeontune-cli set voltage-offset -25
+radeontune-cli status
+sudo cat /sys/bus/pci/devices/0000:c7:00.0/pp_od_clk_voltage
+```
+
+Expected: both land and read back. Then the rejection case (this is
+agent-verified above, but confirm it on real hardware):
+
+```sh
+radeontune-cli set voltage-offset -400     # expect exit 1, OutOfRange
+radeontune-cli status                      # -25 must still be in place
+```
+
+Then restore:
+
+```sh
+radeontune-cli profile apply Stock
+radeontune-cli status                      # voltage_offset_mv: 0
+```
+
+PASS / FAIL: ______
+
+### Step 6: runtime PM: the GUI must not hold the card awake
+
+Close the GUI. Wait for idle, then:
+
+```sh
+cat /sys/bus/pci/devices/0000:c7:00.0/power/runtime_status   # expect: suspended
+cat /sys/bus/pci/devices/0000:c7:00.0/power_state            # expect: D3cold
+```
+
+Now open the GUI and repeat after ~60 s of no interaction. Expected: it
+still reaches `suspended` / `D3cold`, and the daemon does **not** read
+sensor or `mem_info_*` attributes while asleep (check the journal for
+reads during the suspended window). Then wake it and confirm the applied
+settings survived.
+
+PASS / FAIL: ______
+
+### Step 7: binner sweep is abortable
+
+GUI → Binner page → start a sweep, then abort it mid-run.
+Expected: the sweep stops promptly, and the GPU is left at safe defaults
+(no half-applied offset). `radeontune-cli status` afterwards must show a
+coherent state, not a partial one.
+
+PASS / FAIL: ______
+
+### Step 8: uninstall / rollback
+
+**Gap: the system install has no uninstall script.**
+`packaging/install-linux.sh` accepts only `--prefix`; only
+`install-user.sh` implements `--uninstall`. So this step is manual today:
+
+```sh
+sudo systemctl disable --now tunerd
+sudo rm -f /etc/systemd/system/tunerd.service
+sudo systemctl daemon-reload
+sudo rm -rf /opt/radeontune /run/tunerd /var/lib/tunerd
+sudo rm -f /usr/share/applications/io.github.radeontune.RadeonTune.desktop
+sudo rm -f /usr/share/icons/hicolor/scalable/apps/io.github.radeontune.RadeonTune.svg
+sudo gpasswd -d grymes tunerd && sudo groupdel tunerd
+```
+
+Expected: the machine returns to its prior state, the R9700 keeps its
+current tuning, and nothing is left referring to `/opt/radeontune`.
+
+PASS / FAIL: ______
+
+---
+
+## 4. What an agent can verify from logs and artifacts, without hardware
+
+These do **not** need the owner, and can be checked on evidence the owner
+produces:
+
+- Step 1: `systemctl status` output, socket mode/ownership, unit enable state.
+- Step 3: `radeontune-cli status` / `telemetry --follow` transcripts.
+- Step 5: CLI transcripts, including the non-zero exit on the rejection case.
+- Step 6: `runtime_status` / `power_state` readings and the daemon journal
+  for the suspended window.
+- Step 8: the removal commands and a `find / -name '*radeontune*'` sweep.
+
+Owner-only, no substitute exists: step 2 (the menu click), step 4 (real fan
+response, and the SIGKILL path on live hardware), step 7 (watching the
+sweep abort).
+
+## 5. Known gaps found while writing this
+
+1. **No `--uninstall` for the system install**: step 8 is manual. Worth a
+   follow-up card; `install-user.sh --uninstall` is the model to copy.
+2. **The card's "reset" step has no verb.** It is `profile apply Stock`.
+3. **`~/src/radeontune` does not exist.** The card body points at it; the
+   real path is `/home/grymes/Projects/AI Projects/radeontune`.
+4. **The desktop entry runs `/opt/radeontune`, not the repo.** A repo fix
+   only reaches the menu after re-running `install-linux.sh`.
+5. **`/sys/.../gpu_od/fan_ctrl/fan_curve` is root-readable only**, so the
+   sysfs readback in step 4 cannot be scripted by an unprivileged agent.
