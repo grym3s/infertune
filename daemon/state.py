@@ -1,6 +1,7 @@
 """Daemon-side persistence: last-applied `GpuState` per GPU identity (for
 crash recovery, docs/SAFETY.md S4), the profile store (reusing
-`shared.profiles.ProfileStore`), and auto-switch rule persistence.
+`shared.profiles.ProfileStore`), auto-switch rule persistence, and a bounded
+history of re-apply events (which setting was put back, when, and why).
 
 Everything here is atomic-write-then-rename JSON, matching
 `shared.profiles.ProfileStore`'s approach, so a crash mid-write never
@@ -10,6 +11,7 @@ corrupts `state.json`.
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 
@@ -22,6 +24,38 @@ STATE_FILENAME = "state.json"
 #: Filename prefix for the per-GPU-identity cached-Limits files
 #: (docs/SAFETY.md S2 / W3b): "<state_dir>/limits-<sanitized identity>.json".
 LIMITS_FILE_PREFIX = "limits-"
+
+#: Maximum number of re-apply history entries kept in `state.json`. Volatile
+#: settings are re-applied on every wake, so without a cap the history would
+#: grow without bound; the oldest entries are dropped once this many are on
+#: disk, keeping the most recent ones.
+MAX_REAPPLY_HISTORY = 200
+
+
+def _clean_reapply_entry(entry: object) -> dict | None:
+    """Validate one stored re-apply entry, returning a normalised dict, or
+    None when it is malformed.
+
+    Missing keys, non-numeric or non-finite timestamps, and empty settings
+    or reasons are all rejected, and nothing here raises, matching the
+    corruption tolerance of the rest of `DaemonState._load`.
+    """
+    if not isinstance(entry, dict):
+        return None
+    if "value" not in entry:
+        return None
+    setting = entry.get("setting")
+    at = entry.get("at")
+    reason = entry.get("reason")
+    if not isinstance(setting, str) or not setting:
+        return None
+    if isinstance(at, bool) or not isinstance(at, (int, float)):
+        return None
+    if not math.isfinite(at):
+        return None
+    if not isinstance(reason, str) or not reason:
+        return None
+    return {"setting": setting, "value": entry.get("value"), "at": float(at), "reason": reason}
 
 
 def _atomic_write_json(path: str, data: dict) -> None:
@@ -47,7 +81,9 @@ class DaemonState:
 
     `state.json` shape:
         {"applied": {<gpu_id>: <GpuState.to_dict()>, ...},
-         "auto_switch": [<AutoSwitchRule.to_dict()>, ...]}
+         "auto_switch": [<AutoSwitchRule.to_dict()>, ...],
+         "reapply_history": [{"setting": str, "value": <json>,
+                              "at": float, "reason": str}, ...]}
     """
 
     def __init__(self, state_dir: str):
@@ -58,6 +94,7 @@ class DaemonState:
         self._path = os.path.join(self.state_dir, STATE_FILENAME)
         self._applied: dict[str, GpuState] = {}
         self._auto_switch: list[AutoSwitchRule] = []
+        self._reapply_history: list[dict] = []
         self._load()
 
     def _load(self) -> None:
@@ -80,11 +117,16 @@ class DaemonState:
                 self._auto_switch.append(AutoSwitchRule.from_dict(rule_dict))
             except (KeyError, ValueError, TypeError):
                 continue
+        for entry in raw.get("reapply_history", []):
+            cleaned = _clean_reapply_entry(entry)
+            if cleaned is not None:
+                self._reapply_history.append(cleaned)
 
     def _save(self) -> None:
         data = {
             "applied": {gpu_id: state.to_dict() for gpu_id, state in self._applied.items()},
             "auto_switch": [rule.to_dict() for rule in self._auto_switch],
+            "reapply_history": list(self._reapply_history),
         }
         _atomic_write_json(self._path, data)
 
@@ -101,6 +143,34 @@ class DaemonState:
 
     def all_applied(self) -> dict[str, GpuState]:
         return dict(self._applied)
+
+    # -- re-apply history (bounded) ---------------------------------------
+
+    def record_reapply(self, setting: str, value: object, at: float, reason: str) -> None:
+        """Append one durable re-apply event and persist immediately.
+
+        `value` is whatever was applied (a number, a mode string, a curve
+        list, or None when the value is genuinely unknown), `at` is the
+        epoch time in seconds, and `reason` is a short note such as
+        "wake from D3cold". The history is capped at
+        `MAX_REAPPLY_HISTORY` entries, oldest first out.
+        """
+        if not isinstance(setting, str) or not setting:
+            raise ValueError("re-apply setting must be a non-empty string")
+        if not isinstance(reason, str) or not reason:
+            raise ValueError("re-apply reason must be a non-empty string")
+        if isinstance(at, bool) or not isinstance(at, (int, float)) or not math.isfinite(at):
+            raise ValueError("re-apply time must be a finite number of epoch seconds")
+        self._reapply_history.append(
+            {"setting": setting, "value": value, "at": float(at), "reason": reason}
+        )
+        if len(self._reapply_history) > MAX_REAPPLY_HISTORY:
+            self._reapply_history = self._reapply_history[-MAX_REAPPLY_HISTORY:]
+        self._save()
+
+    def reapply_history(self) -> list[dict]:
+        """Return a copy of the stored re-apply events, oldest first."""
+        return [dict(entry) for entry in self._reapply_history]
 
     # -- auto-switch rules -------------------------------------------
 
