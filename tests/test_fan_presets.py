@@ -1,0 +1,290 @@
+"""Tests for shared.fan_presets.
+
+The point of these tests is that the presets are trustworthy starting points
+built on the project's own rules, not hand-waved numbers: every preset passes
+shared.safety.validate_fan_curve, every preset is detectable when broken in
+each way it can be, and nothing a caller can touch mutates the module's data.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+
+import pytest
+
+from shared import safety
+from shared.fan_presets import (
+    FAN_PRESET_ENGAGE_MAX_C,
+    FAN_PRESET_HYSTERESIS_MAX_C,
+    FanPreset,
+    PRESETS,
+    describe_preset,
+    preset_for,
+    preset_names,
+    to_fan_dict,
+    validate_preset,
+)
+from shared.profiles import (
+    WORKLOAD_GAMING,
+    WORKLOAD_IDLE,
+    WORKLOAD_INFERENCE,
+    WORKLOADS,
+)
+
+WORKLOAD_IDS = sorted(PRESETS)
+
+#: Every distinct way a preset can be deliberately broken.
+BROKEN_KINDS = (
+    "too_few_points",
+    "non_increasing_temps",
+    "decreasing_pwm",
+    "missing_high_temperature_point",
+    "engage_out_of_range",
+    "first_point_above_engage",
+)
+
+
+def _pwm_at(points: tuple[tuple[float, float], ...], temp: float) -> float:
+    """Linearly interpolate a curve's pwm at a temperature, flat past the ends."""
+    if temp <= points[0][0]:
+        return points[0][1]
+    if temp >= points[-1][0]:
+        return points[-1][1]
+    for (t0, p0), (t1, p1) in zip(points, points[1:]):
+        if t0 <= temp <= t1:
+            if t1 == t0:
+                return max(p0, p1)
+            return p0 + (p1 - p0) * (temp - t0) / (t1 - t0)
+    return points[-1][1]
+
+
+def _broken(preset: FanPreset, kind: str) -> FanPreset:
+    """A deliberately broken copy of a preset, broken in exactly one way."""
+    points = preset.points
+    if kind == "too_few_points":
+        return dataclasses.replace(preset, points=points[:1])
+    if kind == "non_increasing_temps":
+        repeated = (points[0], (points[0][0], points[1][1])) + points[2:]
+        return dataclasses.replace(preset, points=repeated)
+    if kind == "decreasing_pwm":
+        return dataclasses.replace(preset, points=((40.0, 40.0), (99.0, 20.0)))
+    if kind == "missing_high_temperature_point":
+        return dataclasses.replace(preset, points=points[:-1])
+    if kind == "engage_out_of_range":
+        return dataclasses.replace(preset, engage_c=FAN_PRESET_ENGAGE_MAX_C + 1.0)
+    if kind == "first_point_above_engage":
+        return dataclasses.replace(preset, engage_c=points[0][0] - 1.0)
+    raise AssertionError(f"unknown broken kind {kind!r}")
+
+
+# ---------------------------------------------------------------------------
+# Coverage and the project's own validator
+# ---------------------------------------------------------------------------
+
+
+def test_presets_cover_exactly_the_three_workload_classes():
+    assert set(PRESETS) == {WORKLOAD_INFERENCE, WORKLOAD_GAMING, WORKLOAD_IDLE}
+    assert set(PRESETS) == set(WORKLOADS)
+    assert len(PRESETS) == 3
+    assert set(preset_names()) == set(WORKLOADS)
+    assert isinstance(preset_names(), tuple)
+    # precedence order from shared.profiles, so callers can rely on it
+    assert preset_names() == (WORKLOAD_INFERENCE, WORKLOAD_GAMING, WORKLOAD_IDLE)
+
+
+@pytest.mark.parametrize("workload", WORKLOAD_IDS)
+def test_every_preset_passes_the_project_validator(workload):
+    preset = PRESETS[workload]
+    # the real rules, called directly, accept the curve with no wrapping
+    safety.validate_fan_curve([list(point) for point in preset.points])
+    assert validate_preset(preset) == ()
+
+
+@pytest.mark.parametrize("workload", WORKLOAD_IDS)
+def test_preset_for_returns_the_preset_and_nothing_for_unknown(workload):
+    assert preset_for(workload) is PRESETS[workload]
+    assert preset_for("not-a-workload") is None
+    assert preset_for("") is None
+    # no guessing, not even by case: an unknown key is None
+    assert preset_for("INFERENCE") is None
+
+
+# ---------------------------------------------------------------------------
+# Deliberate breakage is detected
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("workload", WORKLOAD_IDS)
+@pytest.mark.parametrize("kind", BROKEN_KINDS)
+def test_broken_presets_fail_validation(workload, kind):
+    broken = _broken(PRESETS[workload], kind)
+    problems = validate_preset(broken)
+    assert problems, f"{kind} on {workload!r} unexpectedly validated clean"
+
+
+def test_breakages_report_the_matching_rule():
+    gaming = PRESETS[WORKLOAD_GAMING]
+
+    too_few = " ".join(validate_preset(_broken(gaming, "too_few_points")))
+    assert "points" in too_few
+
+    temps = " ".join(validate_preset(_broken(gaming, "non_increasing_temps")))
+    assert "temp" in temps
+
+    pwm = " ".join(validate_preset(_broken(gaming, "decreasing_pwm")))
+    assert "pwm" in pwm
+
+    top = " ".join(validate_preset(_broken(gaming, "missing_high_temperature_point")))
+    assert "hot end" in top
+
+    engage = " ".join(validate_preset(_broken(gaming, "engage_out_of_range")))
+    assert "engage_c" in engage
+
+    first = " ".join(validate_preset(_broken(gaming, "first_point_above_engage")))
+    assert "never gets a chance to spin" in first
+
+
+def test_validate_preset_does_not_raise_on_a_wholly_malformed_preset():
+    broken = FanPreset(
+        workload="nonsense",
+        name="",
+        points=(),  # type: ignore[arg-type]
+        engage_c=-5.0,
+        hysteresis_c=99.0,
+        description="",
+    )
+    problems = validate_preset(broken)
+    assert problems
+    assert any("engage_c" in problem for problem in problems)
+    assert any("workload" in problem for problem in problems)
+
+
+# ---------------------------------------------------------------------------
+# The curves themselves
+# ---------------------------------------------------------------------------
+
+
+def test_idle_preset_does_not_spin_the_fan_below_its_engage_threshold():
+    idle = PRESETS[WORKLOAD_IDLE]
+    below = [point for point in idle.points if point[0] < idle.engage_c]
+    # the test is only meaningful if the idle curve actually reaches below
+    assert below, "the idle preset should hold 0 pwm below its engage threshold"
+    assert all(pwm == 0 for _, pwm in below)
+
+
+def test_inference_preset_is_at_least_as_aggressive_as_idle():
+    inference = PRESETS[WORKLOAD_INFERENCE]
+    idle = PRESETS[WORKLOAD_IDLE]
+
+    shared = sorted({t for t, _ in inference.points} & {t for t, _ in idle.points})
+    assert shared, "the two curves should share temperatures for a real comparison"
+    for temp in shared:
+        assert _pwm_at(inference.points, temp) >= _pwm_at(idle.points, temp)
+
+    lo = max(inference.points[0][0], idle.points[0][0])
+    hi = min(inference.points[-1][0], idle.points[-1][0])
+    for temp in sorted(t for t, _ in inference.points + idle.points if lo <= t <= hi):
+        assert _pwm_at(inference.points, temp) >= _pwm_at(idle.points, temp)
+
+
+def test_gaming_preset_keeps_the_curve_known_to_work_on_this_card():
+    assert PRESETS[WORKLOAD_GAMING].points == (
+        (40.0, 0.0),
+        (46.0, 21.0),
+        (54.0, 30.0),
+        (64.0, 43.0),
+        (75.0, 54.0),
+        (86.0, 68.0),
+        (99.0, 89.0),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Descriptions
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("workload", WORKLOAD_IDS)
+def test_descriptions_are_present_and_readable(workload):
+    preset = PRESETS[workload]
+    assert preset.name.strip()
+    assert preset.description.strip()
+    text = describe_preset(preset)
+    assert isinstance(text, str)
+    assert text.strip()
+    assert preset.name in text
+    assert preset.workload in text
+
+
+# ---------------------------------------------------------------------------
+# to_fan_dict is plain, serialisable data
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("workload", WORKLOAD_IDS)
+def test_to_fan_dict_is_json_serialisable_plain_data(workload):
+    preset = PRESETS[workload]
+    shaped = to_fan_dict(preset)
+    assert isinstance(shaped, dict)
+
+    text = json.dumps(shaped)
+    round_tripped = json.loads(text)
+    assert round_tripped["mode"] == "curve"
+    assert isinstance(round_tripped["curve"], list)
+    assert all(isinstance(pair, list) and len(pair) == 2 for pair in round_tripped["curve"])
+    assert [tuple(pair) for pair in round_tripped["curve"]] == [tuple(p) for p in preset.points]
+    assert round_tripped == shaped
+
+
+# ---------------------------------------------------------------------------
+# Immutability: a caller cannot corrupt the module's data
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("workload", WORKLOAD_IDS)
+def test_module_data_cannot_be_corrupted_by_a_caller(workload):
+    preset = PRESETS[workload]
+    original_points = preset.points
+    original_description = preset.description
+
+    # the preset itself is frozen
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        preset.name = "corrupted"  # type: ignore[misc]
+
+    # points are tuples, so there is no nested list to mutate
+    assert isinstance(preset.points, tuple)
+    assert all(isinstance(point, tuple) for point in preset.points)
+
+    # to_fan_dict hands back fresh containers on every call
+    first = to_fan_dict(preset)
+    first["curve"].append([500.0, 500.0])
+    first["curve"][0][1] = 99.0
+    first["name"] = "corrupted"
+    first["workload"] = WORKLOAD_GAMING
+
+    second = to_fan_dict(preset)
+    assert second["name"] == preset.name
+    assert second["workload"] == preset.workload
+    assert [tuple(pair) for pair in second["curve"]] == [tuple(p) for p in preset.points]
+    assert second["curve"] is not first["curve"]
+
+    # and the module's own data never moved
+    assert PRESETS[workload] is preset
+    assert PRESETS[workload].points == original_points
+    assert PRESETS[workload].description == original_description
+    assert PRESETS[workload] == preset
+
+
+@pytest.mark.parametrize("workload", WORKLOAD_IDS)
+def test_preset_names_and_for_hand_back_immutable_or_copied_data(workload):
+    names = preset_names()
+    assert isinstance(names, tuple)
+    with pytest.raises(TypeError):
+        names[0] = "corrupted"  # type: ignore[index]
+
+    # preset_for returns the frozen shared instance, which is safe to share
+    fetched = preset_for(workload)
+    assert isinstance(fetched, FanPreset)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        fetched.engage_c = 1.0  # type: ignore[misc]
