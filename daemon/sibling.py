@@ -18,15 +18,23 @@ worse than duplicated tuning, so `daemon/tunerd.py` refuses to start while a
 sibling is clearly live, unless the operator opts out with
 `TUNERD_ALLOW_SIBLING`.
 
-`detect_sibling_daemon()` gathers two independent pieces of evidence (a
-fresh, non-empty sibling state file, and a systemd unit that reports active
-or activating) and returns a `SiblingDaemon` verdict. A stale state file
-alone is deliberately not treated as the sibling running: a daemon that died
-hours ago leaves its file behind, and refusing to start forever because of a
-stale file would be its own bug.
+`detect_sibling_daemon()` gathers evidence and returns a `SiblingDaemon`
+verdict. Detection rests on signals that actually mean "running right now":
+
+* the systemd unit reports active or activating, or
+* a live process is running the sibling's executable (found by scanning
+  `/proc` for an absolute argv entry ending in `r9700-tunerd`).
+
+The sibling's state file is recorded as corroboration but is deliberately
+**not** sufficient on its own, and its age is not a liveness signal at all.
+The sibling's `ExecStopPost` runs `release-hold`, which rewrites that file as
+it shuts down, so the file is freshly written *by a daemon that just exited*.
+Treating freshness as liveness would make this interlock refuse to start for
+the whole staleness window every time the sibling was stopped cleanly, which
+is precisely when the operator wants this daemon to take over.
 
 This module only ever reads. It never writes a file, a sysfs attribute, or
-any other state, and its default unit probe never calls `sudo`.
+any other state, and its default probes never call `sudo`.
 """
 
 from __future__ import annotations
@@ -75,6 +83,21 @@ ALLOW_SIBLING_TRUE_TOKENS = ("1", "true")
 EVIDENCE_STATE_FILE_FRESH = "state-file-fresh"
 EVIDENCE_UNIT_ACTIVE = "unit-active"
 EVIDENCE_UNIT_ACTIVATING = "unit-activating"
+EVIDENCE_PROCESS_LIVE = "process-live"
+
+#: Only these tags decide the verdict. `EVIDENCE_STATE_FILE_FRESH` is
+#: corroboration: the sibling's `ExecStopPost` rewrites its state file while
+#: shutting down, so a fresh file can belong to a daemon that has already
+#: exited and must never refuse a startup by itself.
+DECIDING_EVIDENCE_TAGS = (
+    EVIDENCE_UNIT_ACTIVE,
+    EVIDENCE_UNIT_ACTIVATING,
+    EVIDENCE_PROCESS_LIVE,
+)
+
+#: Basename of the sibling daemon's executable, used to recognise a live
+#: sibling process in `/proc`.
+SIBLING_PROCESS_BASENAME = "r9700-tunerd"
 
 #: Timeout for the default `systemctl is-active` probe, in seconds.
 _SYSTEMCTL_TIMEOUT_S = 5.0
@@ -165,28 +188,89 @@ def _unit_state(probe: Callable[..., str], unit_name: str) -> str:
     return "inactive"
 
 
+def _ancestor_pids(pid: int) -> frozenset[int]:
+    """Return `pid` and its ancestors, so a probe never mistakes its own
+    command line for a live sibling."""
+    seen: set[int] = set()
+    current: int | None = pid
+    while current and current not in seen:
+        seen.add(current)
+        try:
+            with open(f"/proc/{current}/stat", "rb") as handle:
+                fields = handle.read().decode("utf-8", "replace").rsplit(")", 1)
+            parent = int(fields[1].split()[1]) if len(fields) == 2 else 0
+        except (OSError, ValueError, IndexError):
+            break
+        current = parent or None
+    return frozenset(seen)
+
+
+def default_process_probe() -> tuple[str, ...]:
+    """Return a description of each live process running the sibling binary.
+
+    Reads `/proc/<pid>/cmdline` and accepts a process only when one of its
+    argv entries is an absolute path whose basename is
+    `SIBLING_PROCESS_BASENAME`. That deliberately does not match a shell
+    whose `-c` string merely mentions the name, which is the common false
+    positive. This process and its ancestors are skipped so the probe can
+    never detect itself.
+
+    Never raises: an unreadable `/proc` entry is treated as not-a-process.
+    """
+    self_and_ancestors = _ancestor_pids(os.getpid())
+    found: list[str] = []
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return ()
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid in self_and_ancestors:
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as handle:
+                raw = handle.read()
+        except OSError:
+            continue
+        argv = [arg for arg in raw.decode("utf-8", "replace").split("\0") if arg]
+        for arg in argv:
+            if arg.startswith("/") and os.path.basename(arg) == SIBLING_PROCESS_BASENAME:
+                found.append(f"pid {pid}: {' '.join(argv)[:120]}")
+                break
+    return tuple(found)
+
+
 def _build_reason(
     detected: bool,
-    evidence: tuple[str, ...],
+    deciding: tuple[str, ...],
     state_path: str,
     unit_name: str,
     state_note: str | None,
 ) -> str:
     """Always return a non-empty explanation of the verdict."""
     if detected:
-        joined = "; ".join(evidence)
-        return (
-            f"sibling daemon detected for unit {unit_name}: {len(evidence)} piece(s) of "
-            f"evidence [{joined}]. {unit_name} and this daemon both write the same GPU "
+        joined = "; ".join(deciding)
+        reason = (
+            f"sibling daemon detected for unit {unit_name}: {len(deciding)} piece(s) of "
+            f"live evidence [{joined}]. {unit_name} and this daemon both write the same GPU "
             "attributes (voltage offset, power cap, fan curve, power/control), so only "
             "one of them may run at a time"
         )
+        if state_note is not None:
+            reason = f"{reason}. Also observed: {state_note}"
+        return reason
+    parts: list[str] = []
     if state_note is not None:
-        return f"no sibling daemon detected: {state_note}; systemd unit {unit_name} is not active"
-    return (
-        f"no sibling daemon detected: no state file at {state_path} and systemd unit "
-        f"{unit_name} is not active"
+        parts.append(state_note)
+    parts.append(f"systemd unit {unit_name} is not active")
+    parts.append(
+        f"no live process is running {SIBLING_PROCESS_BASENAME} (checked /proc)"
     )
+    if state_note is None:
+        parts.insert(0, f"no state file at {state_path}")
+    return "no sibling daemon detected: " + "; ".join(parts)
 
 
 def detect_sibling_daemon(
@@ -194,6 +278,7 @@ def detect_sibling_daemon(
     state_path: str = DEFAULT_STATE_PATH,
     unit_name: str = DEFAULT_UNIT_NAME,
     unit_state_probe: Callable[..., str] | None = None,
+    process_probe: Callable[[], tuple[str, ...]] | None = None,
     stale_after_s: float = DEFAULT_STALE_AFTER_S,
     time_fn: Callable[[], float] | None = None,
 ) -> SiblingDaemon:
@@ -211,24 +296,31 @@ def detect_sibling_daemon(
         A callable returning the unit state (default
         `default_unit_state_probe`, which runs `systemctl is-active`). Tests
         inject a fake instead of running systemctl.
+    `process_probe`
+        A callable returning descriptions of live sibling processes (default
+        `default_process_probe`, which scans `/proc`). Tests inject a fake
+        instead of depending on what is running on the machine.
     `stale_after_s`
-        A state file older than this is stale and is not evidence.
+        Age at which a state file is described as stale. It no longer
+        decides anything, because age is not liveness (see the module
+        docstring); it only shapes the explanation.
     `time_fn`
-        Clock used for the freshness comparison (default `time.time`).
+        Clock used for that age description (default `time.time`).
 
-    Detection is by evidence, and every piece that fired is recorded in the
-    result's `evidence`:
+    Detection rests only on signals that mean "running right now", and the
+    deciding ones are recorded in the result's `evidence`:
 
-    * `state-file-fresh`: the state file exists, is non-empty, and was
-      written within `stale_after_s`.
     * `unit-active` / `unit-activating`: the unit reports active or
       activating.
+    * `process-live`: a live process is running the sibling's executable.
 
-    A stale state file in isolation is not detection: its age is explained
-    in `reason` instead, so a daemon that has been dead for hours cannot
-    block startup forever.
+    A `state-file-fresh` entry may also appear in `evidence` as
+    corroboration, but it never decides the verdict on its own: the sibling
+    rewrites that file from its `ExecStopPost` as it shuts down, so a fresh
+    file can belong to a daemon that has already exited.
     """
     probe = unit_state_probe or default_unit_state_probe
+    process_scanner = process_probe or default_process_probe
     now = time.time() if time_fn is None else time_fn()
 
     evidence: list[str] = []
@@ -255,12 +347,17 @@ def detect_sibling_daemon(
                 f"{EVIDENCE_STATE_FILE_FRESH}: {state_path} exists, is non-empty, and was "
                 f"written {age:.0f}s ago (<= {stale_after_s:.0f}s)"
             )
+            state_note = (
+                f"a state file at {state_path} was written {age:.0f}s ago, but its age is "
+                "not proof of a live owner (the sibling rewrites that file from its "
+                "ExecStopPost while shutting down, so a fresh file can belong to a daemon "
+                "that has already exited)"
+            )
         else:
             state_note = (
                 f"a state file exists at {state_path} but it is stale (written {age:.0f}s "
-                f"ago, older than the {stale_after_s:.0f}s limit), and a daemon that died "
-                "hours ago leaves its state file behind, so a stale file alone is not "
-                "treated as the sibling running"
+                f"ago, older than the {stale_after_s:.0f}s limit), and its age is not a "
+                "liveness signal in any case"
             )
 
     unit_state = _unit_state(probe, unit_name)
@@ -269,12 +366,23 @@ def detect_sibling_daemon(
     elif unit_state == "active":
         evidence.append(f"{EVIDENCE_UNIT_ACTIVE}: systemd unit {unit_name} reports active")
 
+    try:
+        live = process_scanner()
+    except Exception:
+        live = ()
+    if live:
+        evidence.append(
+            f"{EVIDENCE_PROCESS_LIVE}: {len(live)} live process(es) running "
+            f"{SIBLING_PROCESS_BASENAME}: {live[0]}"
+        )
+
     evidence_tuple = tuple(evidence)
-    reason = _build_reason(
-        bool(evidence_tuple), evidence_tuple, state_path, unit_name, state_note
+    deciding = tuple(
+        item for item in evidence_tuple if item.split(":", 1)[0] in DECIDING_EVIDENCE_TAGS
     )
+    reason = _build_reason(bool(deciding), deciding, state_path, unit_name, state_note)
     return SiblingDaemon(
-        detected=bool(evidence_tuple),
+        detected=bool(deciding),
         evidence=evidence_tuple,
         state_file=state_file,
         state_mtime=state_mtime,

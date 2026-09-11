@@ -26,6 +26,7 @@ from daemon.sibling import (
     DEFAULT_STALE_AFTER_S,
     DEFAULT_STATE_PATH,
     DEFAULT_UNIT_NAME,
+    EVIDENCE_PROCESS_LIVE,
     EVIDENCE_STATE_FILE_FRESH,
     EVIDENCE_UNIT_ACTIVATING,
     EVIDENCE_UNIT_ACTIVE,
@@ -68,6 +69,24 @@ def _snapshot(root: pathlib.Path) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Host independence
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _isolate_host_processes(monkeypatch):
+    """Never let a real sibling daemon change a result in this module.
+
+    The default process probe scans `/proc`, and the machine this project is
+    developed on genuinely runs `r9700-tunerd`, so without this every test
+    asserting "nothing is running" would detect it and fail for a reason that
+    has nothing to do with the code under test. Tests that exercise the
+    process signal inject their own probe explicitly.
+    """
+    monkeypatch.setattr(sibling, "default_process_probe", lambda: ())
+
+
+# ---------------------------------------------------------------------------
 # Detector branches
 # ---------------------------------------------------------------------------
 
@@ -91,7 +110,15 @@ def test_fresh_state_file_and_active_unit_detects_with_both_evidence(tmp_path):
     assert result.reason
 
 
-def test_fresh_state_file_with_inactive_unit_still_detects(tmp_path):
+def test_fresh_state_file_with_inactive_unit_is_not_detected(tmp_path):
+    """A fresh state file alone must NOT refuse startup.
+
+    The sibling's `ExecStopPost` runs `release-hold`, which rewrites this file
+    while it shuts down, so a freshly written file can belong to a daemon that
+    has already exited. Treating freshness as liveness made this interlock
+    block the takeover for the whole staleness window, which is exactly when
+    an operator wants this daemon to start.
+    """
     state = _write_state(tmp_path / "state", age_s=10.0)
     result = detect_sibling_daemon(
         state_path=str(state),
@@ -99,10 +126,13 @@ def test_fresh_state_file_with_inactive_unit_still_detects(tmp_path):
         stale_after_s=900.0,
     )
 
-    assert result.detected is True
+    assert result.detected is False
+    # The file is still observed and reported, but only as corroboration.
     assert any(EVIDENCE_STATE_FILE_FRESH in item for item in result.evidence)
     assert not any(EVIDENCE_UNIT_ACTIVE in item for item in result.evidence)
     assert not any(EVIDENCE_UNIT_ACTIVATING in item for item in result.evidence)
+    assert result.state_file == str(state)
+    assert "not proof of a live owner" in result.reason
 
 
 def test_active_unit_without_state_file_still_detects(tmp_path):
@@ -149,17 +179,18 @@ def test_stale_state_file_alone_is_not_detected_and_reason_explains_staleness(tm
     assert result.state_mtime is not None
     assert str(state) in result.reason
     assert "stale" in result.reason.lower()
-    assert "died" in result.reason.lower()
 
 
-def test_freshness_boundary_just_inside_is_detected(tmp_path):
+def test_freshness_boundary_just_inside_is_not_detected(tmp_path):
+    """Freshness is not liveness at any age, including just inside the
+    window, because the sibling refreshes the file as it shuts down."""
     state = _write_state(tmp_path / "state", age_s=DEFAULT_STALE_AFTER_S - 30.0)
     result = detect_sibling_daemon(
         state_path=str(state),
         unit_state_probe=lambda: "inactive",
         stale_after_s=DEFAULT_STALE_AFTER_S,
     )
-    assert result.detected is True
+    assert result.detected is False
 
 
 def test_freshness_boundary_just_outside_is_not_detected(tmp_path):
@@ -248,15 +279,72 @@ def test_unit_probe_returning_none_is_treated_as_not_active(tmp_path):
     assert result.detected is False
 
 
-def test_unit_probe_that_raises_still_detects_from_fresh_state_file(tmp_path):
+def test_unit_probe_that_raises_does_not_promote_the_state_file(tmp_path):
+    """A broken unit probe must not make the state file a deciding signal."""
     state = _write_state(tmp_path / "state", age_s=1.0)
 
     def _boom():
         raise RuntimeError("probe unavailable")
 
     result = detect_sibling_daemon(state_path=str(state), unit_state_probe=_boom)
-    assert result.detected is True
+    assert result.detected is False
     assert any(EVIDENCE_STATE_FILE_FRESH in item for item in result.evidence)
+
+
+def test_live_process_alone_detects_without_unit_or_state(tmp_path):
+    """A live sibling process is a deciding signal on its own, which covers a
+    daemon started outside systemd."""
+    result = detect_sibling_daemon(
+        state_path=str(tmp_path / "absent"),
+        unit_state_probe=lambda: "inactive",
+        process_probe=lambda: ("pid 1234: /usr/local/sbin/r9700-tunerd watch",),
+    )
+
+    assert result.detected is True
+    assert any(EVIDENCE_PROCESS_LIVE in item for item in result.evidence)
+    assert "r9700-tunerd" in result.reason
+
+
+def test_process_probe_that_raises_is_tolerated(tmp_path):
+    def _boom():
+        raise RuntimeError("proc unavailable")
+
+    result = detect_sibling_daemon(
+        state_path=str(tmp_path / "absent"),
+        unit_state_probe=lambda: "inactive",
+        process_probe=_boom,
+    )
+    assert result.detected is False
+    assert result.reason
+
+
+def test_process_probe_returning_nothing_is_not_detected(tmp_path):
+    result = detect_sibling_daemon(
+        state_path=str(tmp_path / "absent"),
+        unit_state_probe=lambda: "inactive",
+        process_probe=lambda: (),
+    )
+    assert result.detected is False
+    assert not any(EVIDENCE_PROCESS_LIVE in item for item in result.evidence)
+
+
+def test_default_process_probe_never_reports_its_own_process():
+    """The probe must not detect the process calling it, or the daemon would
+    refuse to start because of itself."""
+    found = sibling.default_process_probe()
+    assert isinstance(found, tuple)
+    for item in found:
+        assert f"pid {os.getpid()}:" not in item
+
+
+def test_default_process_probe_is_robust_and_never_raises():
+    """Smoke the real probe. It must return a tuple of strings whatever the
+    host looks like, since it runs on every daemon start."""
+    found = sibling.default_process_probe()
+    assert isinstance(found, tuple)
+    for item in found:
+        assert isinstance(item, str)
+        assert item.startswith("pid ")
 
 
 def test_default_probe_reports_not_active_for_absent_unit_without_raising():
@@ -274,7 +362,10 @@ def test_detected_result_counts_evidence_and_names_the_unit(tmp_path):
     )
     assert result.detected is True
     assert "r9700-tunerd.service" in result.reason
-    assert "2 piece" in result.reason
+    # The count names live evidence only; the state file is reported as
+    # corroboration, because its freshness alone cannot decide the verdict.
+    assert "1 piece" in result.reason
+    assert "Also observed" in result.reason
 
 
 # ---------------------------------------------------------------------------
