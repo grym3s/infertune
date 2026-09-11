@@ -685,7 +685,22 @@ class IpcServer:
             watchdog=watchdog_state,
             applied=self.state.all_applied(),
         )
-        return status.to_dict()
+        result = status.to_dict()
+        # Purely additive: the eviction guard's read-only state rides
+        # alongside the existing keys. "enabled": False with no GPUs is the
+        # honest answer when this server has no watchdog (the guard is not
+        # running), never a fabricated measurement.
+        if self.watchdog is not None:
+            result["eviction_guard"] = self.watchdog.guard_status()
+        else:
+            from shared import safety
+
+            result["eviction_guard"] = {
+                "enabled": False,
+                "margin": float(safety.EVICT_GUARD_MARGIN_DEFAULT),
+                "gpus": {},
+            }
+        return result
 
     async def _h_shutdown(self, conn: Connection, params: dict) -> dict:
         if self.platform != "windows":
