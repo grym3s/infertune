@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
 from shared.protocol import METHOD_SAVE_PROFILE, Profile
 
 from ...binner import BinnerRunner, DEFAULT_FLOOR_MV, DEFAULT_SECONDS, DEFAULT_STEP_MV
+from ...workload import NullThroughput, build_throughput_source
 
 log = logging.getLogger("client.ui.binner_page")
 
@@ -44,6 +45,8 @@ _TABLE_HEADERS = (
     "Max Tj (C)",
     "Mean gfx MHz",
     "Mean busy %",
+    "tok/s",
+    "tok/J",
     "Efficiency",
     "Stable",
 )
@@ -111,6 +114,18 @@ class BinnerPage(QWidget):
         self.workload_edit.setPlaceholderText("shell command, e.g. glmark2 (blank = built-in mock load)")
         form.addRow("Workload command", self.workload_edit)
 
+        self.throughput_edit = QLineEdit()
+        self.throughput_edit.setPlaceholderText(
+            "llamacpp (default router) | llamacpp:host:port | http://host:port | blank = power/temp only"
+        )
+        self.throughput_edit.setToolTip(
+            "Where to read real tokens/second from. A llama.cpp server publishes\n"
+            "counters on its /metrics endpoint; with one configured the sweep\n"
+            "scores each step in tokens per joule instead of the proxy.\n"
+            "Leave blank and the sweep records power, temperature and clock only."
+        )
+        form.addRow("Throughput source", self.throughput_edit)
+
         layout.addWidget(params_box)
 
         button_row = QHBoxLayout()
@@ -152,6 +167,14 @@ class BinnerPage(QWidget):
         self._last_profile = None
         self.status_label.setText(f"Running sweep on {self._gpu} ...")
 
+        throughput_source = build_throughput_source(self.throughput_edit.text())
+        self.plot.setLabel(
+            "left",
+            "Efficiency (MHz*busy% / W)"
+            if isinstance(throughput_source, NullThroughput)
+            else "Throughput (tokens per joule)",
+        )
+
         self._runner = BinnerRunner(
             self._endpoint,
             self._gpu,
@@ -159,6 +182,7 @@ class BinnerPage(QWidget):
             step_mv=self.step_spin.value(),
             seconds=self.seconds_spin.value(),
             workload_cmd=self.workload_edit.text().strip() or None,
+            throughput=throughput_source,
             parent=self,
         )
         self._runner.progress.connect(self._on_progress)
@@ -190,6 +214,8 @@ class BinnerPage(QWidget):
             f"{step['max_junction_c']:.1f}" if step["max_junction_c"] is not None else "-",
             f"{step['mean_gfx_clock_mhz']:.0f}" if step["mean_gfx_clock_mhz"] is not None else "-",
             f"{step['mean_busy_pct']:.1f}" if step["mean_busy_pct"] is not None else "-",
+            f"{step['tokens_per_s']:.1f}" if step["tokens_per_s"] is not None else "-",
+            f"{step['tokens_per_joule']:.4f}" if step["tokens_per_joule"] is not None else "-",
             f"{step['efficiency']:.3f}" if step["efficiency"] is not None else "-",
             "yes" if step["stable"] else "no",
         ]
@@ -201,9 +227,14 @@ class BinnerPage(QWidget):
         xs, ys = self._curve.getData()
         xs = list(xs) if xs is not None else []
         ys = list(ys) if ys is not None else []
-        if step["efficiency"] is not None:
+        # Plot the real measurement when there is one; the proxy is the
+        # fallback, matching how the profile picks its best step.
+        score = step["tokens_per_joule"]
+        if score is None:
+            score = step["efficiency"]
+        if score is not None:
             xs.append(step["voltage_offset_mv"])
-            ys.append(step["efficiency"])
+            ys.append(score)
             self._curve.setData(xs, ys)
 
     def _on_finished(self, profile: object) -> None:

@@ -10,12 +10,20 @@ import asyncio
 import json
 import os
 import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
 pytest.importorskip("pytestqt")
 
 from client.binner import BinnerRunner
+from client.workload import (
+    LlamaCppMetrics,
+    METRIC_PROMPT_TOKENS_TOTAL,
+    METRIC_REQUESTS_PROCESSING,
+    METRIC_TOKENS_PREDICTED_TOTAL,
+)
 from daemon.drivers import select_driver
 from daemon.ipc_server import IpcServer
 from daemon.state import DaemonState
@@ -172,3 +180,175 @@ def test_sweep_stops_and_backs_off_on_unstable_step(qtbot, daemon_thread, tmp_pa
     # and a multiple of the step size off 0), never left mid-write.
     assert final.voltage_offset_mv <= 0
     assert final.voltage_offset_mv % 25 == 0
+
+
+class _RampedMetrics:
+    """A fake llama.cpp /metrics whose counters advance at a fixed rate.
+
+    The counters are a linear function of `time.monotonic()`, so whatever
+    window the sweep measures, the derived rate equals `rate` exactly. That
+    makes the integration test check the plumbing rather than the clock.
+    """
+
+    def __init__(self, rate: float = 50.0) -> None:
+        self.rate = rate
+        self._t0 = time.monotonic()
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self.port = 0
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def _body(self) -> str:
+        elapsed = time.monotonic() - self._t0
+        return (
+            "# TYPE llamacpp:tokens_predicted_total counter\n"
+            f"{METRIC_TOKENS_PREDICTED_TOTAL} {self.rate * elapsed}\n"
+            f"{METRIC_PROMPT_TOKENS_TOTAL} {self.rate * 10.0 * elapsed}\n"
+            f"{METRIC_REQUESTS_PROCESSING} 1\n"
+        )
+
+    def start(self) -> None:
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+                if self.path != "/metrics":
+                    self.send_error(404)
+                    return
+                body = outer._body().encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; version=0.0.4")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return None
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._server = server
+        self.port = server.server_address[1]
+        self._thread = threading.Thread(target=server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+            self._thread = None
+
+
+def test_sweep_records_real_throughput_and_scores_on_tokens_per_joule(
+    qtbot, daemon_thread, tmp_path
+):
+    """With a throughput source configured, each step carries a real tokens/s
+    and a tokens/joule, and the resulting profile is scored on the real
+    measurement rather than the clock-times-busy proxy."""
+    gpu = daemon_thread.gpu_ids[0]
+    results_dir = str(tmp_path / "binner-results-throughput")
+    metrics = _RampedMetrics(rate=50.0)
+    metrics.start()
+
+    runner = BinnerRunner(
+        daemon_thread.socket_path,
+        gpu,
+        floor_mv=-25,
+        step_mv=25,
+        seconds=1.0,
+        workload_cmd=None,
+        throughput=LlamaCppMetrics(metrics.base_url),
+        results_dir=results_dir,
+    )
+    steps: list[dict] = []
+    finished: list[object] = []
+    runner.progress.connect(lambda step: steps.append(step))
+    runner.finished.connect(lambda profile: finished.append(profile))
+
+    try:
+        with qtbot.waitSignal(runner.finished, timeout=60000):
+            runner.start()
+    finally:
+        metrics.stop()
+        runner.close()
+
+    assert len(steps) == 2  # 0 and -25 mV
+    for step in steps:
+        assert step["tokens_per_s"] is not None
+        # The fake advances at 50 tokens/s, so the derived rate must match it
+        # no matter how long the step's window actually was.
+        assert abs(step["tokens_per_s"] - 50.0) < 2.5
+        assert step["prompt_tokens_per_s"] is not None
+        assert abs(step["prompt_tokens_per_s"] - 500.0) < 25.0
+        assert step["throughput_note"] is None
+        # tokens/joule must be exactly the measured rate over the measured power.
+        assert step["tokens_per_joule"] is not None
+        assert step["mean_power_w"] and step["mean_power_w"] > 0
+        assert abs(step["tokens_per_joule"] - step["tokens_per_s"] / step["mean_power_w"]) < 1e-9
+
+    assert len(finished) == 1
+    profile = finished[0]
+    assert isinstance(profile, Profile)
+    # Scored on the real measurement, and the description says so.
+    assert "tok/J" in profile.description
+    assert "proxy" not in profile.description
+
+    files = os.listdir(results_dir)
+    assert len(files) == 1
+    with open(os.path.join(results_dir, files[0]), "r", encoding="utf-8") as f:
+        data = json.load(f)
+    assert metrics.base_url in data["throughput_source"]
+    assert all(s["tokens_per_s"] is not None for s in data["steps"])
+
+
+def test_sweep_without_a_source_says_so_instead_of_inventing_numbers(
+    qtbot, daemon_thread, tmp_path
+):
+    """The default sweep must report throughput as unmeasured and label its
+    score as the proxy it is, never as a throughput result."""
+    gpu = daemon_thread.gpu_ids[0]
+    results_dir = str(tmp_path / "binner-results-nosource")
+
+    runner = BinnerRunner(
+        daemon_thread.socket_path,
+        gpu,
+        floor_mv=-25,
+        step_mv=25,
+        seconds=1.0,
+        workload_cmd=None,
+        results_dir=results_dir,
+    )
+    steps: list[dict] = []
+    finished: list[object] = []
+    runner.progress.connect(lambda step: steps.append(step))
+    runner.finished.connect(lambda profile: finished.append(profile))
+
+    try:
+        with qtbot.waitSignal(runner.finished, timeout=60000):
+            runner.start()
+    finally:
+        runner.close()
+
+    assert steps
+    for step in steps:
+        assert step["tokens_per_s"] is None
+        assert step["tokens_per_joule"] is None
+        assert step["throughput_note"] is not None
+        # The proxy is still recorded, because it is still useful.
+        assert step["efficiency"] is not None
+
+    profile = finished[0]
+    assert isinstance(profile, Profile)
+    assert "no throughput measured" in profile.description
+    assert "tok/J" not in profile.description
+
+    files = os.listdir(results_dir)
+    with open(os.path.join(results_dir, files[0]), "r", encoding="utf-8") as f:
+        data = json.load(f)
+    assert "none" in data["throughput_source"]
+    assert all(s["tokens_per_s"] is None for s in data["steps"])

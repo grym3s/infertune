@@ -10,10 +10,18 @@ docs/PROTOCOL.md), samples telemetry throughout the run, and computes:
   - mean power (W)
   - max junction temperature (C)
   - mean gfx clock (MHz)
+  - **real throughput** (tokens/s and prompt tokens/s) when a throughput
+    source is configured (`client/workload.py`), plus tokens per joule
   - stability: no watchdog event during the step, no driver error, and
     (for every step after the baseline step 0) no more than a 5% drop in
     mean gfx clock versus the step-0 baseline
-  - an efficiency score: (mean gfx clock MHz * mean busy%) / mean power W
+  - an efficiency score: `(mean gfx clock MHz * mean busy%) / mean power W`
+    when no throughput source is available, and **tokens per joule** when
+    one is
+
+The primary score is tokens/joule whenever a throughput source produced a
+real measurement, because for an AI workload that is the number worth
+optimising; the clock-times-busy proxy is only the fallback.
 
 The sweep stops on the first unstable step, backs off one step (does not
 descend further), and restores the daemon to the last stable offset before
@@ -57,6 +65,7 @@ from shared.protocol import (
 )
 
 from .ipc_client import AsyncIpcClient
+from .workload import NullThroughput, ThroughputReading, ThroughputSource
 
 log = logging.getLogger("client.binner")
 
@@ -102,6 +111,15 @@ class BinnerStepResult:
     watchdog_event: str | None
     driver_error: str | None
     samples: int
+    #: Real generation throughput from the configured source, or None when
+    #: no source was configured or the measurement could not be taken.
+    tokens_per_s: float | None = None
+    prompt_tokens_per_s: float | None = None
+    #: tokens_per_s / mean_power_w. The score the sweep actually picks on
+    #: when it is available.
+    tokens_per_joule: float | None = None
+    #: Why a throughput measurement is missing, or any detail worth keeping.
+    throughput_note: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -116,6 +134,10 @@ class BinnerStepResult:
             "watchdog_event": self.watchdog_event,
             "driver_error": self.driver_error,
             "samples": self.samples,
+            "tokens_per_s": self.tokens_per_s,
+            "prompt_tokens_per_s": self.prompt_tokens_per_s,
+            "tokens_per_joule": self.tokens_per_joule,
+            "throughput_note": self.throughput_note,
         }
 
 
@@ -182,6 +204,7 @@ class BinnerRunner(QObject):
         step_mv: int = DEFAULT_STEP_MV,
         seconds: float = DEFAULT_SECONDS,
         workload_cmd: str | None = None,
+        throughput: ThroughputSource | None = None,
         results_dir: str | None = None,
         client_name: str = "radeontune-binner",
         parent: QObject | None = None,
@@ -199,6 +222,7 @@ class BinnerRunner(QObject):
         self.step_mv = int(step_mv)
         self.seconds = float(seconds)
         self.workload_cmd = workload_cmd
+        self.throughput = throughput or NullThroughput()
         self.results_dir = results_dir or default_results_dir()
         self._client_name = client_name
         self._stop_requested = False
@@ -272,12 +296,19 @@ class BinnerRunner(QObject):
                     result = await client.request(
                         METHOD_SET_VOLTAGE_OFFSET, {"gpu": self.gpu, "mv": mv, "wake": True}
                     )
-                    applied_mv = GpuState.from_dict(result).voltage_offset_mv
+                    # The daemon may report no offset (e.g. it is holding the
+                    # requested one but cannot read it back while asleep); keep
+                    # the requested value rather than storing None in an int
+                    # field, which would also lose the step's label.
+                    read_back = GpuState.from_dict(result).voltage_offset_mv
+                    if read_back is not None:
+                        applied_mv = read_back
                 except JsonRpcError as exc:
                     driver_error = str(exc)
 
                 samples: list[TelemetrySample] = []
                 workload_proc = None
+                reading = ThroughputReading(note="step did not run")
                 if driver_error is None:
                     if self.workload_cmd:
                         workload_proc = await self._start_workload_process()
@@ -289,6 +320,10 @@ class BinnerRunner(QObject):
                         except JsonRpcError as exc:
                             driver_error = str(exc)
 
+                    # Baseline the throughput counters as the load starts, then
+                    # read them before the load is torn down, so the measured
+                    # window matches the sampled window as closely as possible.
+                    await asyncio.to_thread(self.throughput.begin)
                     deadline = time.monotonic() + self.seconds
                     sample_interval = min(SAMPLE_INTERVAL_S, max(0.01, self.seconds / 4.0))
                     while time.monotonic() < deadline:
@@ -298,6 +333,7 @@ class BinnerRunner(QObject):
                         except JsonRpcError as exc:
                             driver_error = driver_error or str(exc)
                         await asyncio.sleep(sample_interval)
+                    reading = await asyncio.to_thread(self.throughput.read)
 
                     if self.workload_cmd:
                         await self._stop_workload_process(workload_proc)
@@ -308,7 +344,13 @@ class BinnerRunner(QObject):
                             pass
 
                 step = self._build_step(
-                    index, applied_mv, samples, driver_error, watchdog_events, baseline_gfx_clock
+                    index,
+                    applied_mv,
+                    samples,
+                    driver_error,
+                    watchdog_events,
+                    baseline_gfx_clock,
+                    reading,
                 )
                 if index == 0:
                     baseline_gfx_clock = step.mean_gfx_clock_mhz
@@ -356,6 +398,7 @@ class BinnerRunner(QObject):
         driver_error: str | None,
         watchdog_events: list[dict],
         baseline_gfx_clock: float | None,
+        reading: ThroughputReading,
     ) -> BinnerStepResult:
         powers = [s.power_w for s in samples if s.power_w is not None]
         junctions = [s.temp_c.junction for s in samples if s.temp_c.junction is not None]
@@ -384,6 +427,13 @@ class BinnerRunner(QObject):
         if stable and mean_power and mean_power > 0 and mean_gfx is not None and mean_busy is not None:
             efficiency = (mean_gfx * mean_busy) / mean_power
 
+        # Throughput is recorded whenever it was measured, including on a step
+        # that turned out unstable: "it was fast and then it crashed" is
+        # information, and suppressing it would hide the interesting case.
+        tokens_per_joule = None
+        if reading.tokens_per_s is not None and mean_power and mean_power > 0:
+            tokens_per_joule = reading.tokens_per_s / mean_power
+
         return BinnerStepResult(
             index=index,
             voltage_offset_mv=applied_mv,
@@ -396,6 +446,10 @@ class BinnerRunner(QObject):
             watchdog_event=watchdog_event,
             driver_error=driver_error,
             samples=len(samples),
+            tokens_per_s=reading.tokens_per_s,
+            prompt_tokens_per_s=reading.prompt_tokens_per_s,
+            tokens_per_joule=tokens_per_joule,
+            throughput_note=reading.note,
         )
 
     async def _start_workload_process(self) -> subprocess.Popen | None:
@@ -432,12 +486,30 @@ class BinnerRunner(QObject):
         await loop.run_in_executor(None, _stop)
 
     def _build_profile(self, results: list[BinnerStepResult], last_stable_mv: int) -> Profile:
-        stable_scored = [r for r in results if r.stable and r.efficiency is not None]
-        best = max(stable_scored, key=lambda r: r.efficiency or 0.0, default=None)
+        stable = [r for r in results if r.stable]
         created = datetime.datetime.now(datetime.timezone.utc).isoformat()
         description = f"Binner sweep on {self.gpu}: stable down to {last_stable_mv} mV"
-        if best is not None:
-            description += f"; best efficiency {best.efficiency:.3f} at {best.voltage_offset_mv} mV"
+
+        # Prefer the real measurement. Only fall back to the clock-times-busy
+        # proxy when no step produced a throughput number, and say which one
+        # was used so a saved profile can be judged on its own terms.
+        by_tokens = [r for r in stable if r.tokens_per_joule is not None]
+        if by_tokens:
+            best = max(by_tokens, key=lambda r: r.tokens_per_joule or 0.0)
+            power = best.mean_power_w or 0.0
+            tokens = best.tokens_per_s or 0.0
+            description += (
+                f"; best {best.tokens_per_joule:.4f} tok/J at {best.voltage_offset_mv} mV"
+                f" ({tokens:.1f} tok/s at {power:.1f} W)"
+            )
+        else:
+            scored = [r for r in stable if r.efficiency is not None]
+            best_proxy = max(scored, key=lambda r: r.efficiency or 0.0, default=None)
+            if best_proxy is not None:
+                description += (
+                    f"; best proxy efficiency {best_proxy.efficiency:.3f} at"
+                    f" {best_proxy.voltage_offset_mv} mV (no throughput measured)"
+                )
         return Profile(
             name=f"Binner {created}",
             description=description,
@@ -462,6 +534,7 @@ class BinnerRunner(QObject):
             "step_mv": self.step_mv,
             "seconds": self.seconds,
             "workload_cmd": self.workload_cmd,
+            "throughput_source": self.throughput.description,
             "steps": [r.to_dict() for r in results],
             "profile": profile.to_dict(),
             "final_state": final_state.to_dict() if final_state is not None else None,
