@@ -201,20 +201,59 @@ radeontune-cli status                      # voltage_offset_mv: 0
 
 PASS / FAIL: ______
 
-### Step 6: runtime PM: the GUI must not hold the card awake
+### Step 6: runtime PM: the card must actually reach D3cold, and the GUI must not stop it
 
-Close the GUI. Wait for idle, then:
+This machine has already shown a card that *can* reach D3cold and still does
+not take it. A single `suspended` sample is therefore not a result: measure
+the split between `runtime_active_time` and `runtime_suspended_time`, and
+record the tuner's own guard state alongside it so a hold the tuner is
+deliberately applying is not mistaken for a fault.
+
+Close the GUI. First record what the tuner itself is doing:
 
 ```sh
-cat /sys/bus/pci/devices/0000:c7:00.0/power/runtime_status   # expect: suspended
-cat /sys/bus/pci/devices/0000:c7:00.0/power_state            # expect: D3cold
+radeontune-cli status --json | grep -A4 eviction_guard   # note holding true/false and the margin
 ```
 
-Now open the GUI and repeat after ~60 s of no interaction. Expected: it
-still reaches `suspended` / `D3cold`, and the daemon does **not** read
-sensor or `mem_info_*` attributes while asleep (check the journal for
-reads during the suspended window). Then wake it and confirm the applied
-settings survived.
+Then open the GUI's **Sleep** page (sidebar) and press Refresh once, with the
+card idle and nothing else sampling it (no Mission Center / nvtop / amdgpu_top
+/ LACT). The page maps the DRM nodes to the PCI address, reads
+`power/control`, `power/runtime_status`, `power_state` and
+`power/autosuspend_delay_ms`, shows the active/suspended split as a
+percentage, and lists every process holding `/dev/dri/cardN` or
+`/dev/dri/renderDN` open, by pid and command. Copy what it shows (holders,
+blockers, verdict, reason) into the PASS/FAIL line.
+
+Cross-check by hand:
+
+```sh
+cat /sys/bus/pci/devices/0000:c7:00.0/power/runtime_status          # expect: suspended
+cat /sys/bus/pci/devices/0000:c7:00.0/power_state                   # expect: D3cold
+cat /sys/bus/pci/devices/0000:c7:00.0/power/runtime_active_time     # cumulative ms
+cat /sys/bus/pci/devices/0000:c7:00.0/power/runtime_suspended_time  # cumulative ms
+```
+
+Expected: the card reaches `suspended` / `D3cold`, **and**
+`runtime_suspended_time` is a real fraction of the total, not a rounding
+error against hours of `runtime_active_time`. The GUI may be open while it
+sleeps; what must not happen is the GUI or the daemon reading sensors or
+`mem_info_*` during the suspended window (check the journal). Then wake it
+and confirm the applied settings survived.
+
+If `runtime_suspended_time` is effectively zero against a large
+`runtime_active_time`:
+
+- If the Sleep page names a cause, that is the finding: a process holding the
+  render node (the page gives its pid and command), a connected and enabled
+  display, `power/control` reading `on` (an operator/program set it), or the
+  tuner's eviction guard holding the card (which is intentional and
+  protective, not a fault). Record it, fix or accept it, and re-measure.
+- If the Sleep page finds **no** blocker, that is **not** a PASS. It is an
+  open question: the card is capable of D3cold (it has done it before), no
+  cause was found in a single sample, and a process that opens and closes the
+  device faster than the autosuspend delay is invisible to one sample. Record
+  the exact readings, the autosuspend delay and the observation window, and
+  leave the step FAIL until the cause is found or the behaviour is explained.
 
 PASS / FAIL: ______
 
