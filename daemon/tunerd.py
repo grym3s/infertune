@@ -23,6 +23,13 @@ from shared.protocol import (
 
 from .drivers import select_driver
 from .ipc_server import IpcServer
+from .sibling import (
+    ALLOW_SIBLING_ENV,
+    allow_sibling_from_env,
+    detect_sibling_daemon,
+    sibling_state_path_from_env,
+    sibling_unit_name_from_env,
+)
 from .state import DaemonState
 from .watchdog import Watchdog
 
@@ -32,6 +39,13 @@ log = logging.getLogger("tunerd")
 #: this endpoint (docs body item 3): startup must never spawn a second
 #: daemon against the same socket/pipe.
 EXIT_ALREADY_RUNNING = 3
+
+#: Exit code used when the sibling `r9700-tunerd` daemon is detected on the
+#: same GPU (docs/SAFETY.md S8): two tuner daemons writing the same fan
+#: curve, power cap and `power/control` silently fight, so startup is
+#: refused until the sibling is stopped and disabled (or the documented
+#: `TUNERD_ALLOW_SIBLING` override is set).
+EXIT_SIBLING_DAEMON = 4
 
 #: Timeout for the startup hello probe against a possibly-already-running
 #: daemon, in seconds.
@@ -131,6 +145,54 @@ async def _probe_existing_daemon(socket_path: str, platform_name: str, *, timeou
 
 async def amain(args: argparse.Namespace) -> int:
     logging.basicConfig(level=getattr(logging, args.log_level), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+    # docs/SAFETY.md S8: refuse to start while the sibling r9700-tunerd daemon
+    # is managing the same GPU. This runs before any hardware access (indeed
+    # before DaemonState, the socket, and driver selection) so the refusal
+    # path has no side effects at all.
+    sibling = detect_sibling_daemon(
+        state_path=sibling_state_path_from_env(),
+        unit_name=sibling_unit_name_from_env(),
+    )
+    sibling_unit = sibling_unit_name_from_env()
+    if sibling.detected:
+        evidence_text = "; ".join(sibling.evidence) if sibling.evidence else "none"
+        if args.mock:
+            # Mock mode touches no hardware, so it must never be blocked; it
+            # still reports what it detected.
+            log.warning(
+                "sibling daemon detected but --mock touches no hardware, so startup "
+                "continues. %s Evidence: %s",
+                sibling.reason,
+                evidence_text,
+            )
+        elif allow_sibling_from_env():
+            log.warning(
+                "%s is set, downgrading the sibling-daemon interlock to a warning. %s "
+                "Evidence: %s. Starting anyway: this daemon will fight %s for the same "
+                "GPU attributes (fan curve, power cap, power/control).",
+                ALLOW_SIBLING_ENV,
+                sibling.reason,
+                evidence_text,
+                sibling_unit,
+            )
+        else:
+            log.error(
+                "refusing to start (exit %d): %s Evidence: %s",
+                EXIT_SIBLING_DAEMON,
+                sibling.reason,
+                evidence_text,
+            )
+            log.error(
+                "another tuner daemon (%s) is managing this GPU. Stop and disable it "
+                "first, for example: 'sudo systemctl disable --now %s'. If you really "
+                "intend to run both daemons, set %s=1 (or =true) to override this "
+                "interlock.",
+                sibling_unit,
+                sibling_unit,
+                ALLOW_SIBLING_ENV,
+            )
+            return EXIT_SIBLING_DAEMON
 
     platform_name = _platform_name()
     state_dir = args.state_dir or _default_state_dir(args.mock)

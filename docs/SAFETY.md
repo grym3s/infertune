@@ -112,3 +112,52 @@ VRAM than GTT could absorb inside the resume path.
   are read from the daemon's KEY=VALUE config file
   (`daemon/config.py`, default `/etc/tunerd/tunerd.conf`); an invalid value
   falls back to its documented default and is logged, never silently applied.
+
+## S8 Sibling-daemon interlock (`daemon/sibling.py`, `daemon/tunerd.py`)
+A machine can have two privileged tuner daemons installed at once: this
+project's `tunerd` (unit `tunerd.service`) and the older `r9700-tunerd`
+(unit `r9700-tunerd.service`). Both write the **same** AMD Radeon
+attributes: `pp_od_clk_voltage` (voltage offset), `power1_cap` (power cap),
+`gpu_od/fan_ctrl/fan_curve` (fan curve), and `power/control` (runtime PM).
+That makes running both at once worse than duplicated tuning:
+
+- One daemon's restore-to-firmware (fan mode `auto`, a reset to defaults, or
+  shutdown) silently undoes the **other** daemon's active fan curve.
+- Both contend for ownership of `power/control`: the sibling's VRAM eviction
+  guard holds the card awake (`ACTIVE_HELD`) while the other daemon's PM
+  handling tries to let it suspend, so each side keeps overwriting the other.
+- Neither daemon can tell who the current values really belong to, so the
+  read-back state each one reports is no longer trustworthy.
+
+The interlock is a **read-only** startup check. Before any hardware access
+(ahead of driver selection and `list_gpus()`), `tunerd` calls
+`detect_sibling_daemon()` and refuses to start when either piece of
+independent evidence fires:
+
+- `state-file-fresh`: the sibling's state file (default
+  `/run/r9700-tunerd/state`) exists, is non-empty, and was written within
+  900 s.
+- `unit-active` / `unit-activating`: `systemctl is-active
+  r9700-tunerd.service` reports `active` or `activating`.
+
+Every piece that fired is logged at error level, and the daemon exits with
+**exit code 4** (distinct from the existing-daemon code 3). A stale state
+file alone is deliberately **not** detection: a daemon that died hours ago
+leaves its file behind, and refusing to start forever because of a stale
+file would be its own bug (the reason string explains the staleness). The
+default unit probe never raises and never uses `sudo`; a missing `systemctl`,
+a timeout, or unrecognised output all read as "not active", so a broken
+probe can never block startup. `--mock` is never blocked (it touches no
+hardware) but still reports what it detected.
+
+The documented override is the environment variable **`TUNERD_ALLOW_SIBLING`**
+(accepts `1` or `true`): it downgrades the refusal to a loud warning and
+starts anyway. Use it only when you genuinely intend to run both daemons.
+`TUNERD_SIBLING_STATE_PATH` and `TUNERD_SIBLING_UNIT` override the two
+evidence locations (mainly for tests and unusual installs).
+
+What an operator should do instead of overriding: stop and disable the
+sibling first, for example `sudo systemctl disable --now r9700-tunerd.service`,
+confirm it is gone (`systemctl is-active r9700-tunerd.service`), let the
+runtime PM it was holding (`power/control`) return to `auto`, and only then
+start this daemon. Run one tuner daemon per GPU, never two.
