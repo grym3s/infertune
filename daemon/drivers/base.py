@@ -22,7 +22,14 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 
-from shared.protocol import GpuInfo, GpuState, Limits, TelemetrySample
+from shared.protocol import (
+    ERROR_UNSUPPORTED,
+    GpuInfo,
+    GpuState,
+    JsonRpcError,
+    Limits,
+    TelemetrySample,
+)
 
 
 class BaseDriver(ABC):
@@ -117,3 +124,53 @@ class BaseDriver(ABC):
         """Restore stock: power cap to driver default, voltage/clock offset
         to 0, fan mode to auto."""
         raise NotImplementedError
+
+    # -----------------------------------------------------------------
+    # VRAM eviction guard capabilities (docs/SAFETY.md, project KB
+    # [[dgpu-vram-eviction-hazard]]).
+    #
+    # These are deliberately concrete defaults rather than @abstractmethod:
+    # reporting the two eviction-guard measurements and holding runtime PM
+    # are optional capabilities, and a backend without runtime PM (the ADLX
+    # driver) must keep working without being forced to implement them. A
+    # driver that has the data overrides these; one that does not inherits
+    # the "unavailable" answer below.
+    #
+    # Both measurements legitimately may be unavailable, and None is the
+    # honest answer for that. A caller must never turn a None into a 0: a
+    # fabricated zero VRAM reading looks like a safe, idle card and would
+    # let the eviction guard drop a hold it should keep.
+    # -----------------------------------------------------------------
+
+    def read_vram_in_use_bytes(self, gpu: str) -> int | None:
+        """Total VRAM currently in use on `gpu`, in bytes, or None.
+
+        None means the driver cannot report it right now (for example a
+        runtime-suspended card, whose mem_info attributes must not be read
+        per docs/SAFETY.md S2). It never means zero.
+        """
+        return None
+
+    def read_gtt_total_bytes(self, gpu: str) -> int | None:
+        """Total GTT (Graphics Translation Table) size for `gpu`, in bytes,
+        or None when the driver cannot report it right now. None never
+        means zero.
+        """
+        return None
+
+    def set_pm_hold(self, gpu: str, hold: bool) -> None:
+        """Pin `gpu` awake (`hold=True`) or restore normal runtime PM
+        (`hold=False`) for the eviction guard.
+
+        This is the hold/release primitive the guard uses, expressed in
+        terms this driver already owns: on Linux it is a write of "on" /
+        "auto" to the device's `power/control`, the same mechanism the
+        other R9700 tuning daemon uses. Drivers whose GPUs are not
+        runtime-PM-managed inherit this default and raise Unsupported;
+        the guard only ever calls it for a card that reports
+        `supports.runtime_pm`.
+        """
+        raise JsonRpcError(
+            ERROR_UNSUPPORTED,
+            f"driver {self.name!r} cannot hold runtime PM for {gpu}",
+        )

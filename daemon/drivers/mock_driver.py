@@ -91,6 +91,14 @@ BASE_VOLTAGE_MV = 1100.0
 #: Fan RPM at 100% pwm.
 FAN_MAX_RPM = 3200.0
 
+#: Simulated total GTT (Graphics Translation Table) size in bytes. 16.6 GB
+#: (15.5 GiB) matches the hazard hardware this driver models: a BIOS memory
+#: setting halved the real card's GTT to about this size, and a larger model
+#: resident in VRAM then froze the machine during a D3cold eviction.
+#: See shared.safety's eviction guard section and the project KB note
+#: [[dgpu-vram-eviction-hazard]].
+DEFAULT_GTT_TOTAL_BYTES = 16_600_000_000
+
 
 def _eval_fan_curve(points: list[list[float]], temp_c: float) -> float:
     """Piecewise-linear interpolation of a fan curve at `temp_c`."""
@@ -132,6 +140,15 @@ class _MockGpuModel:
     fan_pwm_effective_pct: float = 0.0
     fan_rpm: float = 0.0
     vram_used_mb: float = 512.0
+    #: Total GTT in bytes this simulated card reports to the eviction guard.
+    gtt_total_bytes: int = DEFAULT_GTT_TOTAL_BYTES
+    #: When set, overrides the load-derived `vram_used_mb` (test seam only;
+    #: the daemon never sets this). Used to reproduce the freeze scenario
+    #: (a model larger than GTT resident in VRAM).
+    vram_used_override_mb: float | None = None
+    #: True while the eviction guard holds this card awake: the simulated
+    #: runtime PM refuses to suspend (docs/SAFETY.md S2 / eviction guard).
+    pm_hold: bool = False
 
     awake: bool = True
     last_active_ts: float = 0.0
@@ -240,8 +257,12 @@ class MockDriver(BaseDriver):
         load_pct = model.phase_load_pct(now)
         model.busy_pct = load_pct
 
-        # Runtime PM: track activity, flip suspended/awake.
-        if load_pct >= IDLE_LOAD_THRESHOLD_PCT:
+        # Runtime PM: track activity, flip suspended/awake. An eviction-guard
+        # hold pins the card awake exactly as a real `power/control=on` would.
+        if model.pm_hold:
+            model.last_active_ts = now
+            model.awake = True
+        elif load_pct >= IDLE_LOAD_THRESHOLD_PCT:
             model.last_active_ts = now
             model.awake = True
         elif now - model.last_active_ts >= IDLE_SUSPEND_S:
@@ -275,9 +296,14 @@ class MockDriver(BaseDriver):
         mem = MEM_CLOCK_IDLE_MHZ + (load_pct / 100.0) * (MEM_CLOCK_BOOST_MHZ - MEM_CLOCK_IDLE_MHZ)
         model.mem_clock_mhz = max(0.0, mem)
 
-        # VRAM usage tracks load loosely.
-        model.vram_used_mb = 512.0 + (load_pct / 100.0) * 4096.0 + model.rng.uniform(-64.0, 64.0)
-        model.vram_used_mb = max(0.0, min(float(model.info.vram_mb or 16384), model.vram_used_mb))
+        # VRAM usage tracks load loosely, unless a test has pinned it (the
+        # override bypasses the card-size clamp so a model larger than the
+        # card can be simulated, which is the hazard scenario).
+        if model.vram_used_override_mb is not None:
+            model.vram_used_mb = max(0.0, float(model.vram_used_override_mb))
+        else:
+            model.vram_used_mb = 512.0 + (load_pct / 100.0) * 4096.0 + model.rng.uniform(-64.0, 64.0)
+            model.vram_used_mb = max(0.0, min(float(model.info.vram_mb or 16384), model.vram_used_mb))
 
     def _check_awake_for_mutation(self, model: _MockGpuModel, wake: bool) -> None:
         if not model.awake and not wake:
@@ -299,7 +325,7 @@ class MockDriver(BaseDriver):
             clock_offset_mhz=model.clock_offset_mhz,
             fan=fan,
             profile=model.profile,
-            runtime_pm=RuntimePmState(status="active" if model.awake else "suspended", control="auto"),
+            runtime_pm=RuntimePmState(status="active" if model.awake else "suspended", control="on" if model.pm_hold else "auto"),
             stock=self._is_stock(model),
             ts=self._now(),
         )
@@ -315,10 +341,37 @@ class MockDriver(BaseDriver):
         """
         self._model(gpu).load_override_pct = pct
 
+    def set_test_vram_used_mb(self, gpu: str, mb: float | None) -> None:
+        """Pin (or release, with `mb=None`) the simulated VRAM-in-use value.
+
+        Used only by tests to reproduce the eviction hazard (a resident
+        model larger than total GTT); the daemon never calls this.
+        """
+        self._model(gpu).vram_used_override_mb = mb
+
     # -- BaseDriver -----------------------------------------------------
 
     def list_gpus(self) -> list[GpuInfo]:
         return [m.info for m in self._models.values()]
+
+    def read_vram_in_use_bytes(self, gpu: str) -> int | None:
+        """VRAM in use in bytes, from the same stepped model telemetry uses."""
+        model = self._model(gpu)
+        self._step(model)
+        return int(model.vram_used_mb * 1024 * 1024)
+
+    def read_gtt_total_bytes(self, gpu: str) -> int | None:
+        """Simulated total GTT in bytes."""
+        return self._model(gpu).gtt_total_bytes
+
+    def set_pm_hold(self, gpu: str, hold: bool) -> None:
+        """Pin the simulated card awake (`hold=True`) or let it suspend
+        again (`hold=False`), mirroring `power/control` on real hardware."""
+        model = self._model(gpu)
+        model.pm_hold = bool(hold)
+        if model.pm_hold:
+            model.awake = True
+            model.last_active_ts = self._now()
 
     def get_limits(self, gpu: str) -> Limits:
         return self._model(gpu).limits

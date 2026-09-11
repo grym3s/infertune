@@ -15,7 +15,7 @@ Sysfs layout this module depends on (relative to a device directory such as
     power/runtime_status                PM-safe ("active" | "suspended" | ...)
     power/runtime_suspended_time        PM-safe (ms asleep, monotonic counter)
     product_name                        optional; falls back to a vendor table
-    gpu_busy_percent, mem_info_vram_used
+    gpu_busy_percent, mem_info_vram_used, mem_info_gtt_total
     pp_od_clk_voltage                   OD_SCLK / OD_VDDGFX_OFFSET / OD_RANGE
     gpu_od/fan_ctrl/fan_curve           RDNA3/4 OD fan-curve interface (see below)
     hwmon/hwmonN/
@@ -32,10 +32,11 @@ Sysfs layout this module depends on (relative to a device directory such as
 Runtime PM (docs/SAFETY.md S2): the four files listed as "PM-safe" above are
 the *only* files this driver reads while `power/runtime_status` reports
 `suspended`. Everything else (hwmon, `gpu_busy_percent`, `mem_info_vram_used`,
-`pp_od_clk_voltage`, `gpu_od/fan_ctrl/fan_curve`) is read only when the
-device is not suspended; existence *checks* (`Path.exists()`/`stat()`, never
-`read_text()`) on those same files are PM-safe and used for best-effort
-capability detection on a card seen asleep before its first full probe.
+`mem_info_gtt_total`, `pp_od_clk_voltage`, `gpu_od/fan_ctrl/fan_curve`) is
+read only when the device is not suspended; existence *checks*
+(`Path.exists()`/`stat()`, never `read_text()`) on those same files are
+PM-safe and used for best-effort capability detection on a card seen asleep
+before its first full probe.
 
 pp_od_clk_voltage sections this parser understands (RDNA3/4 offset mode):
 
@@ -600,6 +601,61 @@ class LinuxSysfsDriver(BaseDriver):
         awake = status != "suspended"
         pm_status = status if status in ("active", "suspended") else "unknown"
         return awake, RuntimePmState(status=pm_status, control=control), suspended_time_ms / 1000.0
+
+    # -----------------------------------------------------------------
+    # VRAM eviction guard (docs/SAFETY.md S2, project KB
+    # [[dgpu-vram-eviction-hazard]]).
+    #
+    # Both measurements live in `mem_info_*`, which S2 lists among the
+    # attributes that must never be read while the card is suspended, so
+    # both reads are gated on the device being awake and re-check existence
+    # with an attribute `stat` first. None is returned rather than a
+    # fabricated 0 whenever the data is not honestly available.
+    # -----------------------------------------------------------------
+
+    def _mem_info_bytes(self, handle: _GpuHandle, attribute: str) -> int | None:
+        """Read one `mem_info_*` byte-count attribute, PM-safely.
+
+        Existence is checked with `Path.exists()` (a stat, which does not
+        run the attribute's show() method and so does not wake the card),
+        and the content is only ever read once the device is confirmed
+        awake. Returns None on a suspended card, a missing file, or any
+        unreadable/garbage value; never 0.
+        """
+        path = handle.device_dir / attribute
+        if not path.exists():
+            return None
+        awake, _, _ = self._read_pm_state(handle)
+        if not awake:
+            return None
+        try:
+            return int(self._read(path))
+        except (JsonRpcError, ValueError):
+            return None
+
+    def read_vram_in_use_bytes(self, gpu: str) -> int | None:
+        """VRAM in use on `gpu` in bytes, from `mem_info_vram_used`, or
+        None while the card is suspended or the attribute is absent."""
+        return self._mem_info_bytes(self._get_handle(gpu), "mem_info_vram_used")
+
+    def read_gtt_total_bytes(self, gpu: str) -> int | None:
+        """Total GTT for `gpu` in bytes, from `mem_info_gtt_total`, or None
+        while the card is suspended or the attribute is absent."""
+        return self._mem_info_bytes(self._get_handle(gpu), "mem_info_gtt_total")
+
+    def set_pm_hold(self, gpu: str, hold: bool) -> None:
+        """Hold `gpu` awake (`hold=True`) or restore runtime PM
+        (`hold=False`) by writing `power/control`, per docs/SAFETY.md S2 /
+        the eviction guard contract."""
+        handle = self._get_handle(gpu)
+        self._require_root()
+        control_path = handle.device_dir / "power" / "control"
+        if not control_path.exists():
+            raise JsonRpcError(
+                ERROR_UNSUPPORTED,
+                f"GPU {gpu} has no power/control attribute; cannot hold runtime PM",
+            )
+        self.write_sysfs(control_path, "on" if hold else "auto")
 
     # -----------------------------------------------------------------
     # Limits / state / telemetry

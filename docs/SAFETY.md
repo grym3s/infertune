@@ -83,3 +83,32 @@ drivers, the watchdog, and the GUI.
   from pwm; it honours limits, exposes `supports` = all true, and can be
   scripted (`load_profile`) so the binner and GUI behave realistically.
   No constant numbers in telemetry.
+
+## S7 VRAM eviction guard (`shared/safety.py`, the watchdog)
+Derived from the freeze incident recorded in the project KB note
+[[dgpu-vram-eviction-hazard]]: a BIOS memory setting halved the card's GTT to
+about 15.5 GiB, and a 17.7 GiB model resident in VRAM froze the machine when
+the idle kernel tried to runtime-suspend it (D3cold) and had to evict more
+VRAM than GTT could absorb inside the resume path.
+
+- While VRAM in use is at or above `EVICT_GUARD_MARGIN_DEFAULT` (0.90) of
+  total GTT, the watchdog holds the card awake by writing `power/control=on`
+  so it cannot runtime-suspend.
+- Once usage falls to or below `EVICT_GUARD_RELEASE_FRACTION` (0.80) of the
+  engage threshold (0.72 of GTT at the default margin), the hold is dropped
+  and normal runtime PM (`power/control=auto`) resumes unchanged. The gap
+  between the two thresholds is deliberate hysteresis: it stops the guard
+  flapping around a single line.
+- Both measurements (`mem_info_vram_used` and `mem_info_gtt_total`) are read
+  only while the card is awake, per S2. A suspended card is never measured:
+  an existing hold is kept using the last value seen while awake, and no new
+  hold is engaged.
+- A missing measurement is `None`, never a fabricated 0, and a cannot-evaluate
+  result never drops an existing hold.
+- The guard only ever writes `power/control`; it never touches fan, voltage or
+  power cap, so it can never block or suppress the S1 thermal emergency
+  response.
+- `EVICT_GUARD` (default 1, enabled) and `EVICT_GUARD_MARGIN` (default 0.90)
+  are read from the daemon's KEY=VALUE config file
+  (`daemon/config.py`, default `/etc/tunerd/tunerd.conf`); an invalid value
+  falls back to its documented default and is logged, never silently applied.
