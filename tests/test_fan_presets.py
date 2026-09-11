@@ -288,3 +288,46 @@ def test_preset_names_and_for_hand_back_immutable_or_copied_data(workload):
     assert isinstance(fetched, FanPreset)
     with pytest.raises(dataclasses.FrozenInstanceError):
         fetched.engage_c = 1.0  # type: ignore[misc]
+
+
+# ---------------------------------------------------------------------------
+# The hardware ceiling on what any curve can do
+# ---------------------------------------------------------------------------
+
+
+def test_the_module_records_that_a_curve_cannot_stop_the_fan():
+    """The card clamps curves to a 30 percent floor and rejects zero-RPM writes.
+
+    This is a fact that was got backwards once already. It matters because a
+    preset implying a silent idle sends a user chasing a fan speed the
+    hardware cannot produce, and the real cause of a spinning fan at idle is
+    the card never reaching D3cold. Pinned here so it cannot drift back.
+    """
+    from shared import fan_presets
+
+    assert fan_presets.FAN_MANUAL_FLOOR_PCT == 30.0
+    assert fan_presets.CURVE_CAN_STOP_FAN is False
+    assert fan_presets.FAN_STOP_REQUIRES_D3COLD is True
+
+
+@pytest.mark.parametrize("workload", WORKLOAD_IDS)
+def test_no_preset_claims_a_curve_can_stop_the_fan(workload):
+    """Any mention of a stopped fan or 0 RPM must also say it needs D3cold."""
+    preset = PRESETS[workload]
+    text = preset.description.lower()
+    mentions_stopped_fan = (
+        "0-rpm" in text or "0 rpm" in text or "stopped fan" in text or "silent" in text
+    )
+    if mentions_stopped_fan:
+        assert "d3cold" in text or "suspend" in text, (
+            f"{workload} talks about a stopped fan without saying the card has to"
+            f" suspend for it: {preset.description}"
+        )
+
+
+@pytest.mark.parametrize("workload", WORKLOAD_IDS)
+def test_no_preset_describes_the_firmware_as_providing_a_zero_rpm_idle(workload):
+    """Below the engage threshold the firmware runs a 30 percent floor, not 0."""
+    text = PRESETS[workload].description.lower()
+    assert "0-rpm idle" not in text
+    assert "firmware's quiet idle" not in text

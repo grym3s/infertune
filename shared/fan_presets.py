@@ -3,10 +3,26 @@
 Each preset is an engineering starting point, not a measured optimum. Every
 curve is derived from a 7-point curve known to work on this card
 (40:0, 46:21, 54:30, 64:43, 75:54, 86:68, 99:89) and from the hardware's
-documented behaviour: the R9700 has no hwmon pwm1_enable, so fan curves go
-through gpu_od/fan_ctrl/fan_curve, and the daemon's curve controller only
-engages above an engage threshold (46 C by default) so the firmware keeps its
-0-RPM idle below that temperature.
+documented behaviour.
+
+What a curve can and cannot do on this card, because the difference is easy to
+get backwards:
+
+- There is no hwmon pwm1_enable. Curves go through gpu_od/fan_ctrl/fan_curve,
+  writing an anchor selects manual mode, and resetting the table hands control
+  back to the firmware.
+- The manual floor is gpu_od/fan_ctrl/fan_minimum_pwm, measured at 30 percent,
+  and the table's own OD_RANGE for fan speed is 30 to 100 percent. Anything
+  below the floor in a curve is clamped by the hardware, so a curve cannot
+  stop the fan.
+- gpu_od/fan_ctrl/fan_zero_rpm_enable exists but writes to it return ENOTSUPP,
+  so zero RPM cannot be switched on through it either.
+- A stopped fan is a property of the POWER STATE, not of the fan: the firmware
+  reaches true 0 RPM when the card suspends into D3cold. No curve, and no
+  preset, has any influence on that.
+
+So a preset is a cooling policy for the band where the card is awake and
+working. None of them can make the fan stop, and none of them claim to.
 
 Nothing here has been measured against a specific card. A preset is a
 defensible place to start, so a user does not have to design a cooling curve
@@ -72,6 +88,20 @@ WORKING_CURVE: tuple[tuple[float, float], ...] = (
     (99.0, 89.0),
 )
 
+#: The card's own manual PWM floor. Measured on this hardware:
+#: gpu_od/fan_ctrl/fan_minimum_pwm reads 30, and the OD table's OD_RANGE for
+#: fan speed is 30 to 100 percent. The hardware clamps any curve value below
+#: this, which is why no curve can stop the fan.
+FAN_MANUAL_FLOOR_PCT = 30.0
+
+#: False, permanently, on this class of card. Stated as a named fact so callers
+#: and tests read it here instead of each re-deriving it from a curve.
+CURVE_CAN_STOP_FAN = False
+
+#: True: a stopped fan follows from the card reaching D3cold, not from any fan
+#: setting. This is the whole reason no preset can deliver a silent idle.
+FAN_STOP_REQUIRES_D3COLD = True
+
 
 @dataclasses.dataclass(frozen=True)
 class FanPreset:
@@ -81,8 +111,11 @@ class FanPreset:
     WORKLOAD_GAMING or WORKLOAD_IDLE. `points` is a tuple of
     (temp_c, pwm_pct) pairs, low temperature first. `engage_c` is the
     junction temperature above which the daemon's curve controller engages;
-    below it the firmware keeps its 0-RPM idle. `hysteresis_c` is the band
-    the controller holds before it disengages again.
+    below it the curve is not applied at all and the firmware's own automatic
+    behaviour runs, which is a 30 percent floor while the card is awake. A
+    stopped fan comes only from the card suspending into D3cold.
+    `hysteresis_c` is the band the controller holds before it disengages
+    again.
     """
 
     workload: str
@@ -114,8 +147,8 @@ PRESETS: dict[str, FanPreset] = {
             " the working curve (28 percent at 46 C against 21) and holds a"
             " higher pwm at every shared temperature, so it trades more fan"
             " noise for lower junction temperature. The engage threshold drops"
-            " to 44 C on purpose: a soak does not need the firmware's quiet"
-            " idle, it needs airflow sooner."
+            " to 44 C on purpose: a soak needs airflow sooner than a bursty"
+            " load does."
         ),
     ),
     WORKLOAD_GAMING: FanPreset(
@@ -149,13 +182,17 @@ PRESETS: dict[str, FanPreset] = {
         engage_c=55.0,
         hysteresis_c=5.0,
         description=(
-            "Quiet idle. Preserves the 0-RPM idle the firmware provides: the"
-            " controller does not engage until 55 C and every point below that"
-            " holds 0 percent, so a light desktop never spins the fan for"
-            " nothing. The ramp above the threshold is gentler than the"
-            " working curve at low temperatures, trading a slower temperature"
-            " rise for silence, then still meets the 80 percent floor above"
-            " 90 C so a sudden load is cooled."
+            "Quiet idle. A later, gentler ramp for a light desktop: the"
+            " controller does not engage until 55 C, and above it the curve"
+            " stays under the working curve at low temperatures, trading a"
+            " slower temperature rise for less noise, then still meets the 80"
+            " percent floor above 90 C so a sudden load is cooled. It does NOT"
+            " deliver a silent, stopped fan and cannot: this card clamps every"
+            " curve value to its 30 percent manual floor and rejects zero-RPM"
+            " writes, so a stopped fan happens only when the card suspends into"
+            " D3cold. The 0 percent points below the threshold state the intent"
+            " of no extra airflow at idle; the hardware clamps them to 30"
+            " percent like any other value under the floor."
         ),
     ),
 }
