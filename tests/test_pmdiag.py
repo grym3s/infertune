@@ -366,10 +366,15 @@ def test_holders_are_named_by_pid_and_command_in_the_reason(tmp_path):
 
     assert BLOCKER_PROCESS in diagnosis.blockers
     assert len(diagnosis.holders) == 2
-    assert diagnosis.can_sleep is False
+    # An open descriptor is a candidate, not proof of the cause: this hardware
+    # was measured to suspend around a permanently-open render node, so the
+    # tool must not claim to know why the card is awake.
+    assert diagnosis.can_sleep is None
+    assert diagnosis.verdict == "held open, cause unproven"
     for holder in diagnosis.holders:
         assert f"pid {holder.pid}" in diagnosis.reason
         assert holder.command in diagnosis.reason
+    assert "not proof" in diagnosis.reason
 
 
 def test_connected_and_enabled_display_is_a_blocker(tmp_path):
@@ -574,8 +579,8 @@ def test_pm_page_renders_synthetic_data(qtbot, tmp_path):
     assert page.row_value("Suspended share").endswith("%")
     assert page.row_value("Autosuspend delay") == "5000 ms"
     assert page.row_value("Connected display") == "no"
-    assert page.row_value("Can sleep") == "no"  # a holder is present
-    assert page.row_value("Verdict") == "held awake"
+    assert page.row_value("Can sleep") == "unknown"  # an open fd is not proof
+    assert page.row_value("Verdict") == "held open, cause unproven"
     assert page.holders_table.rowCount() == 1
     pid_item = page.holders_table.item(0, 0)
     command_item = page.holders_table.item(0, 1)
@@ -592,7 +597,7 @@ def test_pm_page_refresh_button_re_diagnoses(qtbot, tmp_path):
     qtbot.addWidget(page)
 
     page.refresh()
-    assert page.row_value("Verdict") == "held awake"
+    assert page.row_value("Verdict") == "held open, cause unproven"
 
     # Clear the holder and make the card healthy asleep, then click Refresh.
     holders_dir = os.path.join(case["proc_root"], "1234")

@@ -18,6 +18,13 @@ that case reports `BLOCKER_UNKNOWN`, `can_sleep=None`, and the reason says
 plainly that no cause was found rather than inventing a pass. A single
 sample cannot see a process that opens the device and closes it again faster
 than the autosuspend delay, and that blind spot is stated, not hidden.
+
+The second rule is that an open device node is evidence, not a verdict. This
+hardware was measured to suspend around a process that keeps the render node
+open permanently, so BLOCKER_PROCESS is reported as a candidate to test, and a
+card whose only finding is an open descriptor gets `can_sleep=None` and the
+verdict "held open, cause unproven" rather than a confident claim about what is
+at fault.
 """
 
 from __future__ import annotations
@@ -28,7 +35,11 @@ from dataclasses import dataclass
 
 # -- blocker kinds -----------------------------------------------------------
 
-#: A process holds one of this card's device nodes open.
+#: A process has one of this card's device nodes open. This is a CANDIDATE
+#: signal, not proof: an open descriptor alone was measured not to prevent
+#: D3cold on this hardware (an inference server keeps the render node open
+#: permanently while the card still suspends around it). Reported so a user can
+#: test it, never as the verdict.
 BLOCKER_PROCESS = "process-holds-device"
 
 #: A display is connected and enabled on one of this card's connectors.
@@ -434,19 +445,41 @@ def diagnose(
             "a display is connected and enabled on one of this card's connectors, and a lit "
             "output keeps the GPU powered"
         )
+    holder_note = ""
     if holders:
         blockers.append(BLOCKER_PROCESS)
         named = "; ".join(
-            f"pid {holder.pid} ({holder.command}) holding {holder.device}" for holder in holders
+            f"pid {holder.pid} ({holder.command}) on {holder.device}" for holder in holders
         )
-        problems.append(f"these processes hold the device open: {named}")
+        holder_note = (
+            f" {len(holders)} process(es) have one of this card's device nodes open: {named}."
+            " That is a candidate, not proof: an open descriptor alone was measured NOT to"
+            " prevent D3cold on this hardware, since a server keeps the render node open"
+            " permanently and the card still suspends around it. What does take a"
+            " power-management reference is the act of opening a node and reads of"
+            " PM-referencing sysfs files, and one sample cannot see either, so treat these as"
+            " something to test by closing rather than as the cause."
+        )
 
     blind_spot = _blind_spot_sentence(unreadable_fd_dirs)
 
-    if blockers:
+    if problems:
         can_sleep: bool | None = False
         verdict = "held awake"
-        reason = "The card cannot reach D3cold right now: " + "; ".join(problems) + "." + blind_spot
+        reason = (
+            "The card cannot reach D3cold right now: "
+            + "; ".join(problems)
+            + "."
+            + holder_note
+            + blind_spot
+        )
+    elif holders:
+        can_sleep = None
+        verdict = "held open, cause unproven"
+        reason = (
+            "The card is not asleep and no proven blocker was found, but this is not a clean"
+            " result either." + holder_note + blind_spot
+        )
     elif not _has_any_state(state):
         blockers = [BLOCKER_UNKNOWN]
         can_sleep = None
