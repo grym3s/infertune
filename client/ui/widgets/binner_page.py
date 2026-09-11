@@ -15,6 +15,7 @@ import logging
 import pyqtgraph as pg
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QCheckBox,
     QDoubleSpinBox,
     QFormLayout,
     QGroupBox,
@@ -33,7 +34,14 @@ from PySide6.QtWidgets import (
 
 from shared.protocol import METHOD_SAVE_PROFILE, Profile
 
-from ...binner import BinnerRunner, DEFAULT_FLOOR_MV, DEFAULT_SECONDS, DEFAULT_STEP_MV
+from ...binner import (
+    BinnerRunner,
+    DEFAULT_COOLDOWN_S,
+    DEFAULT_FLOOR_MV,
+    DEFAULT_REPEATS,
+    DEFAULT_SECONDS,
+    DEFAULT_STEP_MV,
+)
 from ...workload import NullThroughput, build_throughput_source
 
 log = logging.getLogger("client.ui.binner_page")
@@ -110,6 +118,37 @@ class BinnerPage(QWidget):
         self.seconds_spin.setValue(DEFAULT_SECONDS)
         form.addRow("Seconds per step", self.seconds_spin)
 
+        self.cooldown_spin = QDoubleSpinBox()
+        self.cooldown_spin.setRange(0.0, 3600.0)
+        self.cooldown_spin.setSuffix(" s")
+        self.cooldown_spin.setValue(DEFAULT_COOLDOWN_S)
+        self.cooldown_spin.setToolTip(
+            "Seconds to wait between steps with no workload running, before\n"
+            "applying the next offset. The offset already applied is left in\n"
+            "place while it cools, so a sustained soak measures steady-state\n"
+            "rather than a hot GPU carrying over from the last step."
+        )
+        form.addRow("Cool-down (s)", self.cooldown_spin)
+
+        self.repeats_spin = QSpinBox()
+        self.repeats_spin.setRange(1, 100)
+        self.repeats_spin.setValue(DEFAULT_REPEATS)
+        self.repeats_spin.setToolTip(
+            "How many times to measure each offset. Repeats are averaged per\n"
+            "offset before the best one is picked, so one lucky measurement\n"
+            "cannot win the sweep."
+        )
+        form.addRow("Repeats per offset", self.repeats_spin)
+
+        self.randomise_check = QCheckBox()
+        self.randomise_check.setChecked(False)
+        self.randomise_check.setToolTip(
+            "Visit the offsets in a seeded random order instead of strictly\n"
+            "descending. The baseline 0 mV step is always measured first. Only\n"
+            "applies when there is more than one repeat per offset."
+        )
+        form.addRow("Randomise order", self.randomise_check)
+
         self.workload_edit = QLineEdit()
         self.workload_edit.setPlaceholderText("shell command, e.g. glmark2 (blank = built-in mock load)")
         form.addRow("Workload command", self.workload_edit)
@@ -183,6 +222,9 @@ class BinnerPage(QWidget):
             seconds=self.seconds_spin.value(),
             workload_cmd=self.workload_edit.text().strip() or None,
             throughput=throughput_source,
+            cooldown_s=self.cooldown_spin.value(),
+            repeats=self.repeats_spin.value(),
+            randomise_order=self.randomise_check.isChecked(),
             parent=self,
         )
         self._runner.progress.connect(self._on_progress)

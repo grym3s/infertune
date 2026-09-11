@@ -23,6 +23,8 @@ from client.workload import (
     METRIC_PROMPT_TOKENS_TOTAL,
     METRIC_REQUESTS_PROCESSING,
     METRIC_TOKENS_PREDICTED_TOTAL,
+    ThroughputReading,
+    ThroughputSource,
 )
 from daemon.drivers import select_driver
 from daemon.ipc_server import IpcServer
@@ -352,3 +354,291 @@ def test_sweep_without_a_source_says_so_instead_of_inventing_numbers(
         data = json.load(f)
     assert "none" in data["throughput_source"]
     assert all(s["tokens_per_s"] is None for s in data["steps"])
+
+
+# -- sustained soak mode ------------------------------------------------------
+#
+# A soak sweep measures every offset more than once, with an enforced
+# cool-down between steps (no workload running) and optionally in a seeded
+# random order, so thermal history is not read as a voltage effect. The
+# defaults (cooldown_s=0.0, repeats=1, randomise_order=False) must reproduce
+# the original single-pass descending sweep exactly.
+
+
+def _run_sweep(qtbot, daemon_thread, tmp_path, name, **kwargs):
+    """Run one sweep to completion; return (steps, finished, log lines)."""
+    runner = BinnerRunner(
+        daemon_thread.socket_path,
+        daemon_thread.gpu_ids[0],
+        seconds=0.5,
+        workload_cmd=None,
+        results_dir=str(tmp_path / name),
+        **kwargs,
+    )
+    steps: list[dict] = []
+    finished: list[object] = []
+    logs: list[str] = []
+    runner.progress.connect(lambda step: steps.append(step))
+    runner.finished.connect(lambda profile: finished.append(profile))
+    runner.log.connect(lambda message: logs.append(message))
+    try:
+        with qtbot.waitSignal(runner.finished, timeout=60000):
+            runner.start()
+    finally:
+        runner.close()
+    return steps, finished, logs
+
+
+def test_defaults_reproduce_the_previous_single_pass_sweep(qtbot, daemon_thread, tmp_path):
+    """With no soak parameters set the sweep is byte-identical to before:
+    one step per offset, strictly descending, every step repeat 0."""
+    steps, finished, logs = _run_sweep(
+        qtbot, daemon_thread, tmp_path, "defaults", floor_mv=-50, step_mv=25
+    )
+
+    assert [s["voltage_offset_mv"] for s in steps] == [0, -25, -50]
+    assert [s["index"] for s in steps] == [0, 1, 2]
+    assert all(s["repeat_index"] == 0 for s in steps)
+    assert all(s["stable"] for s in steps)
+    assert not [m for m in logs if "cooling down" in m]
+
+    profile = finished[0]
+    assert isinstance(profile, Profile)
+    assert profile.voltage_offset_mv == -50
+
+    # The unset defaults themselves, and the plan they produce.
+    runner = BinnerRunner(
+        daemon_thread.socket_path,
+        daemon_thread.gpu_ids[0],
+        floor_mv=-50,
+        step_mv=25,
+        results_dir=str(tmp_path / "d"),
+    )
+    try:
+        assert runner.cooldown_s == 0.0
+        assert runner.repeats == 1
+        assert runner.randomise_order is False
+        assert runner.seed is None
+        assert runner._measurement_plan() == [(0, 0), (-25, 0), (-50, 0)]
+    finally:
+        runner.close()
+
+
+def test_soak_parameters_are_validated(qtbot, tmp_path):
+    with pytest.raises(ValueError):
+        BinnerRunner("unused", "gpu", repeats=0, results_dir=str(tmp_path / "a"))
+    with pytest.raises(ValueError):
+        BinnerRunner("unused", "gpu", repeats=-3, results_dir=str(tmp_path / "b"))
+    with pytest.raises(ValueError):
+        BinnerRunner("unused", "gpu", cooldown_s=-0.5, results_dir=str(tmp_path / "c"))
+
+
+def test_measurement_plan_applies_the_floor_clamp(qtbot, tmp_path):
+    """A floor that is not a whole number of steps out still gets visited."""
+    runner = BinnerRunner(
+        "unused", "gpu", floor_mv=-60, step_mv=25, results_dir=str(tmp_path)
+    )
+    try:
+        assert runner._measurement_plan() == [(0, 0), (-25, 0), (-50, 0), (-60, 0)]
+    finally:
+        runner.close()
+
+
+def test_measurement_plan_randomises_with_a_seed_but_keeps_the_baseline_first(qtbot, tmp_path):
+    def plan_for(seed):
+        runner = BinnerRunner(
+            "unused",
+            "gpu",
+            floor_mv=-100,
+            step_mv=25,
+            repeats=2,
+            randomise_order=True,
+            seed=seed,
+            results_dir=str(tmp_path),
+        )
+        try:
+            return runner._measurement_plan()
+        finally:
+            runner.close()
+
+    plan = plan_for(1234)
+
+    # Baseline 0 mV is always measured first, whatever the shuffle does.
+    assert plan[0] == (0, 0)
+    # Every offset from the descending set is visited, twice, repeats grouped.
+    assert len(plan) == 10
+    assert {mv for mv, _ in plan} == {0, -25, -50, -75, -100}
+    grouped: list[tuple[int, list[int]]] = []
+    for mv, repeat_index in plan:
+        if not grouped or grouped[-1][0] != mv:
+            grouped.append((mv, []))
+        grouped[-1][1].append(repeat_index)
+    assert all(repeats == [0, 1] for _, repeats in grouped)
+
+    visit_order = [mv for mv, _ in grouped]
+    assert visit_order[0] == 0
+    assert visit_order[1:] != [-25, -50, -75, -100]  # actually shuffled
+
+    # Seeded, so the same seed gives the identical order.
+    assert plan == plan_for(1234)
+
+
+def test_randomise_is_ignored_without_repeats(qtbot, tmp_path):
+    """With a single repeat per offset the order stays strictly descending."""
+    runner = BinnerRunner(
+        "unused",
+        "gpu",
+        floor_mv=-50,
+        step_mv=25,
+        repeats=1,
+        randomise_order=True,
+        seed=1,
+        results_dir=str(tmp_path),
+    )
+    try:
+        assert runner._measurement_plan() == [(0, 0), (-25, 0), (-50, 0)]
+    finally:
+        runner.close()
+
+
+def test_cooldown_is_waited_between_steps_and_scored_nowhere(qtbot, daemon_thread, tmp_path):
+    """A 1s cool-down before each step after the first must actually elapse,
+    and must not add a progress event or a scored measurement."""
+    started = time.monotonic()
+    steps, finished, logs = _run_sweep(
+        qtbot, daemon_thread, tmp_path, "cooldown", floor_mv=-50, step_mv=25, cooldown_s=1.0
+    )
+    elapsed = time.monotonic() - started
+
+    assert [s["voltage_offset_mv"] for s in steps] == [0, -25, -50]  # no extra steps
+    cooldowns = [m for m in logs if "cooling down" in m]
+    assert len(cooldowns) == 2  # one before each step after the first
+
+    # Two 1s cool-downs plus three 0.5s steps cannot fit into 3s without the
+    # wait being real (three 0.5s steps alone take well under 3s).
+    assert elapsed >= 3.0
+
+
+def test_repeats_emit_one_progress_event_each_with_repeat_index(qtbot, daemon_thread, tmp_path):
+    steps, finished, logs = _run_sweep(
+        qtbot, daemon_thread, tmp_path, "repeats", floor_mv=-25, step_mv=25, repeats=3
+    )
+
+    # 2 offsets x 3 repeats, one progress event per measurement.
+    assert len(steps) == 6
+    assert [s["index"] for s in steps] == [0, 1, 2, 3, 4, 5]
+
+    by_offset: dict[int, list[int]] = {}
+    for step in steps:
+        by_offset.setdefault(step["voltage_offset_mv"], []).append(step["repeat_index"])
+    assert set(by_offset) == {0, -25}
+    assert by_offset[0] == [0, 1, 2]
+    assert by_offset[-25] == [0, 1, 2]
+    assert all(s["stable"] for s in steps)
+
+
+def test_randomised_order_is_reproducible_across_two_runs(qtbot, daemon_thread, tmp_path):
+    def visit(steps):
+        return [(s["voltage_offset_mv"], s["repeat_index"]) for s in steps]
+
+    first, finished_first, _ = _run_sweep(
+        qtbot,
+        daemon_thread,
+        tmp_path,
+        "rand-a",
+        floor_mv=-50,
+        step_mv=25,
+        repeats=2,
+        randomise_order=True,
+        seed=20240101,
+    )
+    second, finished_second, _ = _run_sweep(
+        qtbot,
+        daemon_thread,
+        tmp_path,
+        "rand-b",
+        floor_mv=-50,
+        step_mv=25,
+        repeats=2,
+        randomise_order=True,
+        seed=20240101,
+    )
+
+    assert len(first) == 6
+    assert len(second) == 6
+    assert visit(first) == visit(second)
+    assert first[0]["voltage_offset_mv"] == 0
+    assert {s["voltage_offset_mv"] for s in first} == {0, -25, -50}
+    assert first[0]["voltage_offset_mv"] == 0
+
+
+class _ScriptedThroughput(ThroughputSource):
+    """A throughput source that hands back a fixed sequence of readings,
+    one per measurement, so a test can control exactly what each repeat
+    of each offset reports."""
+
+    description = "scripted test throughput"
+
+    def __init__(self, values: list[float | None]) -> None:
+        self._values = list(values)
+        self._index = 0
+
+    def begin(self) -> None:
+        return None
+
+    def read(self) -> ThroughputReading:
+        value = self._values[self._index]
+        self._index += 1
+        if value is None:
+            return ThroughputReading(note="scripted: not measured")
+        return ThroughputReading(tokens_per_s=value, prompt_tokens_per_s=value * 10.0)
+
+
+def test_repeats_are_averaged_per_offset_before_picking_the_best(qtbot, daemon_thread, tmp_path):
+    """A single lucky repeat must not win the sweep: offset 0 has one high
+    and one dead repeat (mean 50), offset -25 is steady at 60, so -25 wins
+    only because the repeats are averaged per offset."""
+    # Plan order (descending, repeats grouped): 0, 0, -25, -25.
+    source = _ScriptedThroughput([100.0, 0.0, 60.0, 60.0])
+    steps, finished, logs = _run_sweep(
+        qtbot,
+        daemon_thread,
+        tmp_path,
+        "average",
+        floor_mv=-25,
+        step_mv=25,
+        repeats=2,
+        throughput=source,
+    )
+
+    assert len(steps) == 4
+    profile = finished[0]
+    assert isinstance(profile, Profile)
+    assert "tok/J" in profile.description
+    assert "at -25 mV" in profile.description
+
+
+def test_persist_records_the_soak_parameters(qtbot, daemon_thread, tmp_path):
+    results_dir = str(tmp_path / "persist")
+    steps, finished, logs = _run_sweep(
+        qtbot,
+        daemon_thread,
+        tmp_path,
+        "persist",
+        floor_mv=-50,
+        step_mv=25,
+        cooldown_s=0.1,
+        repeats=2,
+        randomise_order=True,
+        seed=99,
+    )
+
+    files = os.listdir(results_dir)
+    assert len(files) == 1
+    with open(os.path.join(results_dir, files[0]), "r", encoding="utf-8") as f:
+        data = json.load(f)
+    assert data["cooldown_s"] == 0.1
+    assert data["repeats"] == 2
+    assert data["randomise_order"] is True
+    assert data["seed"] == 99
+    assert all("repeat_index" in step for step in data["steps"])

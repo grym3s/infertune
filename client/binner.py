@@ -23,12 +23,20 @@ The primary score is tokens/joule whenever a throughput source produced a
 real measurement, because for an AI workload that is the number worth
 optimising; the clock-times-busy proxy is only the fallback.
 
-The sweep stops on the first unstable step, backs off one step (does not
-descend further), and restores the daemon to the last stable offset before
+The sweep stops on the first unstable step (an offset counts as unstable
+if any of its repeats is unstable), backs off one step (does not descend
+further), and restores the daemon to the last stable offset before
 finishing. Every step is emitted via the `progress` signal; the final
 result is persisted as JSON under `~/.local/share/radeontune/binner/`
 (`%LOCALAPPDATA%\\radeontune\\binner` on Windows) and emitted as a
 `Profile(source="binner")` via the `finished` signal.
+
+A sustained soak mode measures several repeats per offset and waits
+`cooldown_s` seconds between steps with no workload running (the applied
+offset is left in place while it cools), so thermal history is not
+confounded with the voltage offset. `randomise_order` then visits the
+same offsets in a seeded, reproducible order instead of strictly
+descending, with the baseline 0 mV step always measured first.
 
 Runs entirely on its own `QThread` with a private asyncio event loop (same
 pattern as `client.ipc_client.IpcBridge._LoopThread`), so the GUI thread
@@ -42,6 +50,7 @@ import datetime
 import json
 import logging
 import os
+import random
 import shlex
 import statistics
 import subprocess
@@ -86,6 +95,12 @@ DEFAULT_FLOOR_MV = -150
 DEFAULT_STEP_MV = 25
 DEFAULT_SECONDS = 5.0
 
+#: Default soak parameters. `cooldown_s=0.0`, `repeats=1` and
+#: `randomise_order=False` reproduce the pre-soak sweep exactly: one short
+#: step per offset, descending, with no enforced cool-down.
+DEFAULT_COOLDOWN_S = 0.0
+DEFAULT_REPEATS = 1
+
 
 def default_results_dir() -> str:
     """Where binner sweep results are persisted (per-platform)."""
@@ -120,6 +135,9 @@ class BinnerStepResult:
     tokens_per_joule: float | None = None
     #: Why a throughput measurement is missing, or any detail worth keeping.
     throughput_note: str | None = None
+    #: Which repeat at this offset this measurement is (0-based). With the
+    #: default `repeats=1` every step is repeat 0.
+    repeat_index: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -138,6 +156,7 @@ class BinnerStepResult:
             "prompt_tokens_per_s": self.prompt_tokens_per_s,
             "tokens_per_joule": self.tokens_per_joule,
             "throughput_note": self.throughput_note,
+            "repeat_index": self.repeat_index,
         }
 
 
@@ -207,6 +226,10 @@ class BinnerRunner(QObject):
         throughput: ThroughputSource | None = None,
         results_dir: str | None = None,
         client_name: str = "radeontune-binner",
+        cooldown_s: float = DEFAULT_COOLDOWN_S,
+        repeats: int = DEFAULT_REPEATS,
+        randomise_order: bool = False,
+        seed: int | None = None,
         parent: QObject | None = None,
     ):
         super().__init__(parent)
@@ -216,6 +239,10 @@ class BinnerRunner(QObject):
             raise ValueError("floor_mv must be <= 0")
         if seconds <= 0:
             raise ValueError("seconds must be > 0")
+        if repeats < 1:
+            raise ValueError("repeats must be >= 1")
+        if cooldown_s < 0:
+            raise ValueError("cooldown_s must be >= 0")
         self.endpoint = endpoint
         self.gpu = gpu
         self.floor_mv = int(floor_mv)
@@ -224,6 +251,10 @@ class BinnerRunner(QObject):
         self.workload_cmd = workload_cmd
         self.throughput = throughput or NullThroughput()
         self.results_dir = results_dir or default_results_dir()
+        self.cooldown_s = float(cooldown_s)
+        self.repeats = int(repeats)
+        self.randomise_order = bool(randomise_order)
+        self.seed = seed
         self._client_name = client_name
         self._stop_requested = False
         self._running = False
@@ -281,12 +312,21 @@ class BinnerRunner(QObject):
         try:
             await client.connect(timeout=10.0)
 
-            mv = 0
-            index = 0
-            while True:
+            plan = self._measurement_plan()
+            for index, (mv, repeat_index) in enumerate(plan):
                 if self._stop_requested:
                     self.log.emit("binner: stop requested before step %d" % index)
                     break
+
+                if index > 0 and self.cooldown_s > 0:
+                    self.log.emit(
+                        "binner: cooling down %.3gs before offset %dmV" % (self.cooldown_s, mv)
+                    )
+                    if await self._cooldown():
+                        self.log.emit(
+                            "binner: stop requested during cooldown before step %d" % index
+                        )
+                        break
 
                 watchdog_events.clear()
                 driver_error: str | None = None
@@ -351,6 +391,7 @@ class BinnerRunner(QObject):
                     watchdog_events,
                     baseline_gfx_clock,
                     reading,
+                    repeat_index,
                 )
                 if index == 0:
                     baseline_gfx_clock = step.mean_gfx_clock_mhz
@@ -361,14 +402,6 @@ class BinnerRunner(QObject):
                     self.log.emit(f"binner: step {index} at {applied_mv}mV unstable, backing off")
                     break
                 last_stable_mv = applied_mv
-
-                if applied_mv <= self.floor_mv or self._stop_requested:
-                    break
-                next_mv = max(self.floor_mv, applied_mv - self.step_mv)
-                if next_mv == applied_mv:
-                    break
-                mv = next_mv
-                index += 1
 
             try:
                 restored = await client.request(
@@ -390,6 +423,53 @@ class BinnerRunner(QObject):
             self._running = False
             self.finished.emit(profile)
 
+    def _measurement_plan(self) -> list[tuple[int, int]]:
+        """The ordered `(voltage_offset_mv, repeat_index)` pairs to measure.
+
+        Always begins with the baseline 0 mV measurement, because every
+        later step is compared against it. The remaining offsets are the
+        descending set the sweep would visit plus, when `randomise_order`
+        is on and there is more than one repeat per offset, a seeded
+        shuffle of that set. The floor clamp is applied before shuffling.
+        """
+        offsets = [0]
+        mv = 0
+        while True:
+            next_mv = max(self.floor_mv, mv - self.step_mv)
+            if next_mv == mv:
+                break
+            offsets.append(next_mv)
+            mv = next_mv
+            if mv <= self.floor_mv:
+                break
+
+        rest = offsets[1:]
+        if self.randomise_order and self.repeats > 1:
+            random.Random(self.seed).shuffle(rest)
+
+        plan: list[tuple[int, int]] = []
+        for offset in offsets[:1] + rest:
+            for repeat_index in range(self.repeats):
+                plan.append((offset, repeat_index))
+        return plan
+
+    async def _cooldown(self) -> bool:
+        """Wait `cooldown_s` with no workload running, leaving the last
+        applied offset in place.
+
+        No telemetry is sampled and nothing is scored while it waits. Stop
+        requests are honoured without waiting out the whole interval.
+        Returns True when a stop was requested.
+        """
+        deadline = time.monotonic() + self.cooldown_s
+        while True:
+            if self._stop_requested:
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            await asyncio.sleep(min(0.1, remaining))
+
     def _build_step(
         self,
         index: int,
@@ -399,6 +479,7 @@ class BinnerRunner(QObject):
         watchdog_events: list[dict],
         baseline_gfx_clock: float | None,
         reading: ThroughputReading,
+        repeat_index: int = 0,
     ) -> BinnerStepResult:
         powers = [s.power_w for s in samples if s.power_w is not None]
         junctions = [s.temp_c.junction for s in samples if s.temp_c.junction is not None]
@@ -450,6 +531,7 @@ class BinnerRunner(QObject):
             prompt_tokens_per_s=reading.prompt_tokens_per_s,
             tokens_per_joule=tokens_per_joule,
             throughput_note=reading.note,
+            repeat_index=repeat_index,
         )
 
     async def _start_workload_process(self) -> subprocess.Popen | None:
@@ -485,6 +567,19 @@ class BinnerRunner(QObject):
 
         await loop.run_in_executor(None, _stop)
 
+    @staticmethod
+    def _group_by_offset(steps: list[BinnerStepResult]) -> dict[int, list[BinnerStepResult]]:
+        """Group steps by offset, preserving the order offsets were first seen."""
+        groups: dict[int, list[BinnerStepResult]] = {}
+        for step in steps:
+            groups.setdefault(step.voltage_offset_mv, []).append(step)
+        return groups
+
+    @staticmethod
+    def _mean(values: list[float | None]) -> float | None:
+        present = [v for v in values if v is not None]
+        return statistics.fmean(present) if present else None
+
     def _build_profile(self, results: list[BinnerStepResult], last_stable_mv: int) -> Profile:
         stable = [r for r in results if r.stable]
         created = datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -493,22 +588,44 @@ class BinnerRunner(QObject):
         # Prefer the real measurement. Only fall back to the clock-times-busy
         # proxy when no step produced a throughput number, and say which one
         # was used so a saved profile can be judged on its own terms.
+        #
+        # When there is more than one repeat at an offset the repeats are
+        # averaged first, per offset, so a single lucky measurement cannot
+        # win the sweep; with the default single repeat this is unchanged.
         by_tokens = [r for r in stable if r.tokens_per_joule is not None]
         if by_tokens:
-            best = max(by_tokens, key=lambda r: r.tokens_per_joule or 0.0)
-            power = best.mean_power_w or 0.0
-            tokens = best.tokens_per_s or 0.0
-            description += (
-                f"; best {best.tokens_per_joule:.4f} tok/J at {best.voltage_offset_mv} mV"
-                f" ({tokens:.1f} tok/s at {power:.1f} W)"
-            )
+            best_group: list[BinnerStepResult] | None = None
+            best_tokens_per_joule: float | None = None
+            for group in self._group_by_offset(by_tokens).values():
+                mean_score = self._mean([g.tokens_per_joule for g in group])
+                if mean_score is None:
+                    continue
+                if best_tokens_per_joule is None or mean_score > best_tokens_per_joule:
+                    best_tokens_per_joule = mean_score
+                    best_group = group
+            if best_group is not None and best_tokens_per_joule is not None:
+                power = self._mean([g.mean_power_w for g in best_group]) or 0.0
+                tokens = self._mean([g.tokens_per_s for g in best_group]) or 0.0
+                description += (
+                    f"; best {best_tokens_per_joule:.4f} tok/J at"
+                    f" {best_group[0].voltage_offset_mv} mV"
+                    f" ({tokens:.1f} tok/s at {power:.1f} W)"
+                )
         else:
             scored = [r for r in stable if r.efficiency is not None]
-            best_proxy = max(scored, key=lambda r: r.efficiency or 0.0, default=None)
-            if best_proxy is not None:
+            best_proxy_group: list[BinnerStepResult] | None = None
+            best_efficiency: float | None = None
+            for group in self._group_by_offset(scored).values():
+                mean_score = self._mean([g.efficiency for g in group])
+                if mean_score is None:
+                    continue
+                if best_efficiency is None or mean_score > best_efficiency:
+                    best_efficiency = mean_score
+                    best_proxy_group = group
+            if best_proxy_group is not None and best_efficiency is not None:
                 description += (
-                    f"; best proxy efficiency {best_proxy.efficiency:.3f} at"
-                    f" {best_proxy.voltage_offset_mv} mV (no throughput measured)"
+                    f"; best proxy efficiency {best_efficiency:.3f} at"
+                    f" {best_proxy_group[0].voltage_offset_mv} mV (no throughput measured)"
                 )
         return Profile(
             name=f"Binner {created}",
@@ -533,6 +650,10 @@ class BinnerRunner(QObject):
             "floor_mv": self.floor_mv,
             "step_mv": self.step_mv,
             "seconds": self.seconds,
+            "cooldown_s": self.cooldown_s,
+            "repeats": self.repeats,
+            "randomise_order": self.randomise_order,
+            "seed": self.seed,
             "workload_cmd": self.workload_cmd,
             "throughput_source": self.throughput.description,
             "steps": [r.to_dict() for r in results],
