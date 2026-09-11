@@ -674,6 +674,77 @@ PROFILE_SOURCE_BINNER = "binner"
 PROFILE_SOURCES = frozenset({PROFILE_SOURCE_USER, PROFILE_SOURCE_BUILTIN, PROFILE_SOURCE_BINNER})
 
 
+def _optional_str(value: Any) -> str | None:
+    """Return value unchanged when it is a non-empty string, else None.
+
+    Provenance is a record of a measurement that already happened, so a
+    missing, empty, or wrong-typed field means "not recorded" rather than a
+    structural error that should abort a whole profile parse.
+    """
+    if isinstance(value, str) and value:
+        return value
+    return None
+
+
+def _optional_float(value: Any) -> float | None:
+    """Return value as a finite float, or None when it is not a usable number.
+
+    Booleans are rejected even though bool is a subclass of int, and NaN and
+    the infinities are rejected, so a stray or malformed score never enters
+    a provenance record as a number it is not.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if number != number or number in (float("inf"), float("-inf")):
+        return None
+    return number
+
+
+@dataclasses.dataclass(frozen=True)
+class ProfileProvenance:
+    """Where a Profile's numbers came from.
+
+    An optional record attached to a :class:`Profile`: the sweep or
+    measurement it was built from, when that measurement was taken, which
+    score column chose the offset ("tokens_per_joule" or "efficiency"), that
+    column's value at the chosen offset, and a short human note.
+
+    Every field is optional. A profile written before provenance existed, or
+    one whose record is only partly known, still parses: a missing or
+    unusable key leaves the field None rather than failing. It is frozen
+    because provenance describes something that already happened and is not
+    meant to be edited in place.
+    """
+
+    source: str | None = None
+    timestamp: str | None = None
+    score_key: str | None = None
+    score_value: float | None = None
+    note: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "source": self.source,
+            "timestamp": self.timestamp,
+            "score_key": self.score_key,
+            "score_value": self.score_value,
+            "note": self.note,
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "ProfileProvenance":
+        if not isinstance(d, dict):
+            raise TypeError(f"ProfileProvenance.from_dict() expects a dict, got {type(d).__name__}")
+        return cls(
+            source=_optional_str(d.get("source")),
+            timestamp=_optional_str(d.get("timestamp")),
+            score_key=_optional_str(d.get("score_key")),
+            score_value=_optional_float(d.get("score_value")),
+            note=_optional_str(d.get("note")),
+        )
+
+
 @dataclasses.dataclass
 class Profile:
     name: str
@@ -684,6 +755,12 @@ class Profile:
     fan: FanState | None
     created: str
     source: str  # "user" | "builtin" | "binner"
+    #: Optional record of the measurement this profile was built from
+    #: (shared.protocol.ProfileProvenance). Defaults to None so every
+    #: profile that predates provenance (builtins, on-disk JSON, existing
+    #: callers) parses, serialises and compares exactly as it did before:
+    #: to_dict() omits the key entirely while it is None.
+    provenance: "ProfileProvenance | None" = None
 
     def __post_init__(self) -> None:
         _require_type("name", self.name, str)
@@ -691,9 +768,11 @@ class Profile:
             raise ValueError("Profile.name must not be empty")
         if self.source not in PROFILE_SOURCES:
             raise ValueError(f"Profile.source must be one of {sorted(PROFILE_SOURCES)}, got {self.source!r}")
+        if self.provenance is not None:
+            _require_type("provenance", self.provenance, ProfileProvenance)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "name": self.name,
             "description": self.description,
             "power_cap_w": self.power_cap_w,
@@ -703,6 +782,11 @@ class Profile:
             "created": self.created,
             "source": self.source,
         }
+        # Only add the key when there is provenance to record, so an old
+        # profile serialises byte-for-byte as it did before this field.
+        if self.provenance is not None:
+            d["provenance"] = self.provenance.to_dict()
+        return d
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "Profile":
@@ -712,6 +796,12 @@ class Profile:
             cls.__name__,
         )
         fan = d["fan"]
+        # Provenance is optional and may be partial; only parse it when it is
+        # an object, and treat anything else as absent rather than fatal.
+        raw_provenance = d.get("provenance")
+        provenance = (
+            ProfileProvenance.from_dict(raw_provenance) if isinstance(raw_provenance, dict) else None
+        )
         return cls(
             name=d["name"],
             description=d["description"],
@@ -721,6 +811,7 @@ class Profile:
             fan=FanState.from_dict(fan) if fan is not None else None,
             created=d["created"],
             source=d["source"],
+            provenance=provenance,
         )
 
 
