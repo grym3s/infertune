@@ -1,5 +1,7 @@
 """Watchdog: thermal emergency (S1), driver reset / device-lost detection
-(S4), and crash-recovery re-apply on daemon start (S4).
+(S4), crash-recovery re-apply on daemon start (S4), and the VRAM eviction
+guard (the fix for the D3cold eviction freeze, project KB note
+[[dgpu-vram-eviction-hazard]]).
 
 Runs as one asyncio task per daemon (not per GPU) polling every known GPU's
 telemetry each `poll_interval_s`. Every code path here is wrapped so the
@@ -46,6 +48,7 @@ from shared.protocol import (
     WatchdogState,
 )
 
+from .config import DaemonConfig, load_daemon_config
 from .drivers.base import BaseDriver
 from .state import DaemonState
 
@@ -81,6 +84,7 @@ class Watchdog:
         poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
         time_fn: Callable[[], float] = time.monotonic,
         telemetry_source: Any | None = None,
+        guard_config: DaemonConfig | None = None,
     ):
         self._driver = driver
         self._state = state
@@ -96,6 +100,18 @@ class Watchdog:
         #: Last time (per `time_fn`) the watchdog itself read sensors for
         #: a gpu with no telemetry subscriber (docs body item 1).
         self._last_own_sensor_read: dict[str, float] = {}
+
+        #: Validated daemon config supplying the eviction guard's enable flag
+        #: and engage margin. When the caller does not supply one (the
+        #: daemon path, and most tests), it is loaded from the standard
+        #: config file, whose absence simply means the documented defaults.
+        self._guard = guard_config if guard_config is not None else load_daemon_config()
+        #: Whether the guard currently holds each GPU awake, and the last
+        #: measurements it saw while the card was awake (reused, never
+        #: re-read, while the card is suspended, per docs/SAFETY.md S2).
+        self._guard_held: dict[str, bool] = {gpu: False for gpu in self._gpu_ids}
+        self._guard_last_vram: dict[str, int | None] = {gpu: None for gpu in self._gpu_ids}
+        self._guard_last_gtt: dict[str, int | None] = {gpu: None for gpu in self._gpu_ids}
 
         self._locked: dict[str, bool] = {gpu: False for gpu in self._gpu_ids}
         self._recover_since: dict[str, float | None] = {gpu: None for gpu in self._gpu_ids}
@@ -115,6 +131,15 @@ class Watchdog:
 
     async def start(self) -> None:
         """Re-apply crash-recovery state, then start the polling loop."""
+        for problem in self._guard.problems:
+            await self._log("warning", f"config: {problem}")
+        if self._guard.evict_guard:
+            await self._log(
+                "info",
+                f"eviction guard enabled (margin {self._guard.evict_guard_margin})",
+            )
+        else:
+            await self._log("info", "eviction guard disabled by configuration")
         await self._recover_crash_state()
         self._armed = True
         self._task = asyncio.create_task(self._run(), name="tunerd-watchdog")
@@ -186,6 +211,14 @@ class Watchdog:
                 except Exception as exc:
                     # Per S4, the watchdog task itself must never die.
                     await self._log("error", f"watchdog check failed for {gpu}: {exc}")
+                if not self._guard.evict_guard:
+                    continue
+                try:
+                    await self._check_evict_guard(gpu)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    await self._log("error", f"eviction guard check failed for {gpu}: {exc}")
 
     async def _check_gpu(self, gpu: str) -> None:
         telemetry = await self._get_telemetry_for_check(gpu)
@@ -291,6 +324,90 @@ class Watchdog:
                     "detail": "junction/edge temperature reached the emergency threshold",
                 },
             )
+
+    # -- VRAM eviction guard ------------------------------------------------
+
+    async def _check_evict_guard(self, gpu: str) -> None:
+        """Evaluate and enforce the eviction guard for `gpu` (docs/SAFETY.md
+        and the project KB note [[dgpu-vram-eviction-hazard]]).
+
+        The guard holds the card awake while VRAM in use is at or above the
+        configured margin of total GTT, and drops the hold once usage falls
+        back below the release threshold. It is the only thing that writes
+        `power/control`; it never touches fan, voltage or power cap, so it
+        cannot override, block or suppress the thermal emergency response
+        above (which, if anything, wants the card awake so the fan can be
+        driven).
+
+        PM safety (docs/SAFETY.md S2): while the card is runtime-suspended
+        its `mem_info_*` attributes must not be read. A suspended card is
+        therefore never measured; an existing hold is kept using the last
+        measurements seen while awake, and no new hold is engaged.
+        """
+        held = self._guard_held.get(gpu, False)
+        try:
+            awake = await self._call_driver(self._driver.is_awake, gpu)
+        except Exception as exc:
+            await self._handle_driver_reset(gpu, exc)
+            return
+
+        vram = self._guard_last_vram.get(gpu)
+        gtt = self._guard_last_gtt.get(gpu)
+
+        if not awake:
+            if not held:
+                # Nothing to enforce: a suspended card cannot be measured
+                # and there is no hold to protect.
+                return
+            decision = safety.evaluate_evict_guard(
+                vram_used_bytes=vram,
+                gtt_total_bytes=gtt,
+                currently_held=True,
+                margin=self._guard.evict_guard_margin,
+            )
+            await self._log(
+                "info",
+                f"eviction guard: {gpu} is runtime-suspended; keeping the hold on the "
+                f"last known measurements ({decision.reason})",
+            )
+            return
+
+        try:
+            vram_now = await self._call_driver(self._driver.read_vram_in_use_bytes, gpu)
+            gtt_now = await self._call_driver(self._driver.read_gtt_total_bytes, gpu)
+        except Exception as exc:
+            await self._handle_driver_reset(gpu, exc)
+            return
+        if vram_now is not None:
+            vram = vram_now
+            self._guard_last_vram[gpu] = vram_now
+        if gtt_now is not None:
+            gtt = gtt_now
+            self._guard_last_gtt[gpu] = gtt_now
+
+        decision = safety.evaluate_evict_guard(
+            vram_used_bytes=vram,
+            gtt_total_bytes=gtt,
+            currently_held=held,
+            margin=self._guard.evict_guard_margin,
+        )
+
+        if decision.engaged:
+            try:
+                await self._call_driver(self._driver.set_pm_hold, gpu, True)
+            except Exception as exc:
+                await self._log("error", f"eviction guard: failed to hold {gpu} awake: {exc}")
+                return
+            self._guard_held[gpu] = True
+            await self._log("warning", f"eviction guard: holding {gpu} awake; {decision.reason}")
+        elif decision.released:
+            try:
+                await self._call_driver(self._driver.set_pm_hold, gpu, False)
+            except Exception as exc:
+                await self._log("error", f"eviction guard: failed to release the hold on {gpu}: {exc}")
+                return
+            self._guard_held[gpu] = False
+            await self._log("info", f"eviction guard: released the hold on {gpu}; {decision.reason}")
 
     async def _handle_driver_reset(self, gpu: str, exc: Exception) -> None:
         if isinstance(exc, JsonRpcError) and exc.code == 1001:

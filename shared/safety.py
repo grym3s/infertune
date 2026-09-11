@@ -13,6 +13,8 @@ stricter.
 
 from __future__ import annotations
 
+import dataclasses
+
 from shared.protocol import JsonRpcError
 
 # ---------------------------------------------------------------------------
@@ -239,3 +241,194 @@ def is_recovered(temp_c: float) -> bool:
     this holds for THERMAL_RECOVERY_HOLD_S seconds before emitting `recovered`.
     """
     return temp_c < THERMAL_CAUTION_C
+
+
+# ---------------------------------------------------------------------------
+# VRAM eviction guard contract (docs/SAFETY.md, project KB [[dgpu-vram-eviction-hazard]])
+# ---------------------------------------------------------------------------
+#
+# A BIOS memory setting can halve the GPU's GTT (Graphics Translation Table)
+# to well under the size of a resident model. When the card runtime-suspends
+# with more VRAM in use than the GTT can absorb, the kernel has to evict that
+# VRAM during the D3cold transition and the machine can freeze hard inside
+# the resume path. The guard holds the card awake (refuses the runtime
+# suspend) while VRAM in use is at or above a margin of total GTT, and drops
+# the hold once usage falls back below a lower release threshold so the guard
+# cannot flap around the engage line.
+#
+# Everything in this section is pure: numbers in, a decision out. No I/O, no
+# hardware, no driver knowledge. The watchdog owns the I/O and the hold.
+
+#: Default engage margin: hold the card awake once VRAM in use reaches this
+#: fraction of total GTT (0.90 means 90 percent).
+EVICT_GUARD_MARGIN_DEFAULT = 0.90
+
+#: Release threshold as a fraction of the engage margin, not of GTT itself
+#: (0.80 of a 0.90 margin is 0.72 of GTT). Keeping release well below engage
+#: is what stops the guard flapping on and off around a single threshold.
+EVICT_GUARD_RELEASE_FRACTION = 0.80
+
+#: Largest margin a config value may ask for. A margin above 1.0 is
+#: meaningless (VRAM in use of 100 percent of GTT is already the hazard).
+EVICT_GUARD_MARGIN_MAX = 1.0
+
+
+@dataclasses.dataclass(frozen=True)
+class EvictGuardDecision:
+    """One pure evaluation of the VRAM eviction guard.
+
+    `hold` is the state the guard should be in after this evaluation.
+    `engaged` and `released` are True only on the transition that produced
+    that state (a fresh hold, or a dropped hold), never on a steady state.
+    `threshold_bytes` is the engage threshold this evaluation used, or None
+    when the guard could not be evaluated. `reason` is always a non-empty
+    human-readable string, in every branch, so it is always safe to log.
+    """
+
+    hold: bool
+    engaged: bool
+    released: bool
+    vram_used_bytes: int | None
+    gtt_total_bytes: int | None
+    threshold_bytes: int | None
+    reason: str
+
+
+def validate_evict_guard_margin(margin: float) -> float:
+    """Validate an engage margin for the eviction guard.
+
+    Must be a real number strictly greater than 0.0 and at most
+    EVICT_GUARD_MARGIN_MAX (1.0). Raises JsonRpcError(OutOfRange) otherwise.
+    """
+    if isinstance(margin, bool) or not isinstance(margin, (int, float)):
+        raise _out_of_range("evict_guard_margin", margin, 0.0, EVICT_GUARD_MARGIN_MAX)
+    if margin <= 0.0 or margin > EVICT_GUARD_MARGIN_MAX:
+        raise _out_of_range("evict_guard_margin", margin, 0.0, EVICT_GUARD_MARGIN_MAX)
+    return float(margin)
+
+
+def _fmt_bytes(value: int | None) -> str:
+    """Format a byte count for a log line; 'unknown' for a missing value."""
+    if value is None:
+        return "unknown"
+    return f"{value / 1_000_000_000:.1f}G"
+
+
+def evaluate_evict_guard(
+    *,
+    vram_used_bytes: int | None,
+    gtt_total_bytes: int | None,
+    currently_held: bool,
+    margin: float = EVICT_GUARD_MARGIN_DEFAULT,
+    enabled: bool = True,
+) -> EvictGuardDecision:
+    """Decide whether the eviction guard should hold the GPU awake.
+
+    Engage the hold once VRAM in use is at or above `gtt_total_bytes * margin`;
+    while the hold is already in place, keep holding until usage falls to or
+    below `gtt_total_bytes * margin * EVICT_GUARD_RELEASE_FRACTION`.
+
+    Either measurement may be genuinely unavailable (None), and total GTT may
+    be reported as a non-positive number by a broken driver; both are treated
+    as "cannot evaluate". A cannot-evaluate result never drops an existing
+    hold: the hold is passed through unchanged, because releasing it without a
+    valid measurement would recreate exactly the eviction hazard this guard
+    exists to prevent. `enabled=False` is the one explicit "never hold"
+    result and does return hold=False.
+    """
+    if not enabled:
+        return EvictGuardDecision(
+            hold=False,
+            engaged=False,
+            released=False,
+            vram_used_bytes=vram_used_bytes,
+            gtt_total_bytes=gtt_total_bytes,
+            threshold_bytes=None,
+            reason="eviction guard disabled by configuration",
+        )
+
+    valid_margin = validate_evict_guard_margin(margin)
+
+    if vram_used_bytes is None or gtt_total_bytes is None or gtt_total_bytes <= 0:
+        if vram_used_bytes is None:
+            missing = "VRAM in use is unavailable"
+        elif gtt_total_bytes is None:
+            missing = "total GTT is unavailable"
+        else:
+            missing = f"total GTT {gtt_total_bytes} is not positive"
+        if currently_held:
+            reason = (
+                f"cannot evaluate ({missing}); keeping the existing hold until a "
+                "valid measurement says otherwise"
+            )
+        else:
+            reason = f"cannot evaluate ({missing}); not holding"
+        return EvictGuardDecision(
+            hold=currently_held,
+            engaged=False,
+            released=False,
+            vram_used_bytes=vram_used_bytes,
+            gtt_total_bytes=gtt_total_bytes,
+            threshold_bytes=None,
+            reason=reason,
+        )
+
+    engage_threshold = int(gtt_total_bytes * valid_margin)
+    release_threshold = int(gtt_total_bytes * valid_margin * EVICT_GUARD_RELEASE_FRACTION)
+
+    if currently_held:
+        if vram_used_bytes <= release_threshold:
+            return EvictGuardDecision(
+                hold=False,
+                engaged=False,
+                released=True,
+                vram_used_bytes=vram_used_bytes,
+                gtt_total_bytes=gtt_total_bytes,
+                threshold_bytes=engage_threshold,
+                reason=(
+                    f"released hold: VRAM {_fmt_bytes(vram_used_bytes)} is at or below "
+                    f"the release threshold {_fmt_bytes(release_threshold)} "
+                    f"({int(EVICT_GUARD_RELEASE_FRACTION * 100)}% of the "
+                    f"{_fmt_bytes(engage_threshold)} engage threshold)"
+                ),
+            )
+        return EvictGuardDecision(
+            hold=True,
+            engaged=False,
+            released=False,
+            vram_used_bytes=vram_used_bytes,
+            gtt_total_bytes=gtt_total_bytes,
+            threshold_bytes=engage_threshold,
+            reason=(
+                f"holding: VRAM {_fmt_bytes(vram_used_bytes)} is still above the release "
+                f"threshold {_fmt_bytes(release_threshold)}"
+            ),
+        )
+
+    if vram_used_bytes >= engage_threshold:
+        return EvictGuardDecision(
+            hold=True,
+            engaged=True,
+            released=False,
+            vram_used_bytes=vram_used_bytes,
+            gtt_total_bytes=gtt_total_bytes,
+            threshold_bytes=engage_threshold,
+            reason=(
+                f"engaged hold: VRAM {_fmt_bytes(vram_used_bytes)} is at or above the "
+                f"engage threshold {_fmt_bytes(engage_threshold)} "
+                f"({int(valid_margin * 100)}% of GTT {_fmt_bytes(gtt_total_bytes)})"
+            ),
+        )
+
+    return EvictGuardDecision(
+        hold=False,
+        engaged=False,
+        released=False,
+        vram_used_bytes=vram_used_bytes,
+        gtt_total_bytes=gtt_total_bytes,
+        threshold_bytes=engage_threshold,
+        reason=(
+            f"not holding: VRAM {_fmt_bytes(vram_used_bytes)} is below the engage "
+            f"threshold {_fmt_bytes(engage_threshold)}"
+        ),
+    )
