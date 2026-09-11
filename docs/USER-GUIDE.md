@@ -122,3 +122,37 @@ real daemon; add `--json` for machine-readable output.
   `systemctl status tunerd` and `journalctl -u tunerd`; make sure your
   user is in the `tunerd` group (`groups $USER`) and that you've logged
   out/in since `install-linux.sh` added you to it.
+
+## Uninstall
+
+A system install (the one done with `sudo ./packaging/install-linux.sh`) is
+removed with the matching uninstaller, which needs root:
+
+```sh
+sudo ./packaging/uninstall-linux.sh
+```
+
+Preview exactly what it would remove without changing anything:
+
+```sh
+sudo ./packaging/uninstall-linux.sh --dry-run
+```
+
+Keep the daemon's state directory (`/var/lib/tunerd`, for example your saved
+profiles and last-applied state) while removing everything else:
+
+```sh
+sudo ./packaging/uninstall-linux.sh --keep-data
+```
+
+Warning: the uninstaller **stops and disables `tunerd.service`** and removes
+its systemd unit, the application tree in `/opt/radeontune`, the runtime
+directory, the desktop entry and icon, and the `tunerd` group. It also
+removes your user from the `tunerd` group. Add `--keep-data` to preserve
+`/var/lib/tunerd`; without it, that directory is deleted too.
+
+To remove a per-user install instead, use:
+
+```sh
+./packaging/install-user.sh --uninstall
+```
