@@ -602,6 +602,26 @@ class LinuxSysfsDriver(BaseDriver):
         pm_status = status if status in ("active", "suspended") else "unknown"
         return awake, RuntimePmState(status=pm_status, control=control), suspended_time_ms / 1000.0
 
+    def read_runtime_suspended_time_s(self, gpu: str) -> float | None:
+        """Seconds `gpu` has spent runtime-suspended, from the monotonic
+        `power/runtime_suspended_time` counter (PM-safe, docs/SAFETY.md S2:
+        the one file a caller may read at any time and any rate).
+
+        The counter only advances for time the device actually spent
+        suspended, so an increase seen between two reads means a
+        suspend/wake cycle happened in between. A missing or unreadable
+        file is reported as None, never as a fabricated 0.0 (which would
+        read as "never suspended").
+        """
+        handle = self._get_handle(gpu)
+        path = handle.device_dir / "power" / "runtime_suspended_time"
+        if not path.exists():
+            return None
+        try:
+            return float(self._read(path)) / 1000.0
+        except (JsonRpcError, ValueError):
+            return None
+
     # -----------------------------------------------------------------
     # VRAM eviction guard (docs/SAFETY.md S2, project KB
     # [[dgpu-vram-eviction-hazard]]).

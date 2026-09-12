@@ -159,6 +159,12 @@ NOTIFICATION_METHODS = frozenset(
 WATCHDOG_EVENT_THERMAL_EMERGENCY = "thermal_emergency"
 WATCHDOG_EVENT_DRIVER_RESET = "driver_reset"
 WATCHDOG_EVENT_RECOVERED = "recovered"
+#: A GPU woke from runtime suspend (D3cold). The same notification carries
+#: `reapplied` (bool): True when the daemon re-applied the last known state
+#: after the wake, False when the re-apply failed. The wake is reported
+#: either way, so a client can tell the user whether their undervolt came
+#: back without polling the daemon.
+WATCHDOG_EVENT_WOKE = "woke"
 
 # ---------------------------------------------------------------------------
 # JSON-RPC error codes (docs/PROTOCOL.md "Errors" table)

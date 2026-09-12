@@ -69,6 +69,19 @@ drivers, the watchdog, and the GUI.
   per S2). A GUI or CLI actively watching a GPU (i.e. subscribed) still
   gets the full, tight thermal-emergency detection latency via the
   piggybacked subscriber cadence.
+- Post-wake re-apply (the measured D3cold protocol): the VDDGFX voltage
+  offset does not survive a runtime suspend. The watchdog detects a wake
+  from the monotonic `power/runtime_suspended_time` counter (a PM-safe
+  read, so this never wakes the card), treating an increase seen while the
+  card is active as proof a suspend/wake cycle happened, even when a poll
+  missed the `suspended` state itself. On a detected wake it settles for
+  350 ms, re-verifies the card is active, re-applies the voltage offset
+  (validated against the live OD range, with a bounded retry on the
+  transient `EBUSY`/`EAGAIN`/`EIO`/`ETIMEDOUT` errors) and only then
+  checks the power cap, rewriting it only if it actually came back wrong
+  (the cap survives suspend). One attempt per wake, no re-writes while the
+  card stays active. The wake and whether the re-apply succeeded are
+  reported as a `woke` watchdog notification with `reapplied: bool`.
 
 ## S5 Privilege
 - `tunerd` is the only process that writes hardware. RadeonTune (GUI/CLI)

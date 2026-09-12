@@ -56,7 +56,7 @@ values restored on any failure), and read back from the driver; the returned
 |---|---|
 | `telemetry` | `TelemetrySample` |
 | `state_changed` | `GpuState` (after any mutation, including watchdog actions) |
-| `watchdog` | `{gpu, event: "thermal_emergency"\|"driver_reset"\|"recovered", detail: str}` |
+| `watchdog` | `{gpu, event: "thermal_emergency"\|"driver_reset"\|"recovered"\|"woke", detail: str}`; the `woke` event (the card returned from runtime suspend) also carries `reapplied: bool` (did the daemon re-apply the last known state) |
 | `daemon_log` | `{level, message}` |
 
 ## Data models (all fields present; unknown = `null`)

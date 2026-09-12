@@ -156,6 +156,11 @@ class _MockGpuModel:
     #: When set, overrides the scheduled load percent (test seam only; the
     #: daemon never sets this).
     load_override_pct: float | None = None
+    #: Monotonic count of simulated time this card has spent suspended, in
+    #: seconds, mirroring the Linux `power/runtime_suspended_time` counter
+    #: (docs/SAFETY.md S2). It only grows while the card is already asleep,
+    #: the same way the kernel accounts suspended time.
+    runtime_suspended_time_s: float = 0.0
 
     def phase_load_pct(self, now: float) -> float:
         if self.load_override_pct is not None:
@@ -259,6 +264,7 @@ class MockDriver(BaseDriver):
 
         # Runtime PM: track activity, flip suspended/awake. An eviction-guard
         # hold pins the card awake exactly as a real `power/control=on` would.
+        was_awake = model.awake
         if model.pm_hold:
             model.last_active_ts = now
             model.awake = True
@@ -267,6 +273,11 @@ class MockDriver(BaseDriver):
             model.awake = True
         elif now - model.last_active_ts >= IDLE_SUSPEND_S:
             model.awake = False
+        # Account the elapsed step to the suspended-time counter only for a
+        # step that began with the card already asleep, mirroring the kernel
+        # (which accumulates suspended time while the device stays down).
+        if not was_awake and not model.awake:
+            model.runtime_suspended_time_s += dt
 
         # Power: idle floor plus load-scaled headroom, capped by power_cap.
         idle_power = model.limits.power_cap_w.min * 0.25
@@ -383,6 +394,17 @@ class MockDriver(BaseDriver):
 
     def is_awake(self, gpu: str) -> bool:
         return self._model(gpu).awake
+
+    def read_runtime_suspended_time_s(self, gpu: str) -> float | None:
+        """The simulated monotonic suspended-time counter, in seconds
+        (docs/SAFETY.md S2).
+
+        Like the real `power/runtime_suspended_time` read this touches no
+        sensor and does not step the thermal model: it is a cheap PM-only
+        read, so the watchdog can call it at any rate without waking or
+        advancing the card.
+        """
+        return self._model(gpu).runtime_suspended_time_s
 
     def read_telemetry(self, gpu: str) -> TelemetrySample:
         model = self._model(gpu)

@@ -142,6 +142,18 @@ class BaseDriver(ABC):
     # let the eviction guard drop a hold it should keep.
     # -----------------------------------------------------------------
 
+    def read_runtime_suspended_time_s(self, gpu: str) -> float | None:
+        """Monotonic count of how long `gpu` has spent runtime-suspended, in
+        seconds (Linux `power/runtime_suspended_time`, which docs/SAFETY.md
+        S2 lists as safe to read at any time and any rate).
+
+        None means the driver cannot report it (a platform without runtime
+        PM, e.g. ADLX). It never means zero: a fabricated 0 would look like
+        "this card has never suspended", which is exactly the reading a
+        caller must not invent.
+        """
+        return None
+
     def read_vram_in_use_bytes(self, gpu: str) -> int | None:
         """Total VRAM currently in use on `gpu`, in bytes, or None.
 

@@ -28,11 +28,22 @@ in a genuine thermal emergency undetected until either something
 subscribes or the card wakes on its own; this is accepted because the
 alternative (periodic watchdog-only sensor polling) is exactly the bug
 this card fixes (a poll that never lets the card sleep).
+
+Post-wake re-apply (the measured D3cold protocol): the VDDGFX voltage
+offset does not survive a runtime suspend, so the watchdog watches each
+GPU's monotonic `power/runtime_suspended_time` counter (a PM-safe read, so
+this never wakes the card), and when the counter advances while the card
+is active it re-applies the last known state once: settle, re-verify the
+card is active, re-apply the offset with a bounded retry on transient
+errors, then check the power cap (which survives suspend and is only
+rewritten when it actually came back wrong). The woken event and whether
+the re-apply succeeded are reported on `NOTIFY_WATCHDOG`.
 """
 
 from __future__ import annotations
 
 import asyncio
+import errno
 import time
 from typing import Any, Awaitable, Callable
 
@@ -45,6 +56,7 @@ from shared.protocol import (
     WATCHDOG_EVENT_DRIVER_RESET,
     WATCHDOG_EVENT_RECOVERED,
     WATCHDOG_EVENT_THERMAL_EMERGENCY,
+    WATCHDOG_EVENT_WOKE,
     WatchdogState,
 )
 
@@ -59,7 +71,48 @@ DEFAULT_POLL_INTERVAL_S = 1.0
 #: watchdog's own sensor reads, in seconds (docs body item 1).
 NO_SUBSCRIBER_SENSOR_INTERVAL_S = 30.0
 
+#: Measured value: 350 ms after a D3cold wake was enough for the device to
+#: be usable again, so a wake re-apply waits this long before it writes.
+#: Injectable through `Watchdog(sleep_fn=...)` so a test never really sleeps.
+WAKE_SETTLE_S = 0.35
+
+#: Bounded retry budget for a wake re-apply: a few transient failures right
+#: after a resume are normal, an unbounded retry loop is not.
+WAKE_REAPPLY_MAX_ATTEMPTS = 3
+
+#: Spacing between those retries, in seconds.
+WAKE_REAPPLY_RETRY_DELAY_S = 0.1
+
+#: A power cap within this many watts of the last known value counts as
+#: unchanged. The cap survives a runtime suspend, so it is only rewritten
+#: when it actually came back wrong.
+POWER_CAP_COMPARE_TOLERANCE_W = 1.0
+
+#: errno values a wake re-apply treats as transient (and retries). These are
+#: the plausible post-resume races; every other error is a real failure and
+#: is never retried.
+TRANSIENT_REAPPLY_ERRNOS = frozenset({errno.EBUSY, errno.EAGAIN, errno.EIO, errno.ETIMEDOUT})
+
 NotifyFn = Callable[[str, dict], Awaitable[None]]
+
+
+def _is_transient_reapply_error(exc: BaseException) -> bool:
+    """True when `exc`, or anything in its cause chain, carries one of the
+    transient errnos a wake re-apply may retry (`EBUSY`, `EAGAIN`, `EIO`,
+    `ETIMEDOUT`). False for every other error.
+
+    Drivers wrap the underlying `OSError` in a `JsonRpcError`, which keeps
+    the original as `__cause__`, so the chain is walked rather than only the
+    top-level exception.
+    """
+    current: BaseException | None = exc
+    depth = 0
+    while current is not None and depth < 5:
+        if isinstance(current, OSError) and current.errno in TRANSIENT_REAPPLY_ERRNOS:
+            return True
+        current = current.__cause__
+        depth += 1
+    return False
 
 #: `telemetry_source` (constructor arg below) is duck-typed rather than a
 #: formal ABC/Protocol: any object exposing `has_subscribers(gpu) -> bool`
@@ -72,7 +125,9 @@ NotifyFn = Callable[[str, dict], Awaitable[None]]
 
 class Watchdog:
     """Owns thermal-emergency lockout and driver-reset detection for every
-    GPU the daemon manages, plus crash-recovery re-apply on start."""
+    GPU the daemon manages, crash-recovery re-apply on start, and the
+    post-wake re-apply that puts the user's tuning back after the card
+    returns from runtime suspend (D3cold)."""
 
     def __init__(
         self,
@@ -85,6 +140,8 @@ class Watchdog:
         time_fn: Callable[[], float] = time.monotonic,
         telemetry_source: Any | None = None,
         guard_config: DaemonConfig | None = None,
+        wake_settle_s: float = WAKE_SETTLE_S,
+        sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ):
         self._driver = driver
         self._state = state
@@ -92,6 +149,12 @@ class Watchdog:
         self._gpu_ids = list(gpu_ids)
         self._poll_interval_s = poll_interval_s
         self._time = time_fn
+        #: How long a wake re-apply waits before its first write
+        #: (`WAKE_SETTLE_S` is the measured 350 ms) and the sleep used to
+        #: wait, injectable so tests advance a fake clock instead of really
+        #: sleeping.
+        self._wake_settle_s = wake_settle_s
+        self._sleep = sleep_fn
         #: Optional source of subscriber telemetry (normally the
         #: `IpcServer`); when set, lets the watchdog piggy-back its
         #: thermal check on subscriber-driven sensor reads instead of
@@ -117,6 +180,14 @@ class Watchdog:
         #: "the guard never ran" apart from "the guard ran and saw nothing",
         #: so an unrun guard is reported honestly instead of as a fake value.
         self._guard_evaluated: dict[str, bool] = {gpu: False for gpu in self._gpu_ids}
+
+        #: Last value seen of each GPU's monotonic `runtime_suspended_time`
+        #: counter (PM-safe, docs/SAFETY.md S2), or None until first looked
+        #: at. An increase, seen while the card is active, proves a
+        #: suspend/wake cycle happened between two looks even when a poll
+        #: never observed the `suspended` state (measured: a 2 s poll misses
+        #: 3 of 5 back-to-back cycles).
+        self._last_suspended_time: dict[str, float | None] = {gpu: None for gpu in self._gpu_ids}
 
         self._locked: dict[str, bool] = {gpu: False for gpu in self._gpu_ids}
         self._recover_since: dict[str, float | None] = {gpu: None for gpu in self._gpu_ids}
@@ -241,6 +312,14 @@ class Watchdog:
                 except Exception as exc:
                     # Per S4, the watchdog task itself must never die.
                     await self._log("error", f"watchdog check failed for {gpu}: {exc}")
+                try:
+                    await self._check_wake(gpu)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    # The wake re-apply is best effort: a failure is logged
+                    # and the loop continues, never taking the task down.
+                    await self._log("error", f"wake check failed for {gpu}: {exc}")
                 if not self._guard.evict_guard:
                     continue
                 try:
@@ -354,6 +433,210 @@ class Watchdog:
                     "detail": "junction/edge temperature reached the emergency threshold",
                 },
             )
+
+    # -- wake from runtime suspend (D3cold) ---------------------------------
+
+    async def _check_wake(self, gpu: str) -> None:
+        """Detect a wake from runtime suspend and re-apply the last known
+        state exactly once.
+
+        docs/SAFETY.md S2: this never reads a sensor and never wakes the
+        card. It reads only the PM-safe `runtime_suspended_time` counter
+        (monotonic, safe at any rate) plus `is_awake()`. The counter only
+        grows for time the device actually spent suspended, so a strictly
+        larger reading, taken while the card is active, proves it suspended
+        and resumed in between even when a poll never observed the
+        `suspended` state itself. Sampling `runtime_status` alone cannot
+        prove that: on the measured hardware a 2 s poll hides 3 of 5
+        back-to-back sleep cycles.
+
+        A card that is still (or again) asleep is not a wake to act on: the
+        counter keeps growing while it stays down, and the sleep cycle that
+        matters is the one that ends with the device active again.
+        """
+        try:
+            suspended_s = await self._call_driver(self._driver.read_runtime_suspended_time_s, gpu)
+        except Exception as exc:
+            await self._handle_driver_reset(gpu, exc)
+            return
+        if suspended_s is None:
+            # The driver cannot report the counter at all; nothing to compare.
+            return
+        previous = self._last_suspended_time.get(gpu)
+        self._last_suspended_time[gpu] = suspended_s
+        if previous is None or suspended_s <= previous:
+            return
+        try:
+            awake = await self._call_driver(self._driver.is_awake, gpu)
+        except Exception as exc:
+            await self._handle_driver_reset(gpu, exc)
+            return
+        if not awake:
+            return
+        await self._reapply_after_wake(gpu)
+
+    async def _reapply_after_wake(self, gpu: str) -> None:
+        """Re-apply the last known state for `gpu` after a D3cold wake.
+
+        Measured order: settle first (350 ms), re-verify the card is
+        active, re-apply the voltage offset (the one setting D3cold resets)
+        and only then check the power cap (which survives suspend, so it is
+        rewritten only when it actually came back wrong). Exactly one
+        attempt per wake; a failure is logged and reported, never raised.
+        """
+        last = self._state.last_applied(gpu)
+        if last is None:
+            await self._log(
+                "info",
+                f"wake: {gpu} woke from runtime suspend, but no last known state is "
+                "recorded for it, so there is nothing to re-apply",
+            )
+            await self._emit_wake(
+                gpu,
+                reapplied=False,
+                detail="the card woke but no last known state is recorded, so nothing was re-applied",
+            )
+            return
+
+        await self._sleep(self._wake_settle_s)
+
+        try:
+            awake = await self._call_driver(self._driver.is_awake, gpu)
+        except Exception as exc:
+            await self._log("warning", f"wake re-apply: could not confirm {gpu} is active: {exc}")
+            await self._emit_wake(
+                gpu,
+                reapplied=False,
+                detail=f"the card woke but its state could not be re-applied: {exc}",
+            )
+            return
+        if not awake:
+            await self._log(
+                "warning",
+                f"wake re-apply: {gpu} went back to sleep before its state could be re-applied",
+            )
+            await self._emit_wake(
+                gpu,
+                reapplied=False,
+                detail="the card woke but went back to sleep before its state could be re-applied",
+            )
+            return
+
+        reapplied = await self._reapply_voltage_offset(gpu, last.voltage_offset_mv)
+        if reapplied:
+            await self._reapply_power_cap_if_needed(gpu, last.power_cap_w)
+            await self._log("info", f"wake re-apply: re-applied the last known state for {gpu}")
+            await self._emit_wake(
+                gpu,
+                reapplied=True,
+                detail="the card woke from runtime suspend and its voltage offset was re-applied",
+            )
+        else:
+            await self._emit_wake(
+                gpu,
+                reapplied=False,
+                detail="the card woke from runtime suspend but re-applying its voltage offset FAILED",
+            )
+
+    async def _reapply_voltage_offset(self, gpu: str, mv: int | None) -> bool:
+        """Re-apply `mv` as the voltage offset for `gpu`.
+
+        Validates the target against the live OD range first, then writes,
+        commits and reads back (the driver's own `set_voltage_offset`), and
+        retries a bounded number of times on the transient errors `EBUSY`,
+        `EAGAIN`, `EIO` and `ETIMEDOUT`. Any other error is not retried.
+        Returns True on success (including when there is nothing to apply)
+        and False on any failure.
+        """
+        if mv is None:
+            return True
+        try:
+            limits = await self._call_driver(self._driver.get_limits, gpu)
+            safety.validate_voltage_offset_mv(
+                mv, limits.voltage_offset_mv.min, limits.voltage_offset_mv.max
+            )
+        except Exception as exc:
+            await self._log(
+                "warning",
+                f"wake re-apply: {gpu} voltage offset {mv} mV did not validate against "
+                f"the live OD range: {exc}",
+            )
+            return False
+
+        attempts = 0
+        while True:
+            attempts += 1
+            try:
+                await self._call_driver(self._driver.set_voltage_offset, gpu, mv)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if attempts >= WAKE_REAPPLY_MAX_ATTEMPTS or not _is_transient_reapply_error(exc):
+                    await self._log(
+                        "warning",
+                        f"wake re-apply: {gpu} voltage offset {mv} mV failed after "
+                        f"{attempts} attempt(s): {exc}",
+                    )
+                    return False
+                await self._sleep(WAKE_REAPPLY_RETRY_DELAY_S)
+                continue
+            try:
+                self._state.record_reapply(
+                    "voltage_offset_mv", mv, time.time(), "wake from D3cold"
+                )
+            except Exception:
+                pass
+            return True
+
+    async def _reapply_power_cap_if_needed(self, gpu: str, cap_w: float | None) -> bool | None:
+        """Verify the power cap after a wake, rewriting it only if it came
+        back wrong.
+
+        The cap survives a runtime suspend, so a correct value must be left
+        alone; it is read and compared first. Returns True when the cap is
+        correct, False when it could not be checked or rewritten, and None
+        when there was no cap to check.
+        """
+        if cap_w is None:
+            return None
+        try:
+            current = await self._call_driver(self._driver.get_state, gpu)
+        except Exception as exc:
+            await self._log("warning", f"wake re-apply: could not read the power cap of {gpu}: {exc}")
+            return False
+        measured = current.power_cap_w
+        # The cap survives suspend, so a value that already matches is left
+        # alone. An unknown reading (None) is not a confirmed match, so the
+        # cap is written to the last known value rather than left to chance.
+        if measured is not None and abs(measured - cap_w) <= POWER_CAP_COMPARE_TOLERANCE_W:
+            return True
+        try:
+            await self._call_driver(self._driver.set_power_cap, gpu, cap_w)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await self._log("warning", f"wake re-apply: rewriting the power cap of {gpu} failed: {exc}")
+            return False
+        try:
+            self._state.record_reapply("power_cap_w", cap_w, time.time(), "wake from D3cold")
+        except Exception:
+            pass
+        return True
+
+    async def _emit_wake(self, gpu: str, *, reapplied: bool, detail: str) -> None:
+        """Report a wake and whether its re-apply succeeded on the existing
+        watchdog notification, so a client can surface it without a new
+        transport (docs/PROTOCOL.md)."""
+        self._last_event = WATCHDOG_EVENT_WOKE
+        await self._safe_notify(
+            NOTIFY_WATCHDOG,
+            {
+                "gpu": gpu,
+                "event": WATCHDOG_EVENT_WOKE,
+                "reapplied": bool(reapplied),
+                "detail": detail,
+            },
+        )
 
     # -- VRAM eviction guard ------------------------------------------------
 
