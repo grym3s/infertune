@@ -489,13 +489,22 @@ def test_env_path_overrides(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def _fake_systemctl_dir(tmp_path: pathlib.Path) -> pathlib.Path:
-    """A PATH-first `systemctl` that reports the unit inactive, so the
-    subprocess default probe never reaches the live machine's systemd."""
+def _fake_systemctl_dir(tmp_path: pathlib.Path, *, active: bool = False) -> pathlib.Path:
+    """A PATH-first `systemctl` that answers `is-active` from a fixed token.
+
+    It never reaches the live machine's systemd and never consults the host:
+    the answer is decided by the caller. That matters because the sibling
+    verdict rests on the unit or a live process (see daemon/sibling.py, where a
+    fresh state file is corroboration only). Defaulting to inactive keeps the
+    probe away from the real systemd, and a test that WANTS a detected sibling
+    must now ask for active explicitly instead of relying on this machine
+    happening to run the sibling.
+    """
     bindir = tmp_path / "fake-bin"
     bindir.mkdir()
     script = bindir / "systemctl"
-    script.write_text("#!/bin/sh\necho inactive\n", encoding="utf-8")
+    state = "active" if active else "inactive"
+    script.write_text(f"#!/bin/sh\necho {state}\n", encoding="utf-8")
     script.chmod(0o755)
     return bindir
 
@@ -532,11 +541,17 @@ def _start_hello_responder(socket_path: pathlib.Path):
     return server, thread
 
 
-def _run_tunerd(tmp_path: pathlib.Path, *, allow_sibling: bool, with_listener: bool):
+def _run_tunerd(
+    tmp_path: pathlib.Path,
+    *,
+    allow_sibling: bool,
+    with_listener: bool,
+    unit_active: bool = False,
+):
     sibling_state = _write_state(tmp_path / "sibling-state", age_s=1.0)
     socket_path = tmp_path / "tunerd.sock"
     state_dir = tmp_path / "daemon-state"
-    bindir = _fake_systemctl_dir(tmp_path)
+    bindir = _fake_systemctl_dir(tmp_path, active=unit_active)
 
     env = dict(os.environ)
     env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
@@ -579,7 +594,12 @@ def _run_tunerd(tmp_path: pathlib.Path, *, allow_sibling: bool, with_listener: b
 
 
 def test_tunerd_subprocess_refuses_when_sibling_detected(tmp_path):
-    proc, socket_path, state_dir = _run_tunerd(tmp_path, allow_sibling=False, with_listener=False)
+    # unit_active=True supplies the sibling evidence this test needs. It used
+    # to come from this machine actually running r9700-tunerd, so the test only
+    # passed on a host with a live sibling.
+    proc, socket_path, state_dir = _run_tunerd(
+        tmp_path, allow_sibling=False, with_listener=False, unit_active=True
+    )
     combined = proc.stdout + proc.stderr
 
     assert proc.returncode == EXIT_SIBLING_DAEMON
@@ -594,7 +614,9 @@ def test_tunerd_subprocess_refuses_when_sibling_detected(tmp_path):
 
 
 def test_tunerd_override_does_not_exit_on_the_interlock(tmp_path):
-    proc, _socket_path, _state_dir = _run_tunerd(tmp_path, allow_sibling=True, with_listener=True)
+    proc, _socket_path, _state_dir = _run_tunerd(
+        tmp_path, allow_sibling=True, with_listener=True, unit_active=True
+    )
     combined = proc.stdout + proc.stderr
 
     # Not blocked by the interlock. With the pre-bound hello responder it
