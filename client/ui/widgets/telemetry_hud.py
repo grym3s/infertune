@@ -16,6 +16,15 @@ Density first, but only out of data the daemon already sends:
   * a journal pane, collapsed by default, fed by the `daemon_log`
     notifications the bridge already delivers.
 
+The page is taller than a short window can show (the compositor hands the
+app roughly 1181x608 when it asks for 1200x800), so the content lives in a
+`QScrollArea` and the page scrolls instead of clipping its own charts: a
+window that hides two of its four charts misrepresents the card's state,
+which is the same failure class as an axis that shows a fabricated scale.
+Qt's own scrolling does that job here. The strip charts have a fixed y
+range and no mouse interaction, so a wheel gesture over one is handed to
+that scroll area rather than being swallowed by the plot.
+
 The one rule this page must never break: it does not read sensors itself,
 and it must not gain a way to. Reading hwmon, `pp_od_*`, `gpu_busy_percent`
 or `mem_info_*` on this hardware takes a runtime-PM reference and keeps the
@@ -56,7 +65,7 @@ from collections import deque
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QEvent, Qt, QTimer, Slot
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Slot
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -67,6 +76,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
@@ -154,6 +164,21 @@ JOURNAL_MAX_LINES = 200
 
 #: How many wake reports the Runtime PM panel remembers (newest first).
 WAKE_HISTORY_MAX = 8
+
+#: The smallest height a strip chart may be squeezed to, px. Below this the
+#: title, the axes and the trace itself stop being legible, so a short
+#: window scrolls the page instead of shrinking the charts any further: a
+#: chart that cannot show its own axis is the same failure as an axis that
+#: shows a fabricated scale.
+MIN_CHART_HEIGHT = 96
+
+#: How the Runtime PM panel and the journal pane share their row: of the
+#: width, PM_PANEL_STRETCH : JOURNAL_PANEL_STRETCH (3:2), with both columns
+#: filling the row's full height so there is no dead region between them.
+#: Stated here so the split is a decision rather than whatever the layouts
+#: happened to do.
+PM_PANEL_STRETCH = 3
+JOURNAL_PANEL_STRETCH = 2
 
 #: A PCI address, e.g. "0000:03:00.0". On the Linux driver a GPU's identity
 #: *is* its PCI address; anything that is not this shape is reported as a
@@ -268,6 +293,36 @@ def _address_text(info: GpuInfo) -> str:
     if _PCI_ADDRESS_RE.match(info.id):
         return info.id
     return f"id {info.id}"
+
+
+class _WheelScrollRelay(QObject):
+    """Hand a wheel gesture made over a strip chart to the page's own
+    scroll area.
+
+    A plot view consumes wheel events for its own zoom, which is exactly
+    what must not happen here: these charts have a fixed y range and their
+    view boxes already refuse mouse interaction, so there is no zoom worth
+    having, and swallowing the gesture would leave the page unscrollable
+    wherever the pointer happened to be sitting on a chart. The filter is
+    installed on each plot's own viewport, so it sees the gesture before
+    the plot does, and the page scrolls by that wheel step instead.
+    """
+
+    def __init__(self, scroll_area: QScrollArea):
+        super().__init__(scroll_area)
+        self._scroll = scroll_area
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802 - Qt's spelling
+        if event.type() != QEvent.Type.Wheel:
+            return super().eventFilter(watched, event)
+        step = event.angleDelta().y() or event.angleDelta().x()
+        bar = self._scroll.verticalScrollBar()
+        if bar is not None and step:
+            # QScrollBar values are pixels here, and a positive wheel step
+            # means "towards the top of the page".
+            bar.setValue(bar.value() - step)
+        event.accept()
+        return True
 
 
 class MetricValue(QWidget):
@@ -446,6 +501,13 @@ class TelemetryHud(QWidget):
     """Dashboard page: device header, compact metric cards, four strip
     charts, the Runtime PM panel and the daemon journal.
 
+    The page is one `QScrollArea` holding one content widget, so a window
+    too short for the page scrolls it rather than clipping it; each strip
+    chart is floored at `MIN_CHART_HEIGHT`, and the Runtime PM panel and
+    the journal share their row in the stated
+    `PM_PANEL_STRETCH` : `JOURNAL_PANEL_STRETCH` proportion, both filling
+    its height.
+
     A `QTimer`-driven render loop (~`render_fps`) redraws the strip charts
     independently of when samples arrive, so the trace scrolls smoothly in
     wall-clock time between the daemon's 0.5-2 Hz telemetry notifications.
@@ -514,8 +576,30 @@ class TelemetryHud(QWidget):
         outer.setContentsMargins(8, 8, 8, 8)
         outer.setSpacing(6)
 
+        #: Qt's own scrolling, never a hand-rolled one: the page is taller
+        #: than a short window can show, and when it is, the window scrolls
+        #: rather than clipping the part that does not fit. Nothing here
+        #: measures anything or polls anything.
+        self.scroll_area = QScrollArea()
+        self.scroll_area.setObjectName("DashboardScroll")
+        self.scroll_area.setWidgetResizable(True)
+        self.scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        outer.addWidget(self.scroll_area, 1)
+
+        #: The scrollable page itself, holding every card in order.
+        self.content = QWidget()
+        self.content.setObjectName("DashboardContent")
+        body = QVBoxLayout(self.content)
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(6)
+
+        #: Wheel gestures over a chart are routed to the scroll area above
+        #: (see `_WheelScrollRelay`).
+        self._wheel_relay = _WheelScrollRelay(self.scroll_area)
+
         self.header = DeviceHeader()
-        outer.addWidget(self.header, 0)
+        body.addWidget(self.header, 0)
 
         # -- compact metric cards ------------------------------------------
         self.gauges: dict[str, MetricValue] = {}
@@ -534,7 +618,7 @@ class TelemetryHud(QWidget):
             for key, value in card.values.items():
                 self.gauges[key] = value
             card_row.addWidget(card, 1)
-        outer.addLayout(card_row, 0)
+        body.addLayout(card_row, 0)
 
         # -- live trace panel ----------------------------------------------
         trace_panel = QFrame()
@@ -582,7 +666,26 @@ class TelemetryHud(QWidget):
             plot = pg.PlotWidget(title=f"{title} ({unit})")
             plot.showGrid(x=True, y=True, alpha=0.2)
             plot.setBackground("#171a21")
-            plot.setMinimumHeight(96)
+            #: A floor on the chart's height: below it the title and the
+            #: axes stop being legible, so a short window scrolls the page
+            #: rather than squeezing the charts into a sliver.
+            plot.setMinimumHeight(MIN_CHART_HEIGHT)
+            #: The chart takes whatever height the grid gives it and asks
+            #: for nothing for itself. pyqtgraph's own preferred height is
+            #: large, and because these cards hold word-wrapped labels the
+            #: page has a height-for-width: with the plots' preference in
+            #: play the scroll area sized the page to the charts' wishes
+            #: instead of to the window, so the page was always taller than
+            #: the window and always scrolled.
+            plot.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Ignored)
+            #: The plot's own view (the scene view, not the view box) is
+            #: told to leave wheel events alone too: a chart with a fixed y
+            #: range has no zoom worth having, and the relay above already
+            #: gives the gesture to the page.
+            plot.mouseEnabled = False
+            #: Wheel gestures over a chart belong to the page, not to the
+            #: plot (see `_WheelScrollRelay`).
+            plot.viewport().installEventFilter(self._wheel_relay)
             plot.getAxis("left").setPen(pg.mkPen("#b7bcc7"))
             bottom_axis = plot.getAxis("bottom")
             bottom_axis.setPen(pg.mkPen("#b7bcc7"))
@@ -612,16 +715,27 @@ class TelemetryHud(QWidget):
             self.curves[key] = curve
             self._chart_grid.addWidget(plot, i // 2, i % 2)
         trace_layout.addLayout(self._chart_grid, 1)
-        outer.addWidget(trace_panel, 1)
+        body.addWidget(trace_panel, 1)
         self._apply_window_axis()
 
         # -- Runtime PM panel + journal -------------------------------------
+        #: The two columns fill the row's width in the stated
+        #: PM_PANEL_STRETCH : JOURNAL_PANEL_STRETCH proportion and its full
+        #: height (their size policies are Expanding), so the row has no
+        #: dead region between them at any window size.
         bottom_row = QHBoxLayout()
         bottom_row.setContentsMargins(0, 0, 0, 0)
         bottom_row.setSpacing(6)
-        bottom_row.addWidget(self._build_pm_panel(), 3)
-        bottom_row.addWidget(self._build_journal_panel(), 2)
-        outer.addLayout(bottom_row, 0)
+        self.pm_panel = self._build_pm_panel()
+        self.journal_panel = self._build_journal_panel()
+        bottom_row.addWidget(self.pm_panel, PM_PANEL_STRETCH)
+        bottom_row.addWidget(self.journal_panel, JOURNAL_PANEL_STRETCH)
+        #: Exposed so a test can assert the row's own geometry (and its
+        #: spacing) rather than guessing it.
+        self.bottom_row = bottom_row
+        body.addLayout(bottom_row, 0)
+
+        self.scroll_area.setWidget(self.content)
 
         self._render_power_pill()
         self._update_trace_header()
@@ -635,10 +749,15 @@ class TelemetryHud(QWidget):
 
     def _build_pm_panel(self) -> QFrame:
         """The Runtime PM card: the daemon's own account of the card's power
-        management, never this process's reading of it."""
+        management, never this process's reading of it.
+
+        It fills its row's full height (Expanding), so the row it shares
+        with the journal pane has no dead region: the width split between
+        the two is the row's stated PM_PANEL_STRETCH : JOURNAL_PANEL_STRETCH.
+        """
         panel = QFrame()
         panel.setObjectName("Panel")
-        panel.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        panel.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(10, 7, 10, 7)
         layout.setSpacing(3)
@@ -679,10 +798,15 @@ class TelemetryHud(QWidget):
 
     def _build_journal_panel(self) -> QFrame:
         """The journal card: the `daemon_log` notifications the bridge
-        already delivers, collapsed by default, newest at the bottom."""
+        already delivers, collapsed by default, newest at the bottom.
+
+        Like the Runtime PM panel it fills its row's full height, so the
+        two columns share the row (3:2 of the width) with no dead region
+        between them.
+        """
         panel = QFrame()
         panel.setObjectName("Panel")
-        panel.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        panel.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(10, 7, 10, 7)
         layout.setSpacing(3)
