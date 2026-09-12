@@ -283,11 +283,19 @@ def test_watchdog_guard_status_reports_each_gpu(tmp_path):
     assert block["enabled"] is True
     assert block["margin"] == 0.90
     # Never run yet: reported honestly, not as a fake measurement.
+    # The three vram_* keys were added when the guard moved to the PM-safe
+    # fdinfo source: that source is a lower bound (it cannot see a ROCm/KFD
+    # client), so the status now says where the number came from and whether
+    # it covered the whole device, instead of publishing a bare integer.
+    # Never-run still means nulls throughout, which is what this asserts.
     assert block["gpus"][gpu] == {
         "holding": False,
         "vram_used_bytes": None,
         "gtt_total_bytes": None,
         "evaluated": False,
+        "vram_sources": [],
+        "vram_coverage_complete": None,
+        "vram_reason": None,
     }
 
     watchdog._guard_held[gpu] = True

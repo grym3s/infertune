@@ -944,6 +944,29 @@ class LinuxSysfsDriver(BaseDriver):
         handle = self._get_handle(gpu)
         return measure_vram_in_use_bytes(handle.pci_id, proc_root=self._proc_root)
 
+    def read_vram_in_use_confirm_bytes(self, gpu: str) -> int | None:
+        """Device-wide VRAM in use for `gpu` in bytes, from
+        `mem_info_vram_used`, or None when it cannot be read right now.
+
+        This is the eviction guard's OPT-IN coverage confirm, and it is the
+        one deliberately PM-referencing read left in the guard's vocabulary:
+        `mem_info_vram_used` takes a runtime-PM reference and re-arms the
+        card's 5 s autosuspend timer. It exists because the PM-safe fdinfo
+        aggregate cannot see a ROCm/KFD client at all, so on this machine it
+        can read far below the truth.
+
+        It is never called unless `EVICT_GUARD_CONFIRM_S` is configured (off
+        by default), and then at most once per that interval and only on a
+        card the watchdog has already confirmed awake: `_mem_info_bytes`
+        re-checks that and returns None on a suspended card, so this can
+        never wake one (docs/SAFETY.md S2/S7).
+        """
+        handle = self._get_handle(gpu)
+        value = self._mem_info_bytes(handle, "mem_info_vram_used")
+        if value is None or value < 0:
+            return None
+        return value
+
     def read_gtt_total_bytes(self, gpu: str) -> int | None:
         """Total GTT for `gpu` in bytes, from `mem_info_gtt_total`, read at
         most once per device and cached from then on (docs/SAFETY.md S7).

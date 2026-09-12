@@ -70,7 +70,7 @@ from shared.protocol import (
 )
 
 from .config import DaemonConfig, load_daemon_config
-from .drivers.base import BaseDriver
+from .drivers.base import BaseDriver, VramInUseMeasurement
 from .state import DaemonState
 
 #: How often the watchdog polls each known GPU's telemetry, in seconds.
@@ -193,6 +193,21 @@ class Watchdog:
         #: unavailable PM-safe measurement is stated honestly, once, instead
         #: of either being swallowed or repeated on every poll tick.
         self._guard_unknown_reason: dict[str, str | None] = {gpu: None for gpu in self._gpu_ids}
+        #: What the last VRAM measurement was built from, and whether it
+        #: covered the whole device, per GPU. Reported through
+        #: `guard_status()` so a client (and the UI) can see that a number
+        #: came from a source with a known blind spot instead of trusting a
+        #: bare integer. None until the guard has measured that GPU once.
+        self._guard_last_sources: dict[str, tuple[str, ...]] = {gpu: () for gpu in self._gpu_ids}
+        self._guard_last_complete: dict[str, bool | None] = {gpu: None for gpu in self._gpu_ids}
+        self._guard_last_reason: dict[str, str | None] = {gpu: None for gpu in self._gpu_ids}
+        #: The last partial-measurement report logged per GPU, rate-limited
+        #: exactly like `_guard_unknown_reason` above.
+        self._guard_partial_reason: dict[str, str | None] = {gpu: None for gpu in self._gpu_ids}
+        #: When the opt-in coverage confirm last ran per GPU, or None if it
+        #: never has. Only used when `EVICT_GUARD_CONFIRM_S` is configured;
+        #: with the default 0 the confirm never runs and this stays None.
+        self._guard_last_confirm_ts: dict[str, float | None] = {gpu: None for gpu in self._gpu_ids}
 
         #: Last value seen of each GPU's monotonic `runtime_suspended_time`
         #: counter (PM-safe, docs/SAFETY.md S2), or None until first looked
@@ -226,6 +241,13 @@ class Watchdog:
         reports `evaluated=False` with null measurements, rather than a
         fabricated reading. This method never reads hardware and never
         changes any enforcement state.
+
+        Each GPU also reports where its VRAM figure came from
+        (`vram_sources`), whether that measurement covered the whole device
+        (`vram_coverage_complete`) and the measurement's own words
+        (`vram_reason`), which state the residual blind spot: the PM-safe
+        fdinfo aggregate is a lower bound and cannot see a ROCm/KFD client at
+        all. A UI showing the number should show that with it.
         """
         gpus: dict[str, dict] = {}
         for gpu in self._gpu_ids:
@@ -234,10 +256,14 @@ class Watchdog:
                 "vram_used_bytes": self._guard_last_vram.get(gpu),
                 "gtt_total_bytes": self._guard_last_gtt.get(gpu),
                 "evaluated": bool(self._guard_evaluated.get(gpu, False)),
+                "vram_sources": list(self._guard_last_sources.get(gpu, ())),
+                "vram_coverage_complete": self._guard_last_complete.get(gpu),
+                "vram_reason": self._guard_last_reason.get(gpu),
             }
         return {
             "enabled": bool(self._guard.evict_guard),
             "margin": float(self._guard.evict_guard_margin),
+            "confirm_interval_s": int(self._guard.evict_guard_confirm_s),
             "gpus": gpus,
         }
 
@@ -724,6 +750,43 @@ class Watchdog:
         reason, an existing hold is kept, and no new hold is engaged. A
         measurement that is not honestly available is never treated as 0,
         which would look like a safe, idle card.
+
+        THE BLIND SPOT this guard knowingly has. The PM-safe source measures
+        a different, smaller quantity than the `mem_info_vram_used` the
+        thresholds were first calibrated against. It sums per-client
+        `drm-total-vram`, so it does not see device-wide allocations (scanout
+        and display buffers, kernel allocations, buffers whose owning client
+        has no live fd) and it does not see clients that allocate through
+        ROCm/KFD, which publish no `drm-` fields at all. That last one is
+        verified on the target machine and it covers exactly the AI workloads
+        this project is for. Measured side by side on that card while idle:
+        the fdinfo aggregate reported 831,488 bytes where
+        `mem_info_vram_used` reported 59,912,192 bytes.
+
+        The error is therefore always UNDER-measurement, which is the
+        direction that reintroduces the freeze. Three things answer it:
+
+        1. Every measurement is treated as a LOWER BOUND. A hold may be
+           engaged on an incomplete measurement (the truth is at least that
+           large, so engaging stays on the safe side) but a hold is NEVER
+           released on one: releasing on an under-measurement is the unsafe
+           direction, so the hold survives until a complete measurement says
+           it can go.
+        2. The coverage is reported, not hidden: `guard_status()` carries
+           the sources, the completeness flag and the measurement's own
+           reason, so a client can show that the number is a lower bound.
+        3. `EVICT_GUARD_CONFIRM_S` (opt-in, off by default) re-reads the
+           device-wide `mem_info_vram_used` at most once per interval, and
+           only on an already-awake card, restoring full coverage at the cost
+           of waking the card once per interval.
+
+        The thresholds themselves are unchanged at 0.90 engage / 0.72
+        release. Moving them cannot compensate for this: the missing amount
+        is not a bounded offset but an entire invisible client, so no margin
+        short of absurd would cover a 17.7 GiB model that reads as zero,
+        while a lower margin would hold the card awake more often for no
+        gain. Coverage is the fix, and that is what the confirm is for
+        (docs/SAFETY.md S7).
         """
         held = self._guard_held.get(gpu, False)
         # Observational only: record that the guard actually looked at this
@@ -763,6 +826,10 @@ class Watchdog:
         except Exception as exc:
             await self._handle_driver_reset(gpu, exc)
             return
+        measurement = await self._confirm_coverage(gpu, measurement)
+        self._guard_last_sources[gpu] = tuple(measurement.sources)
+        self._guard_last_complete[gpu] = bool(measurement.complete)
+        self._guard_last_reason[gpu] = measurement.reason
         if gtt_now is not None:
             gtt = gtt_now
             self._guard_last_gtt[gpu] = gtt_now
@@ -782,6 +849,8 @@ class Watchdog:
         vram = measurement.bytes
         self._guard_last_vram[gpu] = vram
         self._guard_unknown_reason[gpu] = None
+        if measurement.complete:
+            self._guard_partial_reason[gpu] = None
 
         decision = safety.evaluate_evict_guard(
             vram_used_bytes=vram,
@@ -800,6 +869,13 @@ class Watchdog:
             )
             return
 
+        if decision.released and not measurement.complete:
+            # The measurement is a lower bound, so it cannot justify dropping
+            # a hold: the true VRAM in use is at least this, and possibly a
+            # whole invisible ROCm/KFD client more. Keep holding and say so.
+            await self._report_guard_partial(gpu, measurement.reason, decision.reason)
+            return
+
         if decision.engaged:
             try:
                 await self._call_driver(self._driver.set_pm_hold, gpu, True)
@@ -807,7 +883,11 @@ class Watchdog:
                 await self._log("error", f"eviction guard: failed to hold {gpu} awake: {exc}")
                 return
             self._guard_held[gpu] = True
-            await self._log("warning", f"eviction guard: holding {gpu} awake; {decision.reason}")
+            coverage = "" if measurement.complete else " (on a lower-bound measurement)"
+            await self._log(
+                "warning",
+                f"eviction guard: holding {gpu} awake{coverage}; {decision.reason}",
+            )
         elif decision.released:
             try:
                 await self._call_driver(self._driver.set_pm_hold, gpu, False)
@@ -836,6 +916,72 @@ class Watchdog:
             return
         self._guard_unknown_reason[gpu] = report
         await self._log("warning", report)
+
+    async def _report_guard_partial(self, gpu: str, source_reason: str, decision_reason: str) -> None:
+        """Report a release that a partial measurement was not allowed to make.
+
+        A measurement whose coverage is incomplete is a lower bound on the
+        VRAM actually resident, so it may never be used to drop a hold: the
+        card would be allowed to suspend on a number that is known to be too
+        small, which is exactly the eviction hazard. The hold stays exactly as
+        it was, nothing is written, and the report is logged once per distinct
+        reason so a poll every second cannot flood the log.
+        """
+        report = (
+            f"eviction guard: keeping the hold on {gpu}; the measurement that would have "
+            f"released it is incomplete, so it is only a lower bound ({source_reason}); "
+            f"the value alone would have said: {decision_reason}"
+        )
+        if self._guard_partial_reason.get(gpu) == report:
+            return
+        self._guard_partial_reason[gpu] = report
+        await self._log("warning", report)
+
+    async def _confirm_coverage(self, gpu: str, measurement: VramInUseMeasurement):
+        """Optionally confirm a PM-safe measurement against the device-wide
+        `mem_info_vram_used`, at most once per `EVICT_GUARD_CONFIRM_S`.
+
+        OFF BY DEFAULT (`EVICT_GUARD_CONFIRM_S=0`): with no confirm
+        configured this returns the measurement untouched and the guard's
+        poll path stays entirely PM-safe, which is what lets the card reach
+        D3cold. Its real cost when enabled is stated plainly: the confirm
+        read takes a runtime-PM reference and re-arms the card's 5 s
+        autosuspend timer, so the card is woken (or kept awake) once per
+        interval. At the 60 s minimum that still leaves roughly 55 s of every
+        60 available to sleep, against 0 with the old once-a-second read.
+
+        It never wakes a sleeping card: the caller only reaches here after
+        `is_awake()`, and the driver re-checks and returns None on a
+        suspended card. A confirm that fails or is unsupported changes
+        nothing, and the measurement stays the lower bound it already was.
+        """
+        interval = int(self._guard.evict_guard_confirm_s)
+        if interval <= 0:
+            return measurement
+        now = self._time()
+        last = self._guard_last_confirm_ts.get(gpu)
+        if last is not None and (now - last) < interval:
+            return measurement
+        self._guard_last_confirm_ts[gpu] = now
+        try:
+            confirmed = await self._call_driver(self._driver.read_vram_in_use_confirm_bytes, gpu)
+        except Exception:
+            # A failed confirm is not a driver fault worth resetting over:
+            # the PM-safe measurement still stands, as a lower bound.
+            confirmed = None
+        if confirmed is None:
+            return measurement
+        # The device-wide figure includes everything the per-client sum
+        # misses, so it can only be larger; take the larger of the two rather
+        # than assuming, and the result covers the whole device.
+        best = confirmed if measurement.bytes is None else max(measurement.bytes, confirmed)
+        return VramInUseMeasurement(
+            best,
+            f"{best} bytes device-wide, confirmed against mem_info_vram_used every "
+            f"{interval}s (the PM-safe source said: {measurement.reason})",
+            sources=tuple(measurement.sources) + ("sysfs-mem_info_vram_used",),
+            complete=True,
+        )
 
     async def _handle_driver_reset(self, gpu: str, exc: Exception) -> None:
         if isinstance(exc, JsonRpcError) and exc.code == 1001:

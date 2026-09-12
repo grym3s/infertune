@@ -370,12 +370,32 @@ class MockDriver(BaseDriver):
 
         The mock has no sysfs or procfs, so this stands in for the Linux
         PM-safe procfs measurement (docs/SAFETY.md S7). It never returns an
-        unknown: the simulated card always knows its own VRAM.
+        unknown, and it is always complete: the simulated card knows all of
+        its own VRAM, so it has none of the real fdinfo source's blind spot
+        (which is a property of the kernel interface, not of the guard).
         """
         model = self._model(gpu)
         self._step(model)
         measured = int(model.vram_used_mb * 1024 * 1024)
-        return VramInUseMeasurement(measured, f"simulated VRAM in use on {gpu}")
+        return VramInUseMeasurement(
+            measured,
+            f"simulated VRAM in use on {gpu}",
+            sources=("mock-simulated",),
+            complete=True,
+        )
+
+    def read_vram_in_use_confirm_bytes(self, gpu: str) -> int | None:
+        """Device-wide VRAM in use, standing in for `mem_info_vram_used`.
+
+        The mock's PM-safe measurement already covers the whole simulated
+        device, so this returns the same number; it exists so the opt-in
+        confirm path can be exercised without real hardware. Like the real
+        one it is only ever called on an awake card, at most once per
+        confirm interval.
+        """
+        model = self._model(gpu)
+        self._step(model)
+        return int(model.vram_used_mb * 1024 * 1024)
 
     def read_gtt_total_bytes(self, gpu: str) -> int | None:
         """Simulated total GTT in bytes."""

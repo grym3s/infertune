@@ -437,6 +437,70 @@ def test_fdinfo_aggregation_reports_zero_when_only_another_device_is_open(tmp_pa
     assert result.bytes == 0, "another device's clients are not this card's resident VRAM"
 
 
+#: An fdinfo block shaped like a ROCm/KFD client's: a live DRM fd whose
+#: block carries no `drm-` fields at all. Verified on the target machine
+#: against the running llama-server holding the R9700.
+_ROCM_FDINFO_TEXT = "pos:\t0\nflags:\t02100002\nmnt_id:\t24\nino:\t1234\n"
+
+
+def test_fdinfo_aggregation_is_complete_only_when_the_scan_missed_nothing(tmp_path):
+    proc_root = tmp_path / "proc"
+    _add_proc_fd(proc_root, 100, 3, content=_fdinfo_text(client_id="7", total_kib=1000))
+
+    result = measure_vram_in_use_bytes(DISCRETE_PCI_ID, proc_root=proc_root)
+
+    assert result.bytes == 1000 * 1024
+    assert result.complete is True
+    assert result.sources == ("procfs-drm-fdinfo",)
+
+
+def test_fdinfo_aggregation_states_the_blind_spot_in_its_reason(tmp_path):
+    """Even a complete scan is only a lower bound on device-wide VRAM, and
+    the reason string (which the UI can show) has to say so."""
+    proc_root = tmp_path / "proc"
+    _add_proc_fd(proc_root, 100, 3, content=_fdinfo_text(client_id="7", total_kib=1000))
+
+    reason = measure_vram_in_use_bytes(DISCRETE_PCI_ID, proc_root=proc_root).reason
+
+    assert "lower bound" in reason
+    assert "ROCm/KFD" in reason
+    assert "scanout" in reason
+
+
+def test_fdinfo_aggregation_is_incomplete_when_a_rocm_client_is_present(tmp_path):
+    """A ROCm/KFD client holds a DRM fd but publishes no drm- fields, so it
+    cannot be attributed or counted. It must make the scan incomplete rather
+    than silently vanishing from the total."""
+    proc_root = tmp_path / "proc"
+    _add_proc_fd(proc_root, 100, 3, content=_fdinfo_text(client_id="7", total_kib=1000))
+    _add_proc_fd(proc_root, 200, 5, content=_ROCM_FDINFO_TEXT)
+
+    result = measure_vram_in_use_bytes(DISCRETE_PCI_ID, proc_root=proc_root)
+
+    assert result.bytes == 1000 * 1024, "what can be attributed is still reported"
+    assert result.complete is False
+    assert "ROCm/KFD" in result.reason
+
+
+def test_fdinfo_aggregation_is_unknown_when_only_a_rocm_client_is_open(tmp_path):
+    """With nothing but unattributable clients open, reporting 0 would be a
+    fabricated idle card: the answer is an honest unknown."""
+    proc_root = tmp_path / "proc"
+    _add_proc_fd(proc_root, 100, 3, content=_fdinfo_text(pci_id=IGPU_PCI_ID, client_id="1", total_kib=1))
+    _add_proc_fd(proc_root, 200, 5, content=_ROCM_FDINFO_TEXT)
+
+    result = measure_vram_in_use_bytes(DISCRETE_PCI_ID, proc_root=proc_root)
+
+    assert result.bytes is None
+    assert result.complete is False
+    assert "unknown" in result.reason
+
+
+def test_an_unknown_measurement_can_never_claim_completeness():
+    with pytest.raises(ValueError):
+        VramInUseMeasurement(None, "nothing was readable", complete=True)
+
+
 def test_parse_kib_rejects_garbage_and_negatives():
     assert parse_kib("4096 KiB") == 4096
     assert parse_kib("0 KiB") == 0
@@ -664,7 +728,9 @@ class _RecordingDriver:
         return record
 
 
-def _guard_watchdog(driver, tmp_path, gpu: str, clock, notifier, margin: float = 0.90):
+def _guard_watchdog(
+    driver, tmp_path, gpu: str, clock, notifier, margin: float = 0.90, confirm_s: int = 0
+):
     return Watchdog(
         driver,
         DaemonState(str(tmp_path / "state")),
@@ -672,7 +738,7 @@ def _guard_watchdog(driver, tmp_path, gpu: str, clock, notifier, margin: float =
         [gpu],
         poll_interval_s=0.01,
         time_fn=clock,
-        guard_config=_guard_config(margin=margin),
+        guard_config=_guard_config(margin=margin, confirm_s=confirm_s),
     )
 
 
@@ -808,6 +874,225 @@ async def test_linux_guard_hysteresis_is_driven_by_the_fdinfo_value(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_guard_never_releases_a_hold_on_an_incomplete_measurement(tmp_path):
+    """The PM-safe source under-measures (it cannot see a ROCm/KFD client),
+    so a measurement it knows to be incomplete is a lower bound. A lower
+    bound may not drop a hold: the card would be let go to sleep on a number
+    that is known to be too small, which is the freeze hazard itself."""
+    proc_root = tmp_path / "proc"
+    _add_proc_fd(proc_root, 100, 3, content=_fdinfo_text(client_id="7", total_kib=15_000_000))
+    fdinfo_path = proc_root / "100" / "fdinfo" / "3"
+    sysfs_root = build_fake_sysfs(tmp_path, discrete_suspended=False)
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False, proc_root=proc_root)
+    driver.list_gpus()
+
+    clock = _FakeClock()
+    notifier = _Notifier()
+    watchdog = _guard_watchdog(driver, tmp_path, DISCRETE_PCI_ID, clock, notifier)
+
+    await watchdog._check_evict_guard(DISCRETE_PCI_ID)
+    assert watchdog._guard_held[DISCRETE_PCI_ID] is True
+
+    # The counted client shrinks to nothing, but a ROCm/KFD client appears:
+    # its VRAM is invisible, so the low total is only a lower bound.
+    fdinfo_path.write_text(_fdinfo_text(client_id="7", total_kib=10))
+    _add_proc_fd(proc_root, 200, 5, content=_ROCM_FDINFO_TEXT)
+    await watchdog._check_evict_guard(DISCRETE_PCI_ID)
+
+    assert watchdog._guard_held[DISCRETE_PCI_ID] is True, "a lower bound must not release"
+    assert driver.get_state(DISCRETE_PCI_ID).runtime_pm.control == "on"
+    assert any("lower bound" in message for message in notifier.messages())
+
+    # The invisible client exits: now the scan is complete and may release.
+    shutil.rmtree(proc_root / "200")
+    await watchdog._check_evict_guard(DISCRETE_PCI_ID)
+
+    assert watchdog._guard_held[DISCRETE_PCI_ID] is False
+    assert driver.get_state(DISCRETE_PCI_ID).runtime_pm.control == "auto"
+
+
+@pytest.mark.asyncio
+async def test_guard_still_engages_on_an_incomplete_measurement(tmp_path):
+    """The asymmetry that makes the lower bound usable: engaging on one is
+    safe (the truth is at least this large), so an incomplete measurement
+    that is already over the threshold still takes the hold."""
+    proc_root = tmp_path / "proc"
+    _add_proc_fd(proc_root, 100, 3, content=_fdinfo_text(client_id="7", total_kib=15_000_000))
+    _add_proc_fd(proc_root, 200, 5, content=_ROCM_FDINFO_TEXT)
+    sysfs_root = build_fake_sysfs(tmp_path, discrete_suspended=False)
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False, proc_root=proc_root)
+    driver.list_gpus()
+
+    clock = _FakeClock()
+    notifier = _Notifier()
+    watchdog = _guard_watchdog(driver, tmp_path, DISCRETE_PCI_ID, clock, notifier)
+
+    await watchdog._check_evict_guard(DISCRETE_PCI_ID)
+
+    assert watchdog._guard_held[DISCRETE_PCI_ID] is True
+    assert driver.get_state(DISCRETE_PCI_ID).runtime_pm.control == "on"
+    assert any("lower-bound" in message for message in notifier.messages())
+
+
+@pytest.mark.asyncio
+async def test_guard_status_exposes_the_sources_and_the_coverage(tmp_path):
+    """An honest measurement says what it was built from and whether it
+    covered the whole device, so the UI can show the blind spot with it."""
+    proc_root = tmp_path / "proc"
+    _add_proc_fd(proc_root, 100, 3, content=_fdinfo_text(client_id="7", total_kib=1000))
+    sysfs_root = build_fake_sysfs(tmp_path, discrete_suspended=False)
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False, proc_root=proc_root)
+    driver.list_gpus()
+
+    clock = _FakeClock()
+    watchdog = _guard_watchdog(driver, tmp_path, DISCRETE_PCI_ID, clock, _Notifier())
+    await watchdog._check_evict_guard(DISCRETE_PCI_ID)
+
+    entry = watchdog.guard_status()["gpus"][DISCRETE_PCI_ID]
+    assert entry["vram_sources"] == ["procfs-drm-fdinfo"]
+    assert entry["vram_coverage_complete"] is True
+    assert "lower bound" in entry["vram_reason"]
+    assert "ROCm/KFD" in entry["vram_reason"]
+
+    # A ROCm/KFD client turns up: the coverage flag says partial.
+    _add_proc_fd(proc_root, 200, 5, content=_ROCM_FDINFO_TEXT)
+    await watchdog._check_evict_guard(DISCRETE_PCI_ID)
+    assert watchdog.guard_status()["gpus"][DISCRETE_PCI_ID]["vram_coverage_complete"] is False
+
+
+# ---------------------------------------------------------------------------
+# The opt-in, off-by-default coverage confirm
+# ---------------------------------------------------------------------------
+
+
+class _PartialVramDriver(MockDriver):
+    """A mock whose PM-safe measurement under-reports and knows it, the way
+    the real fdinfo source does when a ROCm/KFD client is resident."""
+
+    def measure_vram_in_use(self, gpu: str) -> VramInUseMeasurement:
+        return VramInUseMeasurement(
+            1024,
+            "one visible client; a ROCm/KFD client is open and cannot be counted",
+            sources=("procfs-drm-fdinfo",),
+            complete=False,
+        )
+
+
+@pytest.mark.asyncio
+async def test_the_confirm_is_off_by_default_and_never_reads_the_device(tmp_path):
+    """The default must keep the card able to sleep: with no confirm
+    configured the guard never touches mem_info_vram_used at all."""
+    clock = _FakeClock()
+    inner = MockDriver(num_gpus=1, now_fn=clock, seed=41)
+    gpu = inner.list_gpus()[0].id
+    inner.set_test_load_override(gpu, 60.0)
+    inner.set_test_vram_used_mb(gpu, 17.7 * 1024)
+    driver = _RecordingDriver(inner)
+    watchdog = _guard_watchdog(driver, tmp_path, gpu, clock, _Notifier())
+    assert watchdog._guard.evict_guard_confirm_s == 0
+
+    for _ in range(5):
+        clock.advance(60.0)
+        await watchdog._check_evict_guard(gpu)
+
+    assert "read_vram_in_use_confirm_bytes" not in driver.calls
+    assert set(driver.calls) <= _GUARD_POLL_ALLOWED, driver.calls
+
+
+@pytest.mark.asyncio
+async def test_the_confirm_runs_at_most_once_per_configured_interval(tmp_path):
+    clock = _FakeClock()
+    inner = MockDriver(num_gpus=1, now_fn=clock, seed=42)
+    gpu = inner.list_gpus()[0].id
+    inner.set_test_load_override(gpu, 60.0)
+    inner.set_test_vram_used_mb(gpu, 1.0 * 1024)
+    driver = _RecordingDriver(inner)
+    watchdog = _guard_watchdog(
+        driver, tmp_path, gpu, clock, _Notifier(), confirm_s=60
+    )
+
+    # Ten polls one second apart: one confirm, not ten.
+    for _ in range(10):
+        clock.advance(1.0)
+        await watchdog._check_evict_guard(gpu)
+    assert driver.calls.count("read_vram_in_use_confirm_bytes") == 1
+
+    # Past the interval: exactly one more.
+    clock.advance(61.0)
+    await watchdog._check_evict_guard(gpu)
+    assert driver.calls.count("read_vram_in_use_confirm_bytes") == 2
+
+
+@pytest.mark.asyncio
+async def test_the_confirm_restores_coverage_and_lets_the_guard_act(tmp_path):
+    """What the confirm buys: a partial lower bound that could never release
+    a hold becomes a complete, device-wide measurement that can."""
+    clock = _FakeClock()
+    driver = _PartialVramDriver(num_gpus=1, now_fn=clock, seed=43)
+    gpu = driver.list_gpus()[0].id
+    driver.set_test_load_override(gpu, 60.0)
+    driver.set_test_vram_used_mb(gpu, 1.0 * 1024)  # the device-wide truth
+
+    notifier = _Notifier()
+    watchdog = _guard_watchdog(driver, tmp_path, gpu, clock, notifier, confirm_s=60)
+    watchdog._guard_held[gpu] = True
+
+    # Without a confirm yet due, the partial measurement cannot release.
+    watchdog._guard_last_confirm_ts[gpu] = clock.t
+    clock.advance(1.0)
+    await watchdog._check_evict_guard(gpu)
+    assert watchdog._guard_held[gpu] is True
+    assert watchdog.guard_status()["gpus"][gpu]["vram_coverage_complete"] is False
+
+    # Once the interval is up the confirm runs and the hold can be dropped.
+    clock.advance(120.0)
+    await watchdog._check_evict_guard(gpu)
+    assert watchdog._guard_held[gpu] is False
+    entry = watchdog.guard_status()["gpus"][gpu]
+    assert entry["vram_coverage_complete"] is True
+    assert entry["vram_sources"] == ["procfs-drm-fdinfo", "sysfs-mem_info_vram_used"]
+    assert "mem_info_vram_used" in entry["vram_reason"]
+
+
+@pytest.mark.asyncio
+async def test_the_confirm_never_runs_on_a_suspended_card(tmp_path):
+    """The confirm is awake-only: it may cost the card its next sleep, but
+    it may never be the thing that wakes it (docs/SAFETY.md S2)."""
+    clock = _FakeClock()
+    inner = MockDriver(num_gpus=1, now_fn=clock, seed=44)
+    gpu = inner.list_gpus()[0].id
+    inner.set_test_load_override(gpu, 0.0)
+    for _ in range(50):
+        clock.advance(1.0)
+        inner.read_telemetry(gpu)
+    assert inner.is_awake(gpu) is False
+
+    driver = _RecordingDriver(inner)
+    watchdog = _guard_watchdog(driver, tmp_path, gpu, clock, _Notifier(), confirm_s=60)
+
+    for _ in range(3):
+        clock.advance(120.0)
+        await watchdog._check_evict_guard(gpu)
+
+    assert "read_vram_in_use_confirm_bytes" not in driver.calls
+    assert "measure_vram_in_use" not in driver.calls
+
+
+def test_linux_driver_confirm_reads_mem_info_vram_used_only_while_awake(tmp_path):
+    """The confirm is the one deliberately PM-referencing read the guard
+    owns: it reads mem_info_vram_used on an awake card and answers None
+    (never a fabricated 0) on a suspended one."""
+    driver, sysfs_root = _linux_driver(tmp_path)
+    device_dir = sysfs_root / "bus" / "pci" / "devices" / DISCRETE_PCI_ID
+    device_dir.joinpath("mem_info_vram_used").write_text(str(3 * GIB) + "\n")
+
+    assert driver.read_vram_in_use_confirm_bytes(DISCRETE_PCI_ID) == 3 * GIB
+
+    asleep, _ = _linux_driver(tmp_path / "asleep", suspended=True)
+    assert asleep.read_vram_in_use_confirm_bytes(DISCRETE_PCI_ID) is None
+
+
+@pytest.mark.asyncio
 async def test_guard_reports_unknown_and_never_engages_without_a_safe_source(tmp_path):
     """No PM-safe source (here: an unlistable /proc) means an honest unknown
     with a reason: no new hold, no exception, and any existing hold kept."""
@@ -898,6 +1183,28 @@ def test_validate_config_falls_back_and_reports_problems(raw):
     assert config.evict_guard_margin == safety.EVICT_GUARD_MARGIN_DEFAULT
 
 
+def test_validate_config_defaults_the_confirm_to_off():
+    """The coverage confirm reads mem_info_vram_used, which re-arms the
+    card's autosuspend timer, so it must be opt-in: the default is no
+    confirm at all, and the card keeps its measured ability to sleep."""
+    assert validate_daemon_config({}).evict_guard_confirm_s == 0
+
+
+def test_validate_config_accepts_a_confirm_at_or_above_the_minimum():
+    assert validate_daemon_config({"EVICT_GUARD_CONFIRM_S": "60"}).evict_guard_confirm_s == 60
+    assert validate_daemon_config({"EVICT_GUARD_CONFIRM_S": "300"}).evict_guard_confirm_s == 300
+    explicit_off = validate_daemon_config({"EVICT_GUARD_CONFIRM_S": "0"})
+    assert explicit_off.evict_guard_confirm_s == 0
+    assert explicit_off.problems == ()
+
+
+@pytest.mark.parametrize("raw", ["30", "-1", "abc", "60.0"])
+def test_validate_config_rejects_a_confirm_that_would_stop_the_card_sleeping(raw):
+    config = validate_daemon_config({"EVICT_GUARD_CONFIRM_S": raw})
+    assert config.problems
+    assert config.evict_guard_confirm_s == 0
+
+
 def test_load_daemon_config_from_file(tmp_path):
     path = tmp_path / "tunerd.conf"
     path.write_text("# config\nEVICT_GUARD=0\nEVICT_GUARD_MARGIN=0.95\n")
@@ -939,8 +1246,12 @@ class _Notifier:
         return [p.get("message", "") for m, p in self.events if m == "daemon_log"]
 
 
-def _guard_config(enabled: bool = True, margin: float = 0.90) -> DaemonConfig:
-    return DaemonConfig(evict_guard=enabled, evict_guard_margin=margin)
+def _guard_config(
+    enabled: bool = True, margin: float = 0.90, confirm_s: int = 0
+) -> DaemonConfig:
+    return DaemonConfig(
+        evict_guard=enabled, evict_guard_margin=margin, evict_guard_confirm_s=confirm_s
+    )
 
 
 async def _poll_until(predicate, clock, ticks: int = 30) -> bool:

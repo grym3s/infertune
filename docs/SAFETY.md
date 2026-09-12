@@ -112,16 +112,53 @@ VRAM than GTT could absorb inside the resume path.
   and normal runtime PM (`power/control=auto`) resumes unchanged. The gap
   between the two thresholds is deliberate hysteresis: it stops the guard
   flapping around a single line.
-- Both measurements (`mem_info_vram_used` and `mem_info_gtt_total`) are read
-  only while the card is awake, per S2. A suspended card is never measured:
-  an existing hold is kept using the last value seen while awake, and no new
-  hold is engaged.
+- VRAM in use is measured from a **PM-safe** source: on Linux the DRM fdinfo
+  blocks under `/proc/<pid>/fdinfo/<fd>` (`daemon/drivers/procfs_vram.py`),
+  which open no device and take no runtime-PM reference. The guard must never
+  read `mem_info_vram_used` on its poll path: that attribute re-arms the 5 s
+  autosuspend timer, and measured on this machine a once-a-second read pinned
+  the card in D0 for a whole 90 s window (0 ms asleep, fan 2044 RPM) where the
+  same window with the daemon stopped was ~100% asleep.
+- Total GTT (`mem_info_gtt_total`) is PM-referencing but static, so it is read
+  at most once per device, while awake, and cached from then on. A suspended
+  card is never measured at all: an existing hold is kept using the last value
+  seen while awake, and no new hold is engaged.
+- **The measurement is a lower bound, and the guard treats it as one.** The
+  fdinfo aggregate sums per-client `drm-total-vram`; `mem_info_vram_used` is
+  the device-wide allocation. They are different quantities and the fdinfo one
+  is always the smaller: it excludes scanout/display buffers, kernel
+  allocations, buffers whose owning client has no live fd, and (verified on
+  this machine) every client that allocates through ROCm/KFD, which publishes
+  no `drm-` fields at all. Measured side by side on the R9700 while idle:
+  fdinfo 831,488 bytes against `mem_info_vram_used` 59,912,192 bytes. So:
+  - A hold may be **engaged** on an incomplete measurement (the truth is at
+    least that large, so engaging errs safe), but a hold is **never released**
+    on one. Releasing on an under-measurement is the direction that recreates
+    the freeze.
+  - `VramInUseMeasurement` carries `sources` and `complete`, and
+    `Watchdog.guard_status()` reports them per GPU alongside the measurement's
+    own reason, which states the blind spot in words a UI can show.
+  - The thresholds stay 0.90 / 0.72. Moving them cannot fix a blind spot: the
+    missing amount is not a bounded offset but a whole invisible client (a
+    17.7 GiB model can read as zero), while a lower margin would hold the card
+    awake more often and buy nothing.
+- `EVICT_GUARD_CONFIRM_S` (default **0**, off) optionally re-reads the
+  device-wide `mem_info_vram_used` at most once per that many seconds
+  (minimum 60), only on a card already confirmed awake, and marks the result
+  complete. Its real cost: each confirm takes a runtime-PM reference and
+  re-arms the autosuspend timer, so the card is kept awake once per interval
+  (at 60 s it can still sleep roughly 55 s in every 60; the old poll left it
+  0). It never wakes a sleeping card. Recommended ON for a machine running
+  ROCm/KFD inference, where the PM-safe source is otherwise blind to the only
+  workload that matters; left OFF by default so the measured D3cold behaviour
+  is what an unconfigured install gets.
 - A missing measurement is `None`, never a fabricated 0, and a cannot-evaluate
   result never drops an existing hold.
 - The guard only ever writes `power/control`; it never touches fan, voltage or
   power cap, so it can never block or suppress the S1 thermal emergency
   response.
-- `EVICT_GUARD` (default 1, enabled) and `EVICT_GUARD_MARGIN` (default 0.90)
+- `EVICT_GUARD` (default 1, enabled), `EVICT_GUARD_MARGIN` (default 0.90) and
+  `EVICT_GUARD_CONFIRM_S` (default 0, off; 0 or >= 60)
   are read from the daemon's KEY=VALUE config file
   (`daemon/config.py`, default `/etc/tunerd/tunerd.conf`); an invalid value
   falls back to its documented default and is logged, never silently applied.
