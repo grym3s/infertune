@@ -12,6 +12,8 @@ below: a 17.7 GiB model resident against a 15.5 GiB (16.6 GB) GTT.
 from __future__ import annotations
 
 import asyncio
+import pathlib
+import shutil
 
 import pytest
 
@@ -21,8 +23,10 @@ from daemon.config import (
     parse_config_text,
     validate_daemon_config,
 )
+from daemon.drivers.base import BaseDriver, VramInUseMeasurement
 from daemon.drivers.linux_sysfs import LinuxSysfsDriver
 from daemon.drivers.mock_driver import DEFAULT_GTT_TOTAL_BYTES, MockDriver
+from daemon.drivers.procfs_vram import measure_vram_in_use_bytes, parse_kib
 from daemon.state import DaemonState
 from daemon.watchdog import Watchdog
 from shared import safety
@@ -282,8 +286,163 @@ def test_evaluate_rejects_an_invalid_margin():
 
 
 # ---------------------------------------------------------------------------
-# Driver measurements against the fake sysfs tree
+# Driver measurements: PM-safe procfs fdinfo + cached static total GTT
 # ---------------------------------------------------------------------------
+
+
+def _fdinfo_text(
+    pci_id: str = DISCRETE_PCI_ID,
+    client_id: str = "7",
+    total_kib: int | None = None,
+    memory_kib: int | None = None,
+) -> str:
+    """One synthetic DRM fdinfo block, shaped like the real kernel's."""
+    lines = [
+        "pos:\t0",
+        "flags:\t02100002",
+        "mnt_id:\t24",
+        "ino:\t1234",
+        "drm-driver:\tamdgpu",
+        f"drm-pdev:\t{pci_id}",
+        f"drm-client-id:\t{client_id}",
+    ]
+    if memory_kib is not None:
+        lines.append(f"drm-memory-vram:\t{memory_kib} KiB")
+    if total_kib is not None:
+        lines.append(f"drm-total-vram:\t{total_kib} KiB")
+    return "\n".join(lines) + "\n"
+
+
+def _add_proc_fd(
+    proc_root,
+    pid: int,
+    fd: int,
+    *,
+    target: str = "/dev/dri/renderD128",
+    content: str | None = None,
+):
+    """Add one (pid, fd) to a synthetic /proc tree.
+
+    The fd symlink is created even when no fdinfo block is written, which is
+    how a mid-scan closed fd or an unreadable block shows up in practice.
+    """
+    fd_dir = pathlib.Path(proc_root) / str(pid) / "fd"
+    fd_dir.mkdir(parents=True, exist_ok=True)
+    link = fd_dir / str(fd)
+    if link.is_symlink():
+        link.unlink()
+    link.symlink_to(target)
+    if content is not None:
+        fdinfo_dir = pathlib.Path(proc_root) / str(pid) / "fdinfo"
+        fdinfo_dir.mkdir(parents=True, exist_ok=True)
+        (fdinfo_dir / str(fd)).write_text(content)
+    return link
+
+
+def test_fdinfo_aggregation_sums_unique_clients_across_processes(tmp_path):
+    """Multiple processes, multiple fds: each DRM client is counted once."""
+    proc_root = tmp_path / "proc"
+    # One client with two fds (render node + card node), larger value wins.
+    _add_proc_fd(proc_root, 100, 3, content=_fdinfo_text(client_id="7", total_kib=1000))
+    _add_proc_fd(proc_root, 100, 4, content=_fdinfo_text(client_id="7", total_kib=1200))
+    # A second client in another process, carrying only drm-memory-vram.
+    _add_proc_fd(proc_root, 200, 9, content=_fdinfo_text(client_id="8", memory_kib=500))
+
+    result = measure_vram_in_use_bytes(DISCRETE_PCI_ID, proc_root=proc_root)
+
+    assert result.bytes == (1200 + 500) * 1024
+    assert result.reason
+
+
+def test_fdinfo_aggregation_ignores_other_devices_and_non_drm_fds(tmp_path):
+    proc_root = tmp_path / "proc"
+    # Another GPU of the same machine (the iGPU) and a non-DRM fd: neither
+    # may contribute to the discrete card's total.
+    _add_proc_fd(proc_root, 100, 3, content=_fdinfo_text(pci_id=IGPU_PCI_ID, client_id="1", total_kib=9999))
+    _add_proc_fd(proc_root, 101, 4, target="/tmp/not-a-gpu", content="not drm at all\n")
+    _add_proc_fd(proc_root, 102, 5, content=_fdinfo_text(client_id="2", total_kib=10))
+
+    result = measure_vram_in_use_bytes(DISCRETE_PCI_ID, proc_root=proc_root)
+
+    assert result.bytes == 10 * 1024, "the iGPU client must not be counted"
+
+
+def test_fdinfo_aggregation_reports_a_missing_field_as_unknown_not_zero(tmp_path):
+    proc_root = tmp_path / "proc"
+    _add_proc_fd(proc_root, 100, 3, content=_fdinfo_text(client_id="7"))
+
+    result = measure_vram_in_use_bytes(DISCRETE_PCI_ID, proc_root=proc_root)
+
+    assert result.bytes is None, "a client with no VRAM field is unknown, never 0"
+    assert "unknown" in result.reason
+    assert "7" not in result.reason  # a client id is not a measurement
+
+
+def test_fdinfo_aggregation_notes_an_unreadable_block_but_keeps_the_rest(tmp_path):
+    proc_root = tmp_path / "proc"
+    # fd 3 exists as a DRM fd but its fdinfo block is gone (closed mid-scan).
+    _add_proc_fd(proc_root, 100, 3, content=None)
+    _add_proc_fd(proc_root, 100, 4, content=_fdinfo_text(client_id="7", total_kib=42))
+
+    result = measure_vram_in_use_bytes(DISCRETE_PCI_ID, proc_root=proc_root)
+
+    assert result.bytes == 42 * 1024
+    assert "unreadable" in result.reason
+
+
+def test_fdinfo_aggregation_is_unknown_when_no_block_could_be_read(tmp_path):
+    proc_root = tmp_path / "proc"
+    _add_proc_fd(proc_root, 100, 3, content=None)
+
+    result = measure_vram_in_use_bytes(DISCRETE_PCI_ID, proc_root=proc_root)
+
+    assert result.bytes is None
+    assert "could not be read" in result.reason
+
+
+def test_fdinfo_aggregation_is_unknown_without_a_drm_pdev_field(tmp_path):
+    proc_root = tmp_path / "proc"
+    _add_proc_fd(proc_root, 100, 3, content="drm-client-id:\t7\ndrm-total-vram:\t10 KiB\n")
+
+    result = measure_vram_in_use_bytes(DISCRETE_PCI_ID, proc_root=proc_root)
+
+    assert result.bytes is None, "clients cannot be attributed to a device, so this is unknown"
+    assert "drm-pdev" in result.reason
+
+
+def test_fdinfo_aggregation_is_unknown_when_proc_is_unreadable(tmp_path):
+    result = measure_vram_in_use_bytes(DISCRETE_PCI_ID, proc_root=tmp_path / "no-such-proc")
+
+    assert result.bytes is None
+    assert "could not be listed" in result.reason
+
+
+def test_fdinfo_aggregation_reports_zero_when_a_complete_scan_finds_no_client(tmp_path):
+    proc_root = tmp_path / "proc"
+    (proc_root / "100" / "fd").mkdir(parents=True)  # a process with no fds open
+    (proc_root / "self").mkdir()  # non-numeric entry, must be skipped
+
+    result = measure_vram_in_use_bytes(DISCRETE_PCI_ID, proc_root=proc_root)
+
+    assert result.bytes == 0
+    assert result.reason
+
+
+def test_fdinfo_aggregation_reports_zero_when_only_another_device_is_open(tmp_path):
+    proc_root = tmp_path / "proc"
+    _add_proc_fd(proc_root, 100, 3, content=_fdinfo_text(pci_id=IGPU_PCI_ID, client_id="1", total_kib=9999))
+
+    result = measure_vram_in_use_bytes(DISCRETE_PCI_ID, proc_root=proc_root)
+
+    assert result.bytes == 0, "another device's clients are not this card's resident VRAM"
+
+
+def test_parse_kib_rejects_garbage_and_negatives():
+    assert parse_kib("4096 KiB") == 4096
+    assert parse_kib("0 KiB") == 0
+    assert parse_kib("") is None
+    assert parse_kib("not-a-number KiB") is None
+    assert parse_kib("-1 KiB") is None
 
 
 def _tracking_driver(tmp_path, suspended=False):
@@ -293,36 +452,109 @@ def _tracking_driver(tmp_path, suspended=False):
     return driver, sysfs_root
 
 
-def test_linux_driver_reports_the_measurements_when_present(tmp_path):
-    driver, sysfs_root = _tracking_driver(tmp_path)
+def _linux_driver(tmp_path, proc_root=None, suspended=False):
+    sysfs_root = build_fake_sysfs(tmp_path, discrete_suspended=suspended)
+    if proc_root is None:
+        proc_root = tmp_path / "proc"
+    pathlib.Path(proc_root).mkdir(parents=True, exist_ok=True)
+    driver = LinuxSysfsDriver(
+        sysfs_root=sysfs_root,
+        require_root=False,
+        proc_root=proc_root,
+    )
+    driver.list_gpus()
+    return driver, sysfs_root
+
+
+def test_linux_driver_measures_vram_from_procfs_not_sysfs(tmp_path):
+    proc_root = tmp_path / "proc"
+    _add_proc_fd(proc_root, 100, 3, content=_fdinfo_text(client_id="7", total_kib=2000))
+    driver, sysfs_root = _linux_driver(tmp_path, proc_root=proc_root)
+    device_dir = sysfs_root / "bus" / "pci" / "devices" / DISCRETE_PCI_ID
+
+    # The fake card's mem_info_vram_used says 2 GiB; the PM-safe measurement
+    # must report the fdinfo total instead, and must not read that attribute.
+    assert (device_dir / "mem_info_vram_used").exists()
+    log: list = []
+    AccessTrackingPath.install(log, sysfs_root)
+    try:
+        measurement = driver.measure_vram_in_use(DISCRETE_PCI_ID)
+    finally:
+        AccessTrackingPath.uninstall()
+
+    assert measurement.bytes == 2000 * 1024
+    assert measurement.reason
+    reads = {path for kind, path in log if kind == "read"}
+    assert not any("mem_info" in path for path in reads), reads
+
+
+def test_linux_driver_reports_the_gtt_total_when_present(tmp_path):
+    driver, sysfs_root = _linux_driver(tmp_path)
     device_dir = sysfs_root / "bus" / "pci" / "devices" / DISCRETE_PCI_ID
     gtt_bytes = 16_600_000_000
     (device_dir / "mem_info_gtt_total").write_text(str(gtt_bytes) + "\n")
 
     assert driver.read_gtt_total_bytes(DISCRETE_PCI_ID) == gtt_bytes
-    # The fake discrete card reports 2 GiB in mem_info_vram_used.
-    assert driver.read_vram_in_use_bytes(DISCRETE_PCI_ID) == 2 * GIB
+
+
+def test_linux_driver_caches_the_static_gtt_total_after_one_read(tmp_path):
+    """Total GTT cannot change while the machine is up, so it is read once."""
+    driver, sysfs_root = _linux_driver(tmp_path)
+    device_dir = sysfs_root / "bus" / "pci" / "devices" / DISCRETE_PCI_ID
+    gtt_bytes = 16_600_000_000
+    (device_dir / "mem_info_gtt_total").write_text(str(gtt_bytes) + "\n")
+
+    reads: list[str] = []
+    real_read = driver._mem_info_bytes
+
+    def counting_read(handle, attribute):
+        reads.append(attribute)
+        return real_read(handle, attribute)
+
+    driver._mem_info_bytes = counting_read  # type: ignore[assignment]
+
+    observed = [driver.read_gtt_total_bytes(DISCRETE_PCI_ID) for _ in range(5)]
+
+    assert observed == [gtt_bytes] * 5
+    assert reads == ["mem_info_gtt_total"], f"expected exactly one attribute read, got {reads}"
+
+
+def test_linux_driver_retries_an_invalid_gtt_total_instead_of_caching_it(tmp_path):
+    driver, sysfs_root = _linux_driver(tmp_path)
+    device_dir = sysfs_root / "bus" / "pci" / "devices" / DISCRETE_PCI_ID
+    path = device_dir / "mem_info_gtt_total"
+
+    path.write_text("0\n")
+    assert driver.read_gtt_total_bytes(DISCRETE_PCI_ID) is None
+    path.write_text("not a number\n")
+    assert driver.read_gtt_total_bytes(DISCRETE_PCI_ID) is None
+    path.write_text("16600000000\n")
+    assert driver.read_gtt_total_bytes(DISCRETE_PCI_ID) == 16_600_000_000
 
 
 def test_linux_driver_reports_none_not_zero_when_measurements_absent(tmp_path):
-    driver, sysfs_root = _tracking_driver(tmp_path)
+    driver, sysfs_root = _linux_driver(tmp_path)
     device_dir = sysfs_root / "bus" / "pci" / "devices" / DISCRETE_PCI_ID
-    # A card that exposes neither attribute must answer None (never a
+    # A card that exposes no mem_info_gtt_total must answer None (never a
     # fabricated 0, which would look like a safe idle card).
-    for name in ("mem_info_gtt_total", "mem_info_vram_used"):
-        path = device_dir / name
-        if path.exists():
-            path.unlink()
+    path = device_dir / "mem_info_gtt_total"
+    if path.exists():
+        path.unlink()
 
     assert driver.read_gtt_total_bytes(DISCRETE_PCI_ID) is None
-    assert driver.read_vram_in_use_bytes(DISCRETE_PCI_ID) is None
-
     # The iGPU in the fake tree has no mem_info_gtt_total at all.
     assert driver.read_gtt_total_bytes(IGPU_PCI_ID) is None
 
+    # An empty proc tree is measured, and honestly reports nothing resident.
+    measurement = driver.measure_vram_in_use(DISCRETE_PCI_ID)
+    assert measurement.bytes == 0
+    assert measurement.reason
 
-def test_linux_driver_does_not_read_measurements_while_suspended(tmp_path):
-    driver, sysfs_root = _tracking_driver(tmp_path, suspended=True)
+
+def test_linux_driver_reads_no_sysfs_measurement_while_suspended(tmp_path):
+    proc_root = tmp_path / "proc"
+    proc_root.mkdir()
+    driver, sysfs_root = _linux_driver(tmp_path, proc_root=proc_root, suspended=True)
 
     log: list = []
     AccessTrackingPath.install(log, sysfs_root)
@@ -330,12 +562,14 @@ def test_linux_driver_does_not_read_measurements_while_suspended(tmp_path):
         handle = driver._handles[DISCRETE_PCI_ID]
         handle.device_dir = AccessTrackingPath(str(handle.device_dir))
         gtt = driver.read_gtt_total_bytes(DISCRETE_PCI_ID)
-        vram = driver.read_vram_in_use_bytes(DISCRETE_PCI_ID)
+        vram = driver.measure_vram_in_use(DISCRETE_PCI_ID)
     finally:
         AccessTrackingPath.uninstall()
 
+    # A suspended card's PM-referencing attributes are never read, so the
+    # static GTT stays unknown until the card is next awake.
     assert gtt is None
-    assert vram is None
+    assert vram.bytes == 0 and vram.reason
     reads = {path for kind, path in log if kind == "read"}
     assert not any("mem_info" in path for path in reads), reads
     pm_safe = {
@@ -364,11 +598,255 @@ def test_mock_driver_reports_plausible_measurements(tmp_path):
     gpu = driver.list_gpus()[0].id
 
     assert driver.read_gtt_total_bytes(gpu) == DEFAULT_GTT_TOTAL_BYTES
-    vram = driver.read_vram_in_use_bytes(gpu)
-    assert vram is not None and vram > 0
+    measurement = driver.measure_vram_in_use(gpu)
+    assert measurement.bytes is not None and measurement.bytes > 0
+    assert measurement.reason
 
     driver.set_test_vram_used_mb(gpu, 17.7 * 1024)
-    assert driver.read_vram_in_use_bytes(gpu) == int((17.7 * 1024) * 1024 * 1024)
+    assert driver.measure_vram_in_use(gpu).bytes == int((17.7 * 1024) * 1024 * 1024)
+
+
+def test_base_driver_without_a_pm_safe_source_reports_unknown_with_a_reason():
+    """A backend with no PM-safe VRAM measurement (e.g. ADLX) must say so
+    rather than invent a value: unknown plus a reason, never 0."""
+
+    class _NoMeasurementDriver(MockDriver):
+        pass
+
+    driver = _NoMeasurementDriver(num_gpus=1, seed=6)
+    gpu = driver.list_gpus()[0].id
+    measurement = BaseDriver.measure_vram_in_use(driver, gpu)
+
+    assert measurement.bytes is None
+    assert "PM-safe" in measurement.reason and gpu in measurement.reason
+
+
+# ---------------------------------------------------------------------------
+# The guard's poll path must stay off every PM-referencing source
+# ---------------------------------------------------------------------------
+
+
+_PM_REFERENCING_METHODS = (
+    "read_telemetry",
+    "get_state",
+    "get_limits",
+    "read_vram_in_use_bytes",
+    "read_mem_info",
+    "read_hwmon",
+)
+
+#: Every driver method the guard's poll path is allowed to call: two
+#: PM-safe reads, the cached static total GTT, and the single hold write.
+_GUARD_POLL_ALLOWED = {
+    "is_awake",
+    "measure_vram_in_use",
+    "read_gtt_total_bytes",
+    "set_pm_hold",
+}
+
+
+class _RecordingDriver:
+    """Wrap a driver and record every method the watchdog calls on it."""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.calls: list[str] = []
+
+    def __getattr__(self, name: str):
+        attribute = getattr(self._inner, name)
+        if not callable(attribute):
+            return attribute
+
+        def record(*args, **kwargs):
+            self.calls.append(name)
+            return attribute(*args, **kwargs)
+
+        return record
+
+
+def _guard_watchdog(driver, tmp_path, gpu: str, clock, notifier, margin: float = 0.90):
+    return Watchdog(
+        driver,
+        DaemonState(str(tmp_path / "state")),
+        notifier,
+        [gpu],
+        poll_interval_s=0.01,
+        time_fn=clock,
+        guard_config=_guard_config(margin=margin),
+    )
+
+
+@pytest.mark.asyncio
+async def test_guard_poll_path_calls_no_pm_referencing_driver_method(tmp_path):
+    """The regression test for the pin: the guard's poll path must use the
+    PM-safe VRAM measurement and the cached GTT only, and must never reach
+    for a method that reads sensors or `mem_info_*` (docs/SAFETY.md S2/S7)."""
+    clock = _FakeClock()
+    inner = MockDriver(num_gpus=1, now_fn=clock, seed=31)
+    gpu = inner.list_gpus()[0].id
+    inner.set_test_load_override(gpu, 60.0)  # keep the card active
+    inner.set_test_vram_used_mb(gpu, 17.7 * 1024)
+    driver = _RecordingDriver(inner)
+    notifier = _Notifier()
+    watchdog = _guard_watchdog(driver, tmp_path, gpu, clock, notifier)
+
+    for _ in range(5):
+        clock.advance(1.0)
+        await watchdog._check_evict_guard(gpu)
+
+    assert inner._model(gpu).pm_hold is True, "the fdinfo-driven value must engage the hold"
+    assert set(driver.calls) <= _GUARD_POLL_ALLOWED, driver.calls
+    assert driver.calls.count("is_awake") == 5
+    assert driver.calls.count("measure_vram_in_use") == 5
+    assert driver.calls.count("set_pm_hold") == 1
+    forbidden = [name for name in driver.calls if name in _PM_REFERENCING_METHODS]
+    assert not forbidden, f"the guard polled a PM-referencing source: {forbidden}"
+    assert not [name for name in driver.calls if "mem_info" in name or "hwmon" in name]
+    assert not [name for name in driver.calls if "pp_od" in name or "gpu_busy" in name]
+
+
+@pytest.mark.asyncio
+async def test_linux_guard_poll_reads_no_mem_info_hwmon_pp_or_busy_sysfs(tmp_path):
+    """End to end on the fake sysfs tree: many guard polls may read the
+    PM-safe files, and the static GTT exactly once, and nothing else."""
+    proc_root = tmp_path / "proc"
+    # 15,000,000 KiB is comfortably above 90 percent of the fake card's GTT.
+    _add_proc_fd(proc_root, 100, 3, content=_fdinfo_text(client_id="7", total_kib=15_000_000))
+    sysfs_root = build_fake_sysfs(tmp_path, discrete_suspended=False)
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False, proc_root=proc_root)
+    driver.list_gpus()
+
+    clock = _FakeClock()
+    notifier = _Notifier()
+    watchdog = _guard_watchdog(driver, tmp_path, DISCRETE_PCI_ID, clock, notifier)
+
+    log: list = []
+    AccessTrackingPath.install(log, sysfs_root)
+    try:
+        handle = driver._handles[DISCRETE_PCI_ID]
+        handle.device_dir = AccessTrackingPath(str(handle.device_dir))
+        for _ in range(5):
+            clock.advance(1.0)
+            await watchdog._check_evict_guard(DISCRETE_PCI_ID)
+    finally:
+        AccessTrackingPath.uninstall()
+
+    reads = [path for kind, path in log if kind == "read"]
+    # The only PM-referencing file touched at all is the static GTT, and
+    # exactly once: every later poll is served from the cache.
+    gtt_path = f"bus/pci/devices/{DISCRETE_PCI_ID}/mem_info_gtt_total"
+    offending = [
+        path
+        for path in reads
+        if ("mem_info" in path or "hwmon" in path or "pp_od" in path or "gpu_busy" in path)
+        and path != gtt_path
+    ]
+    assert offending == [], f"PM-referencing sysfs reads on the poll path: {offending}"
+    assert reads.count(gtt_path) == 1, f"the static GTT must be read once, got: {reads}"
+    assert not [p for p in reads if "mem_info_vram_used" in p], reads
+    assert driver._gtt_total_cache, "the static GTT must be cached after the first read"
+    assert watchdog._guard_held[DISCRETE_PCI_ID] is True
+    assert any("holding" in message for message in notifier.messages())
+
+
+@pytest.mark.asyncio
+async def test_guard_releases_a_held_card_when_the_client_exits(tmp_path):
+    """A hold must not outlive the client that caused it: once the process
+    holding the large model is gone, the fdinfo scan reports a complete zero
+    and the hold is dropped (otherwise the card would stay pinned awake)."""
+    proc_root = tmp_path / "proc"
+    _add_proc_fd(proc_root, 100, 3, content=_fdinfo_text(client_id="7", total_kib=15_000_000))
+    sysfs_root = build_fake_sysfs(tmp_path, discrete_suspended=False)
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False, proc_root=proc_root)
+    driver.list_gpus()
+
+    clock = _FakeClock()
+    notifier = _Notifier()
+    watchdog = _guard_watchdog(driver, tmp_path, DISCRETE_PCI_ID, clock, notifier)
+
+    await watchdog._check_evict_guard(DISCRETE_PCI_ID)
+    assert watchdog._guard_held[DISCRETE_PCI_ID] is True
+    assert driver.get_state(DISCRETE_PCI_ID).runtime_pm.control == "on"
+
+    shutil.rmtree(proc_root / "100")  # the model's process exits
+
+    await watchdog._check_evict_guard(DISCRETE_PCI_ID)
+    assert watchdog._guard_held[DISCRETE_PCI_ID] is False
+    assert driver.get_state(DISCRETE_PCI_ID).runtime_pm.control == "auto"
+
+
+@pytest.mark.asyncio
+async def test_linux_guard_hysteresis_is_driven_by_the_fdinfo_value(tmp_path):
+    """Hold above the margin, keep it through the hysteresis band, release
+    below the release threshold, all driven by the fdinfo measurement."""
+    proc_root = tmp_path / "proc"
+    _add_proc_fd(proc_root, 100, 3, content=_fdinfo_text(client_id="7", total_kib=15_000_000))
+    fdinfo_path = proc_root / "100" / "fdinfo" / "3"
+    sysfs_root = build_fake_sysfs(tmp_path, discrete_suspended=False)
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False, proc_root=proc_root)
+    driver.list_gpus()
+
+    clock = _FakeClock()
+    notifier = _Notifier()
+    watchdog = _guard_watchdog(driver, tmp_path, DISCRETE_PCI_ID, clock, notifier)
+
+    # Engage: 15,000,000 KiB is above 90 percent of the fake card's GTT.
+    await watchdog._check_evict_guard(DISCRETE_PCI_ID)
+    assert watchdog._guard_held[DISCRETE_PCI_ID] is True
+
+    # Inside the hysteresis band (above release, below engage): keep holding.
+    release_kib = int(HAZARD_GTT_BYTES * 0.90 * 0.80 / 1024)
+    fdinfo_path.write_text(_fdinfo_text(client_id="7", total_kib=release_kib + 1000))
+    await watchdog._check_evict_guard(DISCRETE_PCI_ID)
+    assert watchdog._guard_held[DISCRETE_PCI_ID] is True, "a hold must survive the band"
+
+    # At or below the release threshold: drop the hold.
+    fdinfo_path.write_text(_fdinfo_text(client_id="7", total_kib=release_kib - 1))
+    await watchdog._check_evict_guard(DISCRETE_PCI_ID)
+    assert watchdog._guard_held[DISCRETE_PCI_ID] is False
+    assert any("released the hold" in message for message in notifier.messages())
+
+
+@pytest.mark.asyncio
+async def test_guard_reports_unknown_and_never_engages_without_a_safe_source(tmp_path):
+    """No PM-safe source (here: an unlistable /proc) means an honest unknown
+    with a reason: no new hold, no exception, and any existing hold kept."""
+    sysfs_root = build_fake_sysfs(tmp_path, discrete_suspended=False)
+    device_dir = sysfs_root / "bus" / "pci" / "devices" / DISCRETE_PCI_ID
+    (device_dir / "mem_info_gtt_total").write_text("16600000000\n")
+
+    class _UnavailableVramDriver(LinuxSysfsDriver):
+        def measure_vram_in_use(self, gpu):
+            return VramInUseMeasurement(None, "the process table is not readable here")
+
+    driver = _UnavailableVramDriver(
+        sysfs_root=sysfs_root, require_root=False, proc_root=tmp_path / "no-such-proc"
+    )
+    driver.list_gpus()
+
+    clock = _FakeClock()
+    notifier = _Notifier()
+    watchdog = _guard_watchdog(driver, tmp_path, DISCRETE_PCI_ID, clock, notifier)
+    # A stale high reading from an earlier, honest measurement must not be
+    # reused to engage a fresh hold while the source is unavailable.
+    watchdog._guard_last_vram[DISCRETE_PCI_ID] = HAZARD_VRAM_BYTES
+    watchdog._guard_last_gtt[DISCRETE_PCI_ID] = HAZARD_GTT_BYTES
+
+    await watchdog._check_evict_guard(DISCRETE_PCI_ID)
+    await watchdog._check_evict_guard(DISCRETE_PCI_ID)
+
+    assert watchdog._guard_held[DISCRETE_PCI_ID] is False
+    assert driver.get_state(DISCRETE_PCI_ID).runtime_pm.control == "auto"
+    unknown_logs = [m for m in notifier.messages() if "unknown" in m]
+    assert len(unknown_logs) == 1, f"one report per distinct reason, not one per poll: {unknown_logs}"
+    assert "process table is not readable" in unknown_logs[0]
+    assert "no new hold" in unknown_logs[0]
+
+    # A hold taken before the source went away is kept, never silently dropped.
+    watchdog._guard_held[DISCRETE_PCI_ID] = True
+    watchdog._guard_unknown_reason[DISCRETE_PCI_ID] = None
+    await watchdog._check_evict_guard(DISCRETE_PCI_ID)
+    assert watchdog._guard_held[DISCRETE_PCI_ID] is True
 
 
 # ---------------------------------------------------------------------------
@@ -589,7 +1067,7 @@ async def test_watchdog_does_not_measure_or_engage_while_suspended(tmp_path):
     # the card is asleep (mem_info_* reads are forbidden by S2).
     driver.set_test_vram_used_mb(gpu, 17.7 * 1024)
     reads = {"vram": 0, "gtt": 0}
-    real_vram = driver.read_vram_in_use_bytes
+    real_vram = driver.measure_vram_in_use
     real_gtt = driver.read_gtt_total_bytes
 
     def counting_vram(g):
@@ -600,7 +1078,7 @@ async def test_watchdog_does_not_measure_or_engage_while_suspended(tmp_path):
         reads["gtt"] += 1
         return real_gtt(g)
 
-    driver.read_vram_in_use_bytes = counting_vram  # type: ignore[assignment]
+    driver.measure_vram_in_use = counting_vram  # type: ignore[assignment]
     driver.read_gtt_total_bytes = counting_gtt  # type: ignore[assignment]
 
     state = DaemonState(str(tmp_path / "state"))

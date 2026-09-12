@@ -35,7 +35,7 @@ from shared.protocol import (
 )
 from shared import safety
 
-from .base import BaseDriver
+from .base import BaseDriver, VramInUseMeasurement
 
 #: Simulated ambient temperature, degrees C (docs/SAFETY.md S6).
 AMBIENT_C = 28.0
@@ -365,11 +365,17 @@ class MockDriver(BaseDriver):
     def list_gpus(self) -> list[GpuInfo]:
         return [m.info for m in self._models.values()]
 
-    def read_vram_in_use_bytes(self, gpu: str) -> int | None:
-        """VRAM in use in bytes, from the same stepped model telemetry uses."""
+    def measure_vram_in_use(self, gpu: str) -> VramInUseMeasurement:
+        """VRAM in use in bytes, from the same stepped model telemetry uses.
+
+        The mock has no sysfs or procfs, so this stands in for the Linux
+        PM-safe procfs measurement (docs/SAFETY.md S7). It never returns an
+        unknown: the simulated card always knows its own VRAM.
+        """
         model = self._model(gpu)
         self._step(model)
-        return int(model.vram_used_mb * 1024 * 1024)
+        measured = int(model.vram_used_mb * 1024 * 1024)
+        return VramInUseMeasurement(measured, f"simulated VRAM in use on {gpu}")
 
     def read_gtt_total_bytes(self, gpu: str) -> int | None:
         """Simulated total GTT in bytes."""

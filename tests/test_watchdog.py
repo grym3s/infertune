@@ -560,7 +560,7 @@ async def test_wake_check_reads_no_sensors(tmp_path):
     sensor_reads = _count_calls(driver, "read_telemetry")
     state_reads = _count_calls(driver, "get_state")
     limits_reads = _count_calls(driver, "get_limits")
-    vram_reads = _count_calls(driver, "read_vram_in_use_bytes")
+    vram_reads = _count_calls(driver, "measure_vram_in_use")
 
     await watchdog._check_wake(gpu)
     await watchdog._check_wake(gpu)

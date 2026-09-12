@@ -189,6 +189,10 @@ class Watchdog:
         #: "the guard never ran" apart from "the guard ran and saw nothing",
         #: so an unrun guard is reported honestly instead of as a fake value.
         self._guard_evaluated: dict[str, bool] = {gpu: False for gpu in self._gpu_ids}
+        #: The last unknown-measurement report logged per GPU, so an
+        #: unavailable PM-safe measurement is stated honestly, once, instead
+        #: of either being swallowed or repeated on every poll tick.
+        self._guard_unknown_reason: dict[str, str | None] = {gpu: None for gpu in self._gpu_ids}
 
         #: Last value seen of each GPU's monotonic `runtime_suspended_time`
         #: counter (PM-safe, docs/SAFETY.md S2), or None until first looked
@@ -696,7 +700,7 @@ class Watchdog:
 
     async def _check_evict_guard(self, gpu: str) -> None:
         """Evaluate and enforce the eviction guard for `gpu` (docs/SAFETY.md
-        and the project KB note [[dgpu-vram-eviction-hazard]]).
+        S7 and the project KB note [[dgpu-vram-eviction-hazard]]).
 
         The guard holds the card awake while VRAM in use is at or above the
         configured margin of total GTT, and drops the hold once usage falls
@@ -706,10 +710,20 @@ class Watchdog:
         above (which, if anything, wants the card awake so the fan can be
         driven).
 
-        PM safety (docs/SAFETY.md S2): while the card is runtime-suspended
-        its `mem_info_*` attributes must not be read. A suspended card is
-        therefore never measured; an existing hold is kept using the last
-        measurements seen while awake, and no new hold is engaged.
+        PM safety (docs/SAFETY.md S2/S7): the measurement comes from a
+        PM-safe source (on Linux, procfs DRM fdinfo; the driver method is
+        `measure_vram_in_use`), because the amdgpu `mem_info_vram_used`
+        attribute takes a runtime-PM reference and pins the card awake when a
+        poll loop reads it. Total GTT is a static, cached value. While the
+        card is runtime-suspended nothing is measured at all: an existing
+        hold is kept using the last measurements seen while awake, and no new
+        hold is engaged.
+
+        An unavailable PM-safe measurement never falls back to a
+        PM-referencing read on this timer. It is reported as unknown with its
+        reason, an existing hold is kept, and no new hold is engaged. A
+        measurement that is not honestly available is never treated as 0,
+        which would look like a safe, idle card.
         """
         held = self._guard_held.get(gpu, False)
         # Observational only: record that the guard actually looked at this
@@ -744,17 +758,30 @@ class Watchdog:
             return
 
         try:
-            vram_now = await self._call_driver(self._driver.read_vram_in_use_bytes, gpu)
+            measurement = await self._call_driver(self._driver.measure_vram_in_use, gpu)
             gtt_now = await self._call_driver(self._driver.read_gtt_total_bytes, gpu)
         except Exception as exc:
             await self._handle_driver_reset(gpu, exc)
             return
-        if vram_now is not None:
-            vram = vram_now
-            self._guard_last_vram[gpu] = vram_now
         if gtt_now is not None:
             gtt = gtt_now
             self._guard_last_gtt[gpu] = gtt_now
+
+        if measurement.bytes is None:
+            # The PM-safe source is unavailable. Report the unknown with its
+            # reason, keep any existing hold, and never engage a new one.
+            decision = safety.evaluate_evict_guard(
+                vram_used_bytes=None,
+                gtt_total_bytes=gtt,
+                currently_held=held,
+                margin=self._guard.evict_guard_margin,
+            )
+            await self._report_guard_unknown(gpu, measurement.reason, decision.reason)
+            return
+
+        vram = measurement.bytes
+        self._guard_last_vram[gpu] = vram
+        self._guard_unknown_reason[gpu] = None
 
         decision = safety.evaluate_evict_guard(
             vram_used_bytes=vram,
@@ -762,6 +789,16 @@ class Watchdog:
             currently_held=held,
             margin=self._guard.evict_guard_margin,
         )
+
+        if decision.threshold_bytes is None:
+            # A measured VRAM value with no usable total GTT is still a
+            # cannot-evaluate: same rules, same honest report.
+            await self._report_guard_unknown(
+                gpu,
+                "total GTT is not known yet; the driver reports it once, while the card is awake",
+                decision.reason,
+            )
+            return
 
         if decision.engaged:
             try:
@@ -779,6 +816,26 @@ class Watchdog:
                 return
             self._guard_held[gpu] = False
             await self._log("info", f"eviction guard: released the hold on {gpu}; {decision.reason}")
+
+    async def _report_guard_unknown(self, gpu: str, source_reason: str, decision_reason: str) -> None:
+        """Report an eviction-guard measurement that is honestly unknown.
+
+        Nothing is enforced here: the guard never measures a suspended card
+        and never falls back to a PM-referencing read on its poll timer, so
+        when the PM-safe source is unavailable the result is an unknown with
+        a reason, not a fabricated 0 (which would look like a safe, idle
+        card). Any existing hold is kept untouched, and no new hold is
+        engaged. The report is logged once per distinct reason so a poll
+        every second cannot flood the log.
+        """
+        report = (
+            f"eviction guard: {gpu} VRAM in use is unknown ({source_reason}); "
+            f"{decision_reason}; no new hold"
+        )
+        if self._guard_unknown_reason.get(gpu) == report:
+            return
+        self._guard_unknown_reason[gpu] = report
+        await self._log("warning", report)
 
     async def _handle_driver_reset(self, gpu: str, exc: Exception) -> None:
         if isinstance(exc, JsonRpcError) and exc.code == 1001:

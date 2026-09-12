@@ -20,6 +20,7 @@ must implement all of them with real logic, never a stub.
 
 from __future__ import annotations
 
+import dataclasses
 from abc import ABC, abstractmethod
 
 from shared.protocol import (
@@ -30,6 +31,26 @@ from shared.protocol import (
     Limits,
     TelemetrySample,
 )
+
+
+@dataclasses.dataclass(frozen=True)
+class VramInUseMeasurement:
+    """One VRAM-in-use measurement from a PM-safe source (docs/SAFETY.md S7).
+
+    `bytes` is the measured total, or None when the measurement cannot be
+    taken, in which case `reason` says why. `reason` is never empty and is
+    always safe to log, so an unknown measurement can be reported honestly
+    instead of being turned into a fabricated 0.
+    """
+
+    bytes: int | None
+    reason: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.reason, str) or not self.reason.strip():
+            raise ValueError("a VRAM-in-use measurement must carry a reason")
+        if self.bytes is not None and self.bytes < 0:
+            raise ValueError(f"VRAM in use cannot be negative ({self.bytes})")
 
 
 class BaseDriver(ABC):
@@ -126,7 +147,7 @@ class BaseDriver(ABC):
         raise NotImplementedError
 
     # -----------------------------------------------------------------
-    # VRAM eviction guard capabilities (docs/SAFETY.md, project KB
+    # VRAM eviction guard capabilities (docs/SAFETY.md S7, project KB
     # [[dgpu-vram-eviction-hazard]]).
     #
     # These are deliberately concrete defaults rather than @abstractmethod:
@@ -140,6 +161,14 @@ class BaseDriver(ABC):
     # honest answer for that. A caller must never turn a None into a 0: a
     # fabricated zero VRAM reading looks like a safe, idle card and would
     # let the eviction guard drop a hold it should keep.
+    #
+    # The VRAM-in-use measurement must come from a PM-safe source: a read
+    # that takes a runtime-PM reference (the amdgpu `mem_info_*` attributes)
+    # re-arms the card's autosuspend timer, so a caller that reads one once
+    # a second keeps the card in D0 forever. Procfs fdinfo is the safe
+    # source on Linux (see `daemon/drivers/procfs_vram.py`); the total GTT
+    # size is a static property of the device and must be read once and
+    # cached rather than re-read every poll.
     # -----------------------------------------------------------------
 
     def read_runtime_suspended_time_s(self, gpu: str) -> float | None:
@@ -171,19 +200,33 @@ class BaseDriver(ABC):
         """
         return []
 
-    def read_vram_in_use_bytes(self, gpu: str) -> int | None:
-        """Total VRAM currently in use on `gpu`, in bytes, or None.
+    def measure_vram_in_use(self, gpu: str) -> "VramInUseMeasurement":
+        """Measure the VRAM in use on `gpu` from a PM-SAFE source.
 
-        None means the driver cannot report it right now (for example a
-        runtime-suspended card, whose mem_info attributes must not be read
-        per docs/SAFETY.md S2). It never means zero.
+        Safe to call at any rate and at any time, including while the card
+        is runtime-suspended: a source that takes a runtime-PM reference (the
+        amdgpu `mem_info_*` attributes) must never be read here or from any
+        poll loop (docs/SAFETY.md S2/S7). On Linux this is the aggregation of
+        the DRM fdinfo blocks under `/proc/<pid>/fdinfo/<fd>`.
+
+        The result is a `VramInUseMeasurement`: `.bytes` is the measurement,
+        or None when it cannot be taken, with `.reason` always explaining
+        which. None never means zero; a caller must not substitute one.
         """
-        return None
+        return VramInUseMeasurement(
+            None,
+            f"driver {self.name!r} has no PM-safe VRAM-in-use source for {gpu}",
+        )
 
     def read_gtt_total_bytes(self, gpu: str) -> int | None:
         """Total GTT (Graphics Translation Table) size for `gpu`, in bytes,
         or None when the driver cannot report it right now. None never
         means zero.
+
+        A driver that has to read this from a PM-referencing attribute must
+        read it at most once and cache it: total GTT is a static property of
+        the device while the machine is up, so it is not re-read on every
+        eviction-guard poll (docs/SAFETY.md S7).
         """
         return None
 
