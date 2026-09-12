@@ -1,34 +1,56 @@
-"""TelemetryHud: live gauges + pyqtgraph strip charts for one GPU, fed by
-`IpcBridge.telemetry` notifications (docs/ARCHITECTURE.md: gauges for
-junction temp, power, fan rpm, gfx clock, busy%; strip charts with a
-selectable rolling window; awake/asleep marker; every value comes from a
-real `TelemetrySample`, never a hardcoded constant).
+"""TelemetryHud: the Dashboard page for one GPU.
 
-The UI thread never blocks: `on_telemetry()` is a plain slot invoked by Qt's
-queued signal delivery from `IpcBridge`, so it only ever does O(1) label/
-buffer updates (append to a deque, update a gauge label). Actual chart
-rendering is decoupled onto a ~30 fps `QTimer` (W6b): the daemon only ever
-emits samples at 0.5-2 Hz (docs/PROTOCOL.md), so redrawing the strip charts
-straight off `on_telemetry()` made the trace visibly step every ~500 ms.
-Instead the render timer re-evaluates a monotone-cubic interpolation of the
-raw sample buffer onto a dense grid for the visible window, so the line
-glides between samples. The raw sample buffer (`chart_series()`), tooltip
-values, and test assertions are always the untouched raw data; only the
-*displayed* curve and the gauge numbers are smoothed.
+Density first, but only out of data the daemon already sends:
 
-W6c: the x-axis is plotted in RELATIVE time (seconds before "now", always
-<= 0) instead of the sample's absolute epoch-like timestamp. The view range
-is pinned at [-window, 0] and the tick positions/labels are fixed via
-`AxisItem.setTicks`; only the trace's data values move each render tick, so
-the axis itself never appears to race. A header combo box lets the operator
-pick the visible window (30/60/120/300 s, default 120); the raw sample
-buffer always retains at least `BUFFER_S` seconds regardless of the
-selected window, so switching to a wider window doesn't need new samples
-before it fills in.
+  * a device header strip: an accent block, the GPU name, the card's
+    address, and two status pills (daemon connection, power state);
+  * compact metric cards: one big primary value with its unit, then small
+    label/value rows underneath (junction, edge, memory, power, fan, gfx
+    clock, mclk, busy, and the daemon's tuned cap and offset);
+  * a live trace panel: four strip charts whose header states, in plain
+    words, how the samples actually arrive;
+  * a Runtime PM panel carrying only what the daemon reports: the
+    awake/asleep state from telemetry, the tuned values from its
+    `state_changed`/`get_state` response, and the wake reports it sends on
+    `NOTIFY_WATCHDOG` (`event: "woke"` with `reapplied`);
+  * a journal pane, collapsed by default, fed by the `daemon_log`
+    notifications the bridge already delivers.
+
+The one rule this page must never break: it does not read sensors itself,
+and it must not gain a way to. Reading hwmon, `pp_od_*`, `gpu_busy_percent`
+or `mem_info_*` on this hardware takes a runtime-PM reference and keeps the
+card awake, so a view that refreshes on a timer must never do it
+(docs/SAFETY.md S2; measured on this card). Every value here arrives over
+IPC, every absent measurement stays "--" (or the word unknown) rather than
+a fabricated number, and the render timer only ever redraws buffers that
+already arrived. tests/test_dashboard_density.py asserts that both ways:
+dynamically, with spies on every sensor-reading entry point the project has,
+and statically, by reading this file and refusing to find a sensor path in
+it.
+
+Render loop (unchanged from W6b/W6c): `on_telemetry()` is a plain slot
+invoked by Qt's queued signal delivery from `IpcBridge`, so it only ever
+does O(1) label/buffer updates (append to a deque, set a label). Actual
+chart drawing is decoupled onto a ~30 fps `QTimer`: the daemon emits
+samples at 0.5-2 Hz, so redrawing straight off `on_telemetry()` made the
+trace visibly step. The timer re-evaluates a monotone-cubic interpolation
+of the raw sample buffer onto a dense grid, so the line glides between
+samples; the raw buffer (`chart_series()`), tooltip values and test
+assertions stay the untouched raw data.
+
+The x-axis is plotted in RELATIVE time (seconds before "now", always
+<= 0); the view range is pinned at [-window, 0] with fixed tick
+positions/labels via `AxisItem.setTicks`, and each chart's y range is
+pinned to its own metric's real display bounds (an empty chart must not
+fall back to pyqtgraph's 0..1 view, which reads as a "0.2 to 0.8 RPM"
+axis). A header combo box picks the visible window (30/60/120/300 s,
+default 120) while the raw buffer always retains `BUFFER_S` seconds.
 """
 
 from __future__ import annotations
 
+import logging
+import re
 import time
 from collections import deque
 
@@ -42,13 +64,18 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QPlainTextEdit,
     QProgressBar,
+    QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
 from client.ui.widgets.strip_chart_math import build_interp_grid, build_raw_gapped, ema_update
-from shared.protocol import TelemetrySample
+from shared.protocol import GpuInfo, GpuState, TelemetrySample, WATCHDOG_EVENT_WOKE
+
+log = logging.getLogger("client.ui.dashboard")
 
 #: pyqtgraph antialiasing is a global config flag (W6b spec item 3); safe to
 #: set at import time since the whole app only ever wants smooth lines.
@@ -56,9 +83,7 @@ pg.setConfigOptions(antialias=True)
 
 #: `useOpenGL` is only ever turned on if PyOpenGL is actually importable
 #: (W6b spec: "guard the import; default off"). Even then it stays off
-#: unless a caller explicitly opts in via `TelemetryHud(use_opengl=True)`;
-#: most boxes running this HUD don't have a GL-capable PyOpenGL install and
-#: the software renderer is plenty fast at 30 fps for four small strips.
+#: unless a caller explicitly opts in via `TelemetryHud(use_opengl=True)`.
 try:
     import OpenGL.GL as _OpenGL_GL  # noqa: F401
 
@@ -82,13 +107,9 @@ BUFFER_S = max(WINDOW_OPTIONS_S)
 DEFAULT_RENDER_FPS = 30
 
 #: Points on the dense interpolation grid per second of visible window.
-#: Fixed regardless of how many raw samples are currently buffered, so the
-#: display curve is always densely sampled (spec: ">= 10x more points than
-#: raw samples over the window"). The protocol's fastest allowed subscribe
-#: rate is 2 Hz (docs/PROTOCOL.md); 12.5 points/s comfortably clears 10x
-#: that (1500 points over the default 120 s window) while staying cheap for
-#: numpy to evaluate every render tick, and scales with the selected window
-#: so a 300 s view stays just as densely sampled as the 120 s default.
+#: Fixed regardless of how many raw samples are buffered, so the display
+#: curve stays >= 10x more densely sampled than the raw data over the
+#: window (the protocol's fastest allowed subscribe rate is 2 Hz).
 DISPLAY_POINTS_PER_S = 12.5
 
 #: Floor on the interpolation grid size so tiny windows still render a
@@ -97,29 +118,108 @@ MIN_DISPLAY_POINTS = 200
 
 #: A gap between two consecutive raw samples of a metric wider than this is
 #: an awake/asleep transition, not a slow sample: never interpolate across
-#: it (spec item 4). The protocol's slowest allowed subscribe rate is
-#: 0.5 Hz (2 s period), so 3x that gives headroom over normal jitter while
-#: still catching real sleep gaps quickly.
+#: it. The protocol's slowest allowed subscribe rate is 0.5 Hz (2 s
+#: period), so 3x that leaves headroom over jitter while still catching
+#: real sleep gaps quickly.
 GAP_THRESHOLD_S = 3.0
 
-#: Exponential smoothing factor for the *gauge* numbers only (spec item 2:
-#: "light exponential smoothing (alpha ~0.3) for the gauge numbers only").
+#: Exponential smoothing factor for the *displayed* numbers only (spec item
+#: 2: "light exponential smoothing (alpha ~0.3) for the gauge numbers").
+#: The raw sample buffer is never touched by this.
 GAUGE_EMA_ALPHA = 0.3
 
-#: (title, unit, min, max) for each gauge/chart metric. Ranges are display
-#: scaling only (for the progress-bar gauges); the plotted/reported value is
-#: always the raw sample field, never clamped or invented.
+#: The placeholder for a genuinely absent value. Never a 0: an unknown
+#: reading has to look unknown.
+UNKNOWN_TEXT = "--"
+
+#: Device-header defaults, used until the daemon reports the device.
+UNKNOWN_GPU_NAME = "GPU not reported yet"
+UNKNOWN_ADDRESS = "address not reported yet"
+
+#: Runtime PM panel defaults, used until the daemon reports the state.
+NO_WAKE_REPORTED = "no wake reported yet"
+NO_SAMPLES_YET = "no samples yet"
+
+#: Status pill states (matched by the [state="..."] rules in styles.qss).
+PILL_UNKNOWN = "unknown"
+PILL_OK = "ok"
+PILL_DOWN = "down"
+PILL_ACTIVE = "active"
+PILL_ASLEEP = "asleep"
+PILL_HELD = "held"
+
+#: How many `daemon_log` lines the journal pane keeps before dropping the
+#: oldest. The pane is a tail, not an archive.
+JOURNAL_MAX_LINES = 200
+
+#: How many wake reports the Runtime PM panel remembers (newest first).
+WAKE_HISTORY_MAX = 8
+
+#: A PCI address, e.g. "0000:03:00.0". On the Linux driver a GPU's identity
+#: *is* its PCI address; anything that is not this shape is reported as a
+#: plain id rather than dressed up as an address.
+_PCI_ADDRESS_RE = re.compile(r"^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$")
+
+#: (title, unit, min, max) for every metric this page can render. Ranges are
+#: display scaling only (the progress bar and the charts' y bounds); the
+#: reported value is always the sample's own field, never clamped or
+#: invented. The five original gauges keep their exact entries.
 _GAUGE_SPECS = {
     "junction_c": ("Junction Temp", "\u00b0C", 20.0, 105.0),
     "power_w": ("Power", "W", 0.0, 400.0),
     "fan_rpm": ("Fan Speed", "RPM", 0.0, 4000.0),
     "gfx_mhz": ("GFX Clock", "MHz", 0.0, 3000.0),
     "busy_pct": ("GPU Busy", "%", 0.0, 100.0),
+    # Small card rows (never charted, but they still need a unit).
+    "edge_c": ("Edge Temp", "\u00b0C", 20.0, 105.0),
+    "memory_c": ("Memory Temp", "\u00b0C", 20.0, 105.0),
+    "mem_mhz": ("Memory Clock", "MHz", 0.0, 3000.0),
 }
 
 #: The four metrics charted as strip charts (docs body: "four ... strip
-#: charts (temp, power, fan rpm, gfx clock)"; busy% is gauge-only).
+#: charts (temp, power, fan rpm, gfx clock)"; busy% is a card row only).
 _CHART_METRICS = ("junction_c", "power_w", "fan_rpm", "gfx_mhz")
+
+#: The metrics that come from a telemetry sample.
+_SAMPLE_METRICS = (
+    "junction_c",
+    "edge_c",
+    "memory_c",
+    "power_w",
+    "fan_rpm",
+    "gfx_mhz",
+    "mem_mhz",
+    "busy_pct",
+)
+
+#: The two values that come from the daemon's state response instead (they
+#: are the daemon's own read-back of the applied tuning, which is why this
+#: page can show them without measuring anything itself).
+_STATE_METRICS = ("power_cap_w", "voltage_offset_mv")
+
+#: (card title, primary metric key, (row metric key, short row label) pairs).
+#: The compact cards' shape, matching the sibling panel's density: one big
+#: value, then small rows underneath.
+_CARD_SPECS = (
+    ("Power", "power_w", (("power_cap_w", "cap"), ("busy_pct", "busy"))),
+    ("Thermals", "junction_c", (("edge_c", "edge"), ("memory_c", "memory"), ("fan_rpm", "fan"))),
+    (
+        "Clocks and voltage",
+        "gfx_mhz",
+        (("mem_mhz", "mclk"), ("voltage_offset_mv", "VDDGFX offset")),
+    ),
+)
+
+#: Units for the rows whose value arrives in the daemon's GpuState rather
+#: than in a telemetry sample.
+_STATE_ROW_UNITS = {"power_cap_w": "W", "voltage_offset_mv": "mV"}
+
+#: Runtime PM panel rows: key -> label.
+_PM_ROWS = (
+    ("telemetry", "telemetry"),
+    ("daemon_state", "daemon state"),
+    ("latest_wake", "latest wake"),
+)
 
 
 def _build_ticks(window_s: float) -> list[tuple[float, str]]:
@@ -138,59 +238,221 @@ def _build_ticks(window_s: float) -> list[tuple[float, str]]:
     return ticks
 
 
-class Gauge(QFrame):
-    """One live readout: title, big monospace value, and a bounded progress
-    bar as the visual gauge. Shows real formatted numbers only; "--" when a
-    sample has not yet arrived or the field is null (asleep GPU)."""
+def _repolish(widget: QWidget) -> None:
+    """Re-apply the stylesheet to `widget` after a dynamic property changed,
+    so its [property="value"] rules take effect at runtime."""
+    style = widget.style()
+    if style is not None:
+        style.unpolish(widget)
+        style.polish(widget)
 
-    def __init__(self, title: str, unit: str, min_value: float, max_value: float, parent: QWidget | None = None):
+
+def _set_pill(label: QLabel, text: str, state: str, tooltip: str = "") -> None:
+    """Render one status pill: its text, its stylesheet state, and a tooltip
+    that carries the longer explanation when there is one."""
+    label.setText(text)
+    label.setToolTip(tooltip)
+    label.setProperty("state", state)
+    _repolish(label)
+
+
+def _address_text(info: GpuInfo) -> str:
+    """The device-header address for `info`.
+
+    On the Linux driver a GPU's identity is its PCI address, so that is
+    shown verbatim. An identity that is not an address (the mock driver,
+    ADLX handles) is labelled as an id instead of being passed off as one.
+    """
+    if info.bus and _PCI_ADDRESS_RE.match(info.bus):
+        return info.bus
+    if _PCI_ADDRESS_RE.match(info.id):
+        return info.id
+    return f"id {info.id}"
+
+
+class MetricValue(QWidget):
+    """One metric's current reading, rendered either as a compact card's big
+    primary value or as a small label/value row underneath.
+
+    `set_value(None)` renders the `--` placeholder and empties a primary
+    value's bar, so an absent measurement stays absent instead of showing a
+    0 that would read as a real reading.
+    """
+
+    def __init__(
+        self,
+        title: str,
+        unit: str,
+        *,
+        primary: bool = False,
+        minimum: float = 0.0,
+        maximum: float = 0.0,
+        parent: QWidget | None = None,
+    ):
         super().__init__(parent)
-        self.setObjectName("Panel")
-        self._unit = unit
-        self._min = min_value
-        self._max = max_value
+        self.unit = unit
+        self.primary = primary
+        self._min = minimum
+        self._max = maximum
+        self._title_label: QLabel | None = None
+        self.bar: QProgressBar | None = None
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(8, 8, 8, 8)
-        self._title_label = QLabel(title)
-        self._title_label.setStyleSheet("color: #b7bcc7; font-weight: 600;")
-        self._value_label = QLabel("--")
+        self._value_label = QLabel(UNKNOWN_TEXT)
         self._value_label.setProperty("numeric", "true")
-        self._value_label.setStyleSheet("font-size: 22px;")
-        self._bar = QProgressBar()
-        self._bar.setRange(0, 1000)
-        self._bar.setTextVisible(False)
-        self._bar.setValue(0)
 
-        layout.addWidget(self._title_label)
-        layout.addWidget(self._value_label)
-        layout.addWidget(self._bar)
+        if primary:
+            layout = QVBoxLayout(self)
+            layout.setContentsMargins(0, 0, 0, 0)
+            layout.setSpacing(3)
+            self._value_label.setStyleSheet("font-size: 24px; font-weight: 700;")
+            layout.addWidget(self._value_label)
+            bar = QProgressBar()
+            bar.setRange(0, 1000)
+            bar.setTextVisible(False)
+            bar.setFixedHeight(5)
+            bar.setValue(0)
+            self.bar = bar
+            layout.addWidget(bar)
+        else:
+            layout = QHBoxLayout(self)
+            layout.setContentsMargins(0, 0, 0, 0)
+            layout.setSpacing(6)
+            self._title_label = QLabel(title)
+            self._title_label.setObjectName("RowLabel")
+            self._value_label.setStyleSheet("font-size: 13px;")
+            layout.addWidget(self._title_label)
+            layout.addStretch(1)
+            layout.addWidget(self._value_label)
+
+    def text(self) -> str:
+        """The exact text this metric is showing right now."""
+        return self._value_label.text()
 
     def set_value(self, value: float | None) -> None:
         if value is None:
-            self._value_label.setText("--")
-            self._bar.setValue(0)
+            self._value_label.setText(UNKNOWN_TEXT)
+            if self.bar is not None:
+                self.bar.setValue(0)
             return
-        self._value_label.setText(f"{value:.1f} {self._unit}")
-        span = self._max - self._min
-        frac = 0.0 if span <= 0 else (value - self._min) / span
-        frac = max(0.0, min(1.0, frac))
-        self._bar.setValue(int(round(frac * 1000)))
+        if self.primary:
+            self._value_label.setText(f"{value:.1f} {self.unit}")
+        else:
+            self._value_label.setText(f"{value:.0f} {self.unit}")
+        if self.bar is not None:
+            span = self._max - self._min
+            frac = 0.0 if span <= 0 else (value - self._min) / span
+            frac = max(0.0, min(1.0, frac))
+            self.bar.setValue(int(round(frac * 1000)))
+
+
+class MetricCard(QFrame):
+    """One compact metric card: a small uppercase title, a big primary value
+    with a slim bar, then small label/value rows.
+
+    The card is handed one value at a time through `values[key]`, never
+    computes or invents one of its own (it only formats what it is given),
+    and hugs its contents vertically (size policy Maximum) so a row of cards
+    does not stretch into dead space.
+    """
+
+    def __init__(
+        self,
+        title: str,
+        primary_key: str,
+        primary_unit: str,
+        primary_range: tuple[float, float],
+        rows: tuple[tuple[str, str, str], ...],
+        parent: QWidget | None = None,
+    ):
+        super().__init__(parent)
+        self.setObjectName("Panel")
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 6, 10, 6)
+        layout.setSpacing(2)
+
+        title_label = QLabel(title.upper())
+        title_label.setObjectName("CardTitle")
+        layout.addWidget(title_label)
+
+        lo, hi = primary_range
+        self.values: dict[str, MetricValue] = {
+            primary_key: MetricValue(
+                title, primary_unit, primary=True, minimum=lo, maximum=hi
+            )
+        }
+        layout.addWidget(self.values[primary_key])
+        for key, row_title, unit in rows:
+            value = MetricValue(row_title, unit)
+            self.values[key] = value
+            layout.addWidget(value)
+
+
+class DeviceHeader(QFrame):
+    """The Dashboard's device strip: an accent block, the GPU name, the
+    card's address, and two status pills.
+
+    Every field starts as an honest unknown and only fills in from what the
+    daemon reports: name and address from `list_gpus`, the connection pill
+    from the connection banner (so the disconnected wording is the banner's,
+    never a second copy of it), and the power pill from telemetry plus the
+    daemon's eviction-guard status.
+    """
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setObjectName("DeviceHeader")
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(10, 7, 10, 7)
+        layout.setSpacing(10)
+
+        self.accent = QLabel()
+        self.accent.setObjectName("DeviceAccent")
+        self.accent.setFixedSize(6, 34)
+        layout.addWidget(self.accent)
+
+        name_box = QVBoxLayout()
+        name_box.setContentsMargins(0, 0, 0, 0)
+        name_box.setSpacing(0)
+        self.name_label = QLabel(UNKNOWN_GPU_NAME)
+        self.name_label.setObjectName("DeviceName")
+        self.address_label = QLabel(UNKNOWN_ADDRESS)
+        self.address_label.setObjectName("DeviceAddress")
+        name_box.addWidget(self.name_label)
+        name_box.addWidget(self.address_label)
+        layout.addLayout(name_box)
+        layout.addStretch(1)
+
+        self.daemon_pill = QLabel()
+        self.daemon_pill.setObjectName("StatusPill")
+        self.power_pill = QLabel()
+        self.power_pill.setObjectName("StatusPill")
+        layout.addWidget(self.daemon_pill)
+        layout.addWidget(self.power_pill)
+
+        self.set_device(None, None)
+        _set_pill(self.daemon_pill, f"daemon: {PILL_UNKNOWN}", PILL_UNKNOWN, "the daemon has not reported its state yet")
+        _set_pill(self.power_pill, f"power: {PILL_UNKNOWN}", PILL_UNKNOWN, "no telemetry has arrived yet")
+
+    def set_device(self, name: str | None, address: str | None) -> None:
+        """Show the device identity, or the honest unknown when the daemon
+        has not reported a GPU yet."""
+        self.name_label.setText(name or UNKNOWN_GPU_NAME)
+        self.address_label.setText(address or UNKNOWN_ADDRESS)
 
 
 class TelemetryHud(QWidget):
-    """Dashboard page: a row of `Gauge`s plus four pyqtgraph strip charts
-    (selectable rolling window), all fed by `on_telemetry()`.
+    """Dashboard page: device header, compact metric cards, four strip
+    charts, the Runtime PM panel and the daemon journal.
 
-    A `QTimer`-driven render loop (~`render_fps`) redraws the four strip
-    charts independently of when samples actually arrive, so the trace
-    scrolls smoothly in wall-clock time between the daemon's 0.5-2 Hz
-    telemetry notifications. The x-axis is relative time ([-window, 0],
-    "now" pinned at x=0): the view range and tick labels never change from
-    one render tick to the next, only the plotted data slides left (W6c).
-    The timer only ever runs while the widget is genuinely on screen: it
-    stops on `hideEvent` and whenever the containing top-level window is
-    minimized, and restarts on `showEvent` / restore.
+    A `QTimer`-driven render loop (~`render_fps`) redraws the strip charts
+    independently of when samples arrive, so the trace scrolls smoothly in
+    wall-clock time between the daemon's 0.5-2 Hz telemetry notifications.
+    The timer only ever re-reads buffers that already arrived; it never asks
+    anyone for a measurement. It runs only while the widget is genuinely on
+    screen (stopped on `hideEvent` and while the top-level window is
+    minimized, restarted on `showEvent` / restore).
     """
 
     def __init__(
@@ -198,8 +460,14 @@ class TelemetryHud(QWidget):
         parent: QWidget | None = None,
         render_fps: int = DEFAULT_RENDER_FPS,
         use_opengl: bool = False,
+        bridge=None,
     ):
         super().__init__(parent)
+        #: Optional, and only ever read for its local subscription
+        #: bookkeeping (the requested notification rate): the trace header
+        #: states the cadence the bridge actually asked for, without this
+        #: page issuing a request of its own.
+        self._bridge = bridge
         self._gpu: str | None = None
         self._sample_count = 0
         self._asleep_markers: dict[str, list[pg.InfiniteLine]] = {m: [] for m in _CHART_METRICS}
@@ -215,69 +483,106 @@ class TelemetryHud(QWidget):
 
         #: Wall-clock anchor for the continuously-scrolling x-axis: the ts
         #: of the most recent sample (any metric) and the local monotonic
-        #: time it was received at, so the render tick can extrapolate
-        #: "now" in the sample's own time base without touching the clock.
+        #: time it was received at.
         self._last_sample_ts: float | None = None
         self._last_sample_wall: float | None = None
 
-        #: Exponential-smoothing state for gauge display only (spec item 2).
-        #: The raw sample buffers above, and everything `chart_series()`
-        #: returns, are never touched by this.
-        self._gauge_ema: dict[str, float | None] = {key: None for key in _GAUGE_SPECS}
+        #: The daemon's own age for the last reading it sent (`stale_s`):
+        #: 0.0 means it was read from hardware just now, > 0.0 means the
+        #: daemon repeated a cached reading to hold the notification cadence
+        #: while it backs its sensor reads off so the card can sleep.
+        self._last_sample_stale_s: float | None = None
+        self._max_stale_s: float = 0.0
+
+        #: Exponential-smoothing state for the displayed numbers only.
+        self._gauge_ema: dict[str, float | None] = {key: None for key in _SAMPLE_METRICS}
 
         #: The exact (pos, label) tick set last applied to each plot's
-        #: bottom axis, cached here (rather than reaching into pyqtgraph's
-        #: private AxisItem internals) so `axis_ticks()` can assert it is
-        #: stable across render ticks.
+        #: bottom axis, cached so `axis_ticks()` can assert it is stable
+        #: across render ticks.
         self._axis_ticks: dict[str, list[tuple[float, str]]] = {m: [] for m in _CHART_METRICS}
 
+        #: What the daemon has told us about this GPU, or None. Every field
+        #: here is the daemon's report, never this process's own reading.
+        self._state: GpuState | None = None
+        self._awake: bool | None = None
+        self._power_hold: bool | None = None
+        self._wake_lines: deque[str] = deque(maxlen=WAKE_HISTORY_MAX)
+        self._journal_count = 0
+
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(12, 12, 12, 12)
-        outer.setSpacing(12)
+        outer.setContentsMargins(8, 8, 8, 8)
+        outer.setSpacing(6)
 
-        self.gauges: dict[str, Gauge] = {}
-        gauge_row = QGridLayout()
-        gauge_row.setSpacing(10)
-        for col, (key, (title, unit, lo, hi)) in enumerate(_GAUGE_SPECS.items()):
-            gauge = Gauge(title, unit, lo, hi)
-            self.gauges[key] = gauge
-            gauge_row.addWidget(gauge, 0, col)
-        outer.addLayout(gauge_row)
+        self.header = DeviceHeader()
+        outer.addWidget(self.header, 0)
 
-        header_row = QHBoxLayout()
-        self._awake_label = QLabel("awaiting telemetry\u2026")
-        self._awake_label.setStyleSheet("color: #b7bcc7;")
-        header_row.addWidget(self._awake_label)
-        header_row.addStretch(1)
+        # -- compact metric cards ------------------------------------------
+        self.gauges: dict[str, MetricValue] = {}
+        self.cards: dict[str, MetricCard] = {}
+        card_row = QHBoxLayout()
+        card_row.setContentsMargins(0, 0, 0, 0)
+        card_row.setSpacing(6)
+        for title, primary_key, rows in _CARD_SPECS:
+            _p_title, primary_unit, lo, hi = _GAUGE_SPECS[primary_key]
+            row_specs = []
+            for key, label in rows:
+                unit = _GAUGE_SPECS[key][1] if key in _GAUGE_SPECS else _STATE_ROW_UNITS[key]
+                row_specs.append((key, label, unit))
+            card = MetricCard(title, primary_key, primary_unit, (lo, hi), tuple(row_specs))
+            self.cards[title] = card
+            for key, value in card.values.items():
+                self.gauges[key] = value
+            card_row.addWidget(card, 1)
+        outer.addLayout(card_row, 0)
+
+        # -- live trace panel ----------------------------------------------
+        trace_panel = QFrame()
+        trace_panel.setObjectName("Panel")
+        trace_layout = QVBoxLayout(trace_panel)
+        trace_layout.setContentsMargins(8, 6, 8, 6)
+        trace_layout.setSpacing(4)
+
+        trace_header = QHBoxLayout()
+        trace_header.setContentsMargins(0, 0, 0, 0)
+        trace_header.setSpacing(8)
+        trace_title = QLabel("LIVE TRACE")
+        trace_title.setObjectName("CardTitle")
+        self._trace_header_label = QLabel("no samples yet")
+        self._trace_header_label.setObjectName("TraceHint")
+        trace_header.addWidget(trace_title)
+        trace_header.addWidget(self._trace_header_label, 1)
 
         window_label = QLabel("Window:")
-        window_label.setStyleSheet("color: #b7bcc7;")
-        header_row.addWidget(window_label)
+        window_label.setObjectName("RowLabel")
+        trace_header.addWidget(window_label)
         self.window_combo = QComboBox()
         for window_s in WINDOW_OPTIONS_S:
             self.window_combo.addItem(f"{int(window_s)} s", window_s)
         self.window_combo.setCurrentIndex(WINDOW_OPTIONS_S.index(DEFAULT_WINDOW_S))
         self.window_combo.currentIndexChanged.connect(self._on_window_changed)
-        header_row.addWidget(self.window_combo)
+        trace_header.addWidget(self.window_combo)
 
         self.raw_checkbox = QCheckBox("Raw")
         self.raw_checkbox.setToolTip(
             "Show the raw sample polyline instead of the smoothed interpolated trace"
         )
         self.raw_checkbox.toggled.connect(self._on_raw_toggled)
-        header_row.addWidget(self.raw_checkbox)
-        outer.addLayout(header_row)
+        trace_header.addWidget(self.raw_checkbox)
+        trace_layout.addLayout(trace_header)
 
         self.plots: dict[str, pg.PlotWidget] = {}
         self.curves: dict[str, pg.PlotDataItem] = {}
         self._no_data_items: dict[str, pg.TextItem] = {}
-        chart_grid = QGridLayout()
-        chart_grid.setSpacing(10)
+        self._chart_grid = QGridLayout()
+        self._chart_grid.setContentsMargins(0, 0, 0, 0)
+        self._chart_grid.setSpacing(6)
         for i, key in enumerate(_CHART_METRICS):
             title, unit, lo, hi = _GAUGE_SPECS[key]
             plot = pg.PlotWidget(title=f"{title} ({unit})")
             plot.showGrid(x=True, y=True, alpha=0.2)
             plot.setBackground("#171a21")
+            plot.setMinimumHeight(96)
             plot.getAxis("left").setPen(pg.mkPen("#b7bcc7"))
             bottom_axis = plot.getAxis("bottom")
             bottom_axis.setPen(pg.mkPen("#b7bcc7"))
@@ -285,9 +590,9 @@ class TelemetryHud(QWidget):
             #: auto SI-prefix relabeling as the values change each frame.
             bottom_axis.enableAutoSIPrefix(False)
             #: Pin the y range to this metric's own display bounds. Without
-            #: this an empty chart falls back to pyqtgraph's default 0..1 view
-            #: and renders ticks at 0.2/0.4/0.6/0.8, which reads as a real
-            #: "0.2 to 0.8 RPM" fan axis and is a lie about the state.
+            #: this an empty chart falls back to pyqtgraph's default 0..1
+            #: view and renders ticks at 0.2/0.4/0.6/0.8, which reads as a
+            #: real "0.2 to 0.8 RPM" fan axis and is a lie about the state.
             plot.setYRange(lo, hi, padding=0.02)
             if use_opengl and HAS_OPENGL:
                 plot.useOpenGL(True)
@@ -298,28 +603,117 @@ class TelemetryHud(QWidget):
             curve = plot.plot([], [], pen=pg.mkPen("#ff6a00", width=2), connect="finite")
             no_data = pg.TextItem("no data yet", color="#6f7683", anchor=(0.5, 0.5))
             no_data.setZValue(30)
-            #: addItem goes through the PlotItem here: PlotWidget.addItem takes
-            #: only *args, so passing ignoreBounds to it raises TypeError.
+            #: addItem goes through the PlotItem here: PlotWidget.addItem
+            #: takes only *args, so passing ignoreBounds to it raises
+            #: TypeError.
             plot_item.addItem(no_data, ignoreBounds=True)
             self._no_data_items[key] = no_data
             self.plots[key] = plot
             self.curves[key] = curve
-            chart_grid.addWidget(plot, i // 2, i % 2)
-        outer.addLayout(chart_grid)
+            self._chart_grid.addWidget(plot, i // 2, i % 2)
+        trace_layout.addLayout(self._chart_grid, 1)
+        outer.addWidget(trace_panel, 1)
         self._apply_window_axis()
+
+        # -- Runtime PM panel + journal -------------------------------------
+        bottom_row = QHBoxLayout()
+        bottom_row.setContentsMargins(0, 0, 0, 0)
+        bottom_row.setSpacing(6)
+        bottom_row.addWidget(self._build_pm_panel(), 3)
+        bottom_row.addWidget(self._build_journal_panel(), 2)
+        outer.addLayout(bottom_row, 0)
+
+        self._render_power_pill()
+        self._update_trace_header()
 
         self._render_interval_ms = max(1, round(1000.0 / render_fps))
         self._render_timer = QTimer(self)
         self._render_timer.setInterval(self._render_interval_ms)
         self._render_timer.timeout.connect(self._on_render_tick)
 
+    # -- construction helpers ---------------------------------------------
+
+    def _build_pm_panel(self) -> QFrame:
+        """The Runtime PM card: the daemon's own account of the card's power
+        management, never this process's reading of it."""
+        panel = QFrame()
+        panel.setObjectName("Panel")
+        panel.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(10, 7, 10, 7)
+        layout.setSpacing(3)
+
+        title = QLabel("RUNTIME PM")
+        title.setObjectName("CardTitle")
+        layout.addWidget(title)
+        note = QLabel("reported by the daemon; this view reads nothing itself")
+        note.setObjectName("RowLabel")
+        layout.addWidget(note)
+
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(2)
+        grid.setColumnStretch(1, 1)
+        self._pm_rows: dict[str, QLabel] = {}
+        for row, (key, label) in enumerate(_PM_ROWS):
+            row_label = QLabel(label)
+            row_label.setObjectName("RowLabel")
+            initial = NO_SAMPLES_YET if key == "telemetry" else (
+                NO_WAKE_REPORTED if key == "latest_wake" else UNKNOWN_TEXT
+            )
+            value_label = QLabel(initial)
+            value_label.setProperty("numeric", "true")
+            value_label.setWordWrap(True)
+            value_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            grid.addWidget(row_label, row, 0)
+            grid.addWidget(value_label, row, 1)
+            self._pm_rows[key] = value_label
+        layout.addLayout(grid)
+
+        self._wake_history_label = QLabel("")
+        self._wake_history_label.setObjectName("WakeHistory")
+        self._wake_history_label.setWordWrap(True)
+        layout.addWidget(self._wake_history_label)
+        return panel
+
+    def _build_journal_panel(self) -> QFrame:
+        """The journal card: the `daemon_log` notifications the bridge
+        already delivers, collapsed by default, newest at the bottom."""
+        panel = QFrame()
+        panel.setObjectName("Panel")
+        panel.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(10, 7, 10, 7)
+        layout.setSpacing(3)
+
+        self.journal_toggle = QPushButton(self._journal_label_text())
+        self.journal_toggle.setCheckable(True)
+        self.journal_toggle.setChecked(False)
+        self.journal_toggle.setToolTip("Show or hide the daemon's log lines")
+        self.journal_toggle.toggled.connect(self._on_journal_toggled)
+        layout.addWidget(self.journal_toggle)
+
+        self.journal_view = QPlainTextEdit()
+        self.journal_view.setObjectName("JournalView")
+        self.journal_view.setReadOnly(True)
+        self.journal_view.setMaximumBlockCount(JOURNAL_MAX_LINES)
+        self.journal_view.setPlaceholderText("no daemon log lines received yet")
+        self.journal_view.setVisible(False)
+        self.journal_view.setMinimumHeight(96)
+        layout.addWidget(self.journal_view)
+        # Keep the toggle at the top of the card rather than letting the
+        # layout centre it in whatever height the bottom row ends up with.
+        layout.addStretch(1)
+        return panel
+
     # -- public API --------------------------------------------------------
 
     def set_gpu(self, gpu_id: str | None) -> None:
         """Select which GPU's samples this HUD renders; samples for any
         other gpu id are ignored by `on_telemetry`. Switching GPUs clears
-        the rolling history so old data from a different card never bleeds
-        into the new charts."""
+        the rolling history, the daemon state and the wake history so old
+        data from a different card never bleeds into the new view."""
         if gpu_id == self._gpu:
             return
         self._gpu = gpu_id
@@ -327,6 +721,12 @@ class TelemetryHud(QWidget):
         self._was_awake = None
         self._last_sample_ts = None
         self._last_sample_wall = None
+        self._last_sample_stale_s = None
+        self._max_stale_s = 0.0
+        self._awake = None
+        self._power_hold = None
+        self._state = None
+        self._wake_lines.clear()
         for key in _CHART_METRICS:
             self._times[key].clear()
             self._values[key].clear()
@@ -337,9 +737,36 @@ class TelemetryHud(QWidget):
             self._asleep_marker_ts[key].clear()
         for key, gauge in self.gauges.items():
             gauge.set_value(None)
-            self._gauge_ema[key] = None
-        self._awake_label.setText("awaiting telemetry\u2026")
+            if key in self._gauge_ema:
+                self._gauge_ema[key] = None
+        self._pm_rows["telemetry"].setText(NO_SAMPLES_YET)
+        self._pm_rows["daemon_state"].setText(UNKNOWN_TEXT)
+        self._wake_lines.clear()
+        self._render_wake_history()
+        self._render_power_pill()
+        self._update_trace_header()
         self._set_no_data_visible(True)
+
+    def set_gpu_info(self, info: GpuInfo | None) -> None:
+        """The device identity for the header strip, from `list_gpus`."""
+        if info is None:
+            self.header.set_device(None, None)
+            return
+        self.header.set_device(info.name, _address_text(info))
+
+    @Slot(str, str, str)
+    def set_daemon_pill(self, text: str, state: str = PILL_UNKNOWN, tooltip: str = "") -> None:
+        """Slot for `ConnectionBanner.pill_changed`: the compact daemon pill
+        repeats the banner's own wording instead of inventing a second
+        description of the same connection state."""
+        _set_pill(self.header.daemon_pill, f"daemon: {text}", state, tooltip)
+
+    def set_guard_holding(self, holding: bool | None) -> None:
+        """Whether the daemon's VRAM eviction guard is currently holding
+        this card awake, as reported in its `daemon_status`. `None` means
+        the daemon has not said, and the pill then claims nothing."""
+        self._power_hold = holding
+        self._render_power_pill()
 
     @property
     def sample_count(self) -> int:
@@ -415,6 +842,60 @@ class TelemetryHud(QWidget):
         across render ticks and changes only when the window changes."""
         return list(self._axis_ticks[metric])
 
+    def metric_text(self, key: str) -> str:
+        """The exact text one metric (card value or row) is showing."""
+        gauge = self.gauges.get(key)
+        return gauge.text() if gauge is not None else UNKNOWN_TEXT
+
+    # -- header / panel text (read by tests and by the window) -------------
+
+    def daemon_pill_text(self) -> str:
+        return self.header.daemon_pill.text()
+
+    def power_pill_text(self) -> str:
+        return self.header.power_pill.text()
+
+    def power_pill_state(self) -> str:
+        return str(self.header.power_pill.property("state") or PILL_UNKNOWN)
+
+    def header_name_text(self) -> str:
+        return self.header.name_label.text()
+
+    def header_address_text(self) -> str:
+        return self.header.address_label.text()
+
+    def trace_header_text(self) -> str:
+        """The live trace card's plain-words statement of the sampling
+        discipline, derived from the daemon's own `stale_s` and the
+        subscribed rate the bridge asked for."""
+        return self._trace_header_label.text()
+
+    def pm_rows(self) -> dict[str, str]:
+        """The Runtime PM panel's rows as currently rendered."""
+        return {key: label.text() for key, label in self._pm_rows.items()}
+
+    def wake_history_lines(self) -> list[str]:
+        """Wake reports remembered, newest first."""
+        return list(self._wake_lines)
+
+    def journal_lines(self) -> list[str]:
+        """The daemon log lines currently in the journal pane."""
+        return [line for line in self.journal_view.toPlainText().splitlines() if line]
+
+    def journal_count(self) -> int:
+        return self._journal_count
+
+    def journal_is_collapsed(self) -> bool:
+        """True while the journal body is hidden, which is the default.
+
+        Keyed on the toggle rather than on the widget's on-screen
+        visibility, so it gives the same answer whether or not the window
+        is currently shown.
+        """
+        return not self.journal_toggle.isChecked()
+
+    # -- telemetry ---------------------------------------------------------
+
     @Slot(object)
     def on_telemetry(self, sample: TelemetrySample) -> None:
         if self._gpu is not None and sample.gpu != self._gpu:
@@ -422,12 +903,17 @@ class TelemetryHud(QWidget):
         self._sample_count += 1
         self._last_sample_ts = sample.ts
         self._last_sample_wall = time.monotonic()
+        self._last_sample_stale_s = float(sample.stale_s)
+        self._max_stale_s = max(self._max_stale_s, float(sample.stale_s))
 
         raw_values = {
             "junction_c": sample.temp_c.junction,
+            "edge_c": sample.temp_c.edge,
+            "memory_c": sample.temp_c.memory,
             "power_w": sample.power_w,
             "fan_rpm": sample.fan_rpm,
             "gfx_mhz": sample.clock_mhz.gfx,
+            "mem_mhz": sample.clock_mhz.mem,
             "busy_pct": sample.busy_pct,
         }
         for key, raw in raw_values.items():
@@ -435,10 +921,10 @@ class TelemetryHud(QWidget):
             self._gauge_ema[key] = smoothed
             self.gauges[key].set_value(smoothed)
 
-        if sample.awake:
-            self._awake_label.setText(f"awake \u2014 last sample ts={sample.ts:.1f}")
-        else:
-            self._awake_label.setText(f"asleep (runtime-suspended) \u2014 last sample ts={sample.ts:.1f}")
+        self._awake = bool(sample.awake)
+        self._render_power_pill()
+        self._render_telemetry_row(sample)
+        self._update_trace_header()
 
         for key in _CHART_METRICS:
             value = raw_values[key]
@@ -472,7 +958,184 @@ class TelemetryHud(QWidget):
         if not self._render_timer.isActive():
             self._render_once()
 
-    # -- render loop ---------------------------------------------------
+    @Slot(object)
+    def on_state(self, state: GpuState) -> None:
+        """Slot for `IpcBridge.state` (`state_changed`), and fed once from a
+        `get_state` on GPU selection: the daemon's own read-back of what is
+        applied, which is where this page's tuned offset and power cap come
+        from. Nothing here is measured by this process."""
+        if self._gpu is not None and state.gpu != self._gpu:
+            return
+        self._state = state
+        cap = state.power_cap_w
+        offset = state.voltage_offset_mv
+        self.gauges["power_cap_w"].set_value(cap)
+        self.gauges["voltage_offset_mv"].set_value(offset)
+        self._pm_rows["daemon_state"].setText(self._tuned_text())
+        # The offset is what a wake line names, so re-render the wake report
+        # once the daemon's state has caught up with it.
+        self._render_wake_history()
+
+    @Slot(dict)
+    def on_watchdog(self, event: dict) -> None:
+        """Slot for `IpcBridge.watchdog` (`NOTIFY_WATCHDOG`). Only the wake
+        report belongs here (`event: "woke"` with `reapplied`); the thermal
+        and driver-reset events are the alert bar's business."""
+        if event.get("event") != WATCHDOG_EVENT_WOKE:
+            return
+        if self._gpu is not None and event.get("gpu") not in (None, self._gpu):
+            return
+        self._wake_lines.appendleft(self._wake_line(event))
+        self._render_wake_history()
+
+    @Slot(dict)
+    def on_daemon_log(self, entry: dict) -> None:
+        """Slot for `IpcBridge.log` (`NOTIFY_DAEMON_LOG`): the journal tail,
+        newest at the bottom, bounded at `JOURNAL_MAX_LINES`."""
+        level = str(entry.get("level", "info"))
+        message = str(entry.get("message", ""))
+        self._journal_count += 1
+        self.journal_view.appendPlainText(f"[{level}] {message}")
+        scrollbar = self.journal_view.verticalScrollBar()
+        if scrollbar is not None:
+            scrollbar.setValue(scrollbar.maximum())
+        self.journal_toggle.setText(self._journal_label_text())
+
+    # -- rendering helpers -------------------------------------------------
+
+    def _render_power_pill(self) -> None:
+        """Render the power-state pill, and claim nothing it was not told."""
+        if self._awake is None:
+            _set_pill(
+                self.header.power_pill,
+                f"power: {PILL_UNKNOWN}",
+                PILL_UNKNOWN,
+                "no telemetry has arrived yet",
+            )
+            return
+        if not self._awake:
+            _set_pill(
+                self.header.power_pill,
+                "power: asleep (runtime-suspended)",
+                PILL_ASLEEP,
+                "the daemon reports the card runtime-suspended",
+            )
+            return
+        if self._power_hold is True:
+            _set_pill(
+                self.header.power_pill,
+                "power: active, held awake",
+                PILL_HELD,
+                "the daemon's VRAM eviction guard is holding the card awake on purpose",
+            )
+            return
+        detail = "the daemon reports the card active"
+        if self._power_hold is None:
+            detail += "; it has not reported whether the eviction guard is holding it"
+        _set_pill(self.header.power_pill, "power: active", PILL_ACTIVE, detail)
+
+    def _render_telemetry_row(self, sample: TelemetrySample) -> None:
+        state = "awake" if sample.awake else "asleep (runtime-suspended)"
+        text = f"{state}, last sample ts={sample.ts:.1f}"
+        if sample.stale_s > 0.0:
+            text += f", a reading the daemon is holding ({sample.stale_s:.0f} s old)"
+        self._pm_rows["telemetry"].setText(text)
+
+    def _tuned_text(self) -> str:
+        """The daemon's tuned values, as its own state response carries
+        them, or the placeholder when it has not reported any."""
+        state = self._state
+        if state is None:
+            return UNKNOWN_TEXT
+        parts: list[str] = []
+        if state.voltage_offset_mv is not None:
+            parts.append(f"{int(state.voltage_offset_mv):+d} mV")
+        if state.power_cap_w is not None:
+            parts.append(f"{state.power_cap_w:g} W")
+        if not parts:
+            return UNKNOWN_TEXT
+        return "tuned to " + " / ".join(parts)
+
+    def _wake_line(self, event: dict) -> str:
+        """One wake report as a readable line. `reapplied` decides between
+        the two honest outcomes; when the daemon did re-apply and we know
+        the offset it re-applied, the line names it."""
+        reapplied = event.get("reapplied")
+        if reapplied is True:
+            offset = self._state.voltage_offset_mv if self._state is not None else None
+            if offset is None:
+                return "woke and re-applied the tuning"
+            return f"woke and re-applied {int(offset):+d} mV"
+        if reapplied is False:
+            return "woke and re-apply FAILED"
+        return "woke from runtime suspend (no re-apply result reported)"
+
+    def _render_wake_history(self) -> None:
+        self._pm_rows["latest_wake"].setText(
+            self._wake_lines[0] if self._wake_lines else NO_WAKE_REPORTED
+        )
+        if len(self._wake_lines) > 1:
+            older = "\n".join(f"  {line}" for line in list(self._wake_lines)[1:])
+            self._wake_history_label.setText(f"older wakes:\n{older}")
+        else:
+            self._wake_history_label.setText("")
+
+    def _subscribed_hz(self) -> float | None:
+        """The notification rate the bridge has asked the daemon for, read
+        from the bridge's own local bookkeeping. Reading it never touches
+        the daemon and never touches hardware, which is why the trace header
+        can state the cadence without anyone polling anything."""
+        if self._bridge is None or self._gpu is None:
+            return None
+        getter = getattr(self._bridge, "subscribed_hz", None)
+        if getter is None:
+            return None
+        try:
+            return getter(self._gpu)
+        except Exception:  # noqa: BLE001 - an unreadable cadence is not fatal
+            log.debug("could not read the subscribed telemetry rate", exc_info=True)
+            return None
+
+    def _interval_text(self) -> str:
+        hz = self._subscribed_hz()
+        if hz is None or hz <= 0:
+            return "at the daemon's chosen rate"
+        return f"every {1.0 / hz:.1f} s"
+
+    def _update_trace_header(self) -> None:
+        """State the sampling discipline in plain words, from what actually
+        arrived: the rate the bridge subscribed at, and how old the reading
+        in the last sample is (the daemon's own `stale_s` plus the time
+        since it arrived)."""
+        if self._last_sample_stale_s is None:
+            self._trace_header_label.setText(
+                "no samples yet; this view never reads the sensors itself"
+            )
+            return
+        elapsed = max(0.0, time.monotonic() - (self._last_sample_wall or 0.0))
+        age = self._last_sample_stale_s + elapsed
+        interval = self._interval_text()
+        if self._last_sample_stale_s > 0.0:
+            self._trace_header_label.setText(
+                f"notifying {interval}, holding a {age:.0f} s old reading so the card can sleep "
+                f"(longest real gap seen: {self._max_stale_s:.0f} s)"
+            )
+            return
+        self._trace_header_label.setText(
+            f"notifying {interval}, last real sensor read {age:.0f} s ago"
+        )
+
+    def _journal_label_text(self) -> str:
+        if self._journal_count <= 0:
+            return "Journal: no events yet"
+        plural = "event" if self._journal_count == 1 else "events"
+        return f"Journal: {self._journal_count} {plural}"
+
+    @Slot(bool)
+    def _on_journal_toggled(self, checked: bool) -> None:
+        self.journal_view.setVisible(checked)
+
+    # -- render loop -------------------------------------------------------
 
     @Slot(bool)
     def _on_raw_toggled(self, _checked: bool) -> None:
@@ -490,8 +1153,8 @@ class TelemetryHud(QWidget):
     def _apply_window_axis(self) -> None:
         """Apply the currently selected window to every plot's fixed view
         range and tick set (W6c spec item 3). Called once at construction
-        and again only when the window selector changes -- never on every
-        render tick -- so the axis never appears to move on its own.
+        and again only when the window selector changes, never on every
+        render tick, so the axis never appears to move on its own.
 
         The y range is re-pinned here too, from each metric's own display
         bounds, so the left axis always carries its real unit.

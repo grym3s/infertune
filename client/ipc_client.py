@@ -392,6 +392,16 @@ class IpcBridge(QObject):
     def loop(self) -> asyncio.AbstractEventLoop | None:
         return self._thread.loop
 
+    def subscribed_hz(self, gpu: str) -> float | None:
+        """The telemetry rate this bridge has asked the daemon for on `gpu`,
+        or None when it has not subscribed.
+
+        Pure local bookkeeping: reading it never touches the daemon and
+        never reads hardware. It exists so a view can state the notification
+        cadence it is actually being fed at instead of hardcoding a claim.
+        """
+        return self._subscriptions.get(gpu)
+
     # -- lifecycle -------------------------------------------------------
 
     def start(self) -> None:

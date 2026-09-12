@@ -28,7 +28,7 @@ QListWidget#SidebarNav {
 }
 
 QListWidget#SidebarNav::item {
-    padding: 10px 12px;
+    padding: 8px 10px;
     border-radius: 6px;
     margin: 2px 0;
     color: #b7bcc7;
@@ -63,6 +63,96 @@ QGroupBox::title {
     left: 10px;
     padding: 0 4px;
     color: #b7bcc7;
+}
+
+/* ---- Dashboard: device header, cards, pills -------------------------- */
+
+QFrame#DeviceHeader {
+    background-color: #12161b;
+    border: 1px solid #22262f;
+    border-radius: 10px;
+}
+
+QLabel#DeviceAccent {
+    background-color: #ff6a00;
+    border-radius: 3px;
+}
+
+QLabel#DeviceName {
+    font-size: 16px;
+    font-weight: 700;
+    color: #ffffff;
+}
+
+QLabel#DeviceAddress {
+    color: #8a96a3;
+    font-family: "JetBrains Mono", "Consolas", "DejaVu Sans Mono", monospace;
+    font-size: 12px;
+}
+
+QLabel#StatusPill {
+    background-color: #171a21;
+    border: 1px solid #2c313c;
+    border-radius: 9px;
+    padding: 3px 12px;
+    color: #b7bcc7;
+    font-weight: 600;
+    font-size: 12px;
+}
+
+QLabel#StatusPill[state="ok"] {
+    background-color: #14301f;
+    border-color: #2f7a4d;
+    color: #7fe0a6;
+}
+
+QLabel#StatusPill[state="active"] {
+    background-color: #33261a;
+    border-color: #7a4a10;
+    color: #ffb066;
+}
+
+QLabel#StatusPill[state="asleep"] {
+    background-color: #0f2436;
+    border-color: #2b5f87;
+    color: #7fc4ff;
+}
+
+QLabel#StatusPill[state="held"] {
+    background-color: #3a2a05;
+    border-color: #7a5a10;
+    color: #ffcc55;
+}
+
+QLabel#StatusPill[state="down"] {
+    background-color: #351a1a;
+    border-color: #7a2b2b;
+    color: #ff8f8f;
+}
+
+QLabel#CardTitle {
+    color: #8a96a3;
+    font-weight: 700;
+    font-size: 11px;
+}
+
+QLabel#RowLabel, QLabel#TraceHint {
+    color: #8a96a3;
+    font-size: 12px;
+}
+
+QLabel#WakeHistory {
+    color: #8a96a3;
+    font-family: "JetBrains Mono", "Consolas", "DejaVu Sans Mono", monospace;
+    font-size: 12px;
+}
+
+QPlainTextEdit#JournalView {
+    background-color: #0a0d11;
+    border: 1px solid #22262f;
+    border-radius: 6px;
+    font-family: "JetBrains Mono", "Consolas", "DejaVu Sans Mono", monospace;
+    font-size: 12px;
 }
 
 /* ---- Connection banner --------------------------------------------- */

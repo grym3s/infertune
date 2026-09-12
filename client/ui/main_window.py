@@ -16,7 +16,7 @@ from __future__ import annotations
 import logging
 from typing import Callable
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QTimer, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
@@ -37,6 +37,7 @@ from shared.protocol import (
     GpuInfo,
     GpuState,
     METHOD_DAEMON_STATUS,
+    METHOD_GET_STATE,
     METHOD_SHUTDOWN,
 )
 
@@ -66,6 +67,16 @@ NAV_PAGES = [
 #: How often DaemonPage polls `daemon_status` for a live uptime/connections
 #: readout (in addition to the manual Refresh button and daemon_log tail).
 DAEMON_STATUS_POLL_MS = 3000
+
+#: Sidebar width, px. Narrower than it used to be: the Dashboard is dense,
+#: so the nav only needs to fit its own nine labels.
+NAV_WIDTH = 148
+
+#: The telemetry notification rate the window subscribes at, in Hz. The only
+#: subscriber is this process, so 2.0 Hz (the protocol's maximum) is what the
+#: daemon broadcasts to us; the Dashboard's live trace header states this
+#: rate back in plain words rather than claiming a cadence of its own.
+TELEMETRY_HZ = 2.0
 
 #: Placeholder gpu id used to construct GPU-aware widgets before the real
 #: gpu list arrives from `list_gpus`; every such widget is re-targeted via
@@ -109,11 +120,25 @@ def _permission_denied_message(reason: str) -> str:
 
 class ConnectionBanner(QWidget):
     """Top banner shown while disconnected, with "Launch tunerd" and "Use
-    mock mode" actions (docs/ARCHITECTURE.md "Connection loss")."""
+    mock mode" actions (docs/ARCHITECTURE.md "Connection loss").
+
+    It is also the single source of the Dashboard's compact daemon pill:
+    `pill_changed` carries (text, state, tooltip) derived from the same
+    message the banner is showing, so the pill never renders a second,
+    possibly contradictory, description of the connection state.
+    """
+
+    #: (text, state, tooltip) for the Dashboard's daemon status pill. The
+    #: state string is a stylesheet hook (`[state="..."]`), not a claim.
+    pill_changed = Signal(str, str, str)
 
     def __init__(self, on_launch: Callable[[], None], on_mock: Callable[[], None], parent: QWidget | None = None):
         super().__init__(parent)
         self.setObjectName("ConnectionBanner")
+        #: None until the window reports a connection outcome: "unknown"
+        #: is the honest initial answer, not "disconnected".
+        self._connected: bool | None = None
+        self._detail = ""
         layout = QHBoxLayout(self)
         layout.setContentsMargins(12, 8, 12, 8)
         self.text_label = QLabel("Not connected to tunerd.")
@@ -135,6 +160,33 @@ class ConnectionBanner(QWidget):
         mode" remains available."""
         self.text_label.setText(text)
         self.launch_button.setVisible(offer_launch)
+        if self._connected is False:
+            # The banner's wording just changed; carry it to the pill, whose
+            # tooltip is that wording.
+            self.pill_changed.emit(*self.pill())
+
+    def set_connected(self, connected: bool, *, detail: str = "") -> None:
+        """Record the connection outcome, show or hide the banner, and
+        emit the compact pill for it. `detail` is appended to the pill's
+        text, e.g. the daemon pid."""
+        self._connected = connected
+        self._detail = detail
+        self.setVisible(not connected)
+        self.pill_changed.emit(*self.pill())
+
+    def pill(self) -> tuple[str, str, str]:
+        """(text, state, tooltip) for the Dashboard's daemon status pill.
+
+        While disconnected the tooltip is the banner's own message, so the
+        one reason the window worked out (permission denied, socket
+        missing, ...) is never recomputed in a second place.
+        """
+        if self._connected is True:
+            suffix = f", pid {self._detail}" if self._detail else ""
+            return f"connected{suffix}", "ok", "tunerd is connected"
+        if self._connected is False:
+            return "disconnected", "down", self.text_label.text()
+        return "unknown", "unknown", "the daemon has not reported its state yet"
 
 
 class WatchdogAlertBar(QWidget):
@@ -168,8 +220,14 @@ class WatchdogAlertBar(QWidget):
 
 class DaemonPage(QWidget):
     """Daemon page: live `daemon_status` (uptime, connections, driver,
-    watchdog) polled on a timer, a `daemon_log` tail, and Shutdown/Restart
-    controls."""
+    watchdog, eviction guard) polled on a timer, a `daemon_log` tail, and
+    Shutdown/Restart controls."""
+
+    #: Emitted with the daemon's `eviction_guard.gpus` map from a
+    #: `daemon_status` response. It rides on the poll this page already
+    #: makes, so the Dashboard's power pill can honestly say "held awake"
+    #: without issuing a request of its own and without reading anything.
+    guard_state = Signal(object)
 
     def __init__(
         self,
@@ -246,6 +304,11 @@ class DaemonPage(QWidget):
             f"gpus: {', '.join(status['gpus'])}\n"
             f"watchdog armed: {watchdog['armed']}  last_event: {watchdog['last_event']}"
         )
+        guard = status.get("eviction_guard")
+        gpus = guard.get("gpus") if isinstance(guard, dict) else None
+        if isinstance(gpus, dict):
+            # Read-only, and only what the daemon measured itself.
+            self.guard_state.emit(gpus)
 
     def _on_error(self, message: str) -> None:
         self.status_label.setText(f"error: {message}")
@@ -328,7 +391,7 @@ class MainWindow(QMainWindow):
 
         self.nav = QListWidget()
         self.nav.setObjectName("SidebarNav")
-        self.nav.setFixedWidth(180)
+        self.nav.setFixedWidth(NAV_WIDTH)
         for name in NAV_PAGES:
             QListWidgetItem(name, self.nav)
         body_layout.addWidget(self.nav)
@@ -336,7 +399,7 @@ class MainWindow(QMainWindow):
         self.stack = QStackedWidget()
         body_layout.addWidget(self.stack, 1)
 
-        self.telemetry_hud = TelemetryHud()
+        self.telemetry_hud = TelemetryHud(bridge=bridge)
         self.oc_sliders = OcSliders(bridge)
         self.fan_page = FanCurveEditor(bridge, _PENDING_GPU)
         self.profiles_page = ProfileManager(bridge, _PENDING_GPU)
@@ -380,11 +443,22 @@ class MainWindow(QMainWindow):
         bridge.telemetry.connect(self.fan_page.update_telemetry)
         # state_changed -> every widget that renders a GpuState, so no
         # widget's readout can go stale relative to daemon-confirmed
-        # values (including watchdog-driven mutations).
+        # values (including watchdog-driven mutations). The Dashboard's
+        # Runtime PM panel shows the daemon's own tuned offset and power
+        # cap from exactly this, never a reading of its own.
         bridge.state.connect(self.oc_sliders.on_state)
         bridge.state.connect(self._on_state_changed)
+        bridge.state.connect(self.telemetry_hud.on_state)
         bridge.watchdog.connect(self._on_watchdog_event)
+        bridge.watchdog.connect(self.telemetry_hud.on_watchdog)
         bridge.log.connect(self.daemon_page.on_daemon_log)
+        bridge.log.connect(self.telemetry_hud.on_daemon_log)
+        # The Dashboard's daemon pill is the connection banner's own
+        # wording (see ConnectionBanner.pill), never a second copy of it.
+        self.banner.pill_changed.connect(self.telemetry_hud.set_daemon_pill)
+        # "held awake" rides on the daemon_status poll the Daemon page
+        # already makes; the Dashboard issues no request of its own for it.
+        self.daemon_page.guard_state.connect(self._on_guard_state)
 
         # binner.finished -> profile_manager.accept_profile (docs body).
         self.binner_page.sweep_finished.connect(self._on_binner_finished)
@@ -399,7 +473,7 @@ class MainWindow(QMainWindow):
     # -- connection lifecycle -----------------------------------------------
 
     def _on_connected(self, info: DaemonInfo) -> None:
-        self.banner.setVisible(False)
+        self.banner.set_connected(True, detail=str(info.pid))
         self.connection_label.setText("connected")
         self.daemon_info_label.setText(f"tunerd pid={info.pid} v{info.version} ({info.driver})")
         self.daemon_page.set_connected(True)
@@ -415,7 +489,9 @@ class MainWindow(QMainWindow):
             self.banner.set_message(_permission_denied_message(reason), offer_launch=False)
         else:
             self.banner.set_message(f"Not connected to tunerd: {reason}")
-        self.banner.setVisible(True)
+        # Shows the banner and tells the Dashboard's pill the same story
+        # (its tooltip is that banner message).
+        self.banner.set_connected(False)
         self.daemon_page.set_connected(False)
 
     def _on_gpus_error(self, message: str) -> None:
@@ -436,7 +512,13 @@ class MainWindow(QMainWindow):
             idx = next((i for i, g in enumerate(self._known_gpus) if g.id == target), -1)
             if idx >= 0:
                 self.gpu_combo.setCurrentIndex(idx)
+            # `_select_gpu` also hands the Dashboard this card's name and
+            # address, straight from the daemon's own `list_gpus`.
             self._select_gpu(target)
+        else:
+            # No GPU reported at all: the header says so rather than keeping
+            # a name from an earlier connection.
+            self.telemetry_hud.set_gpu_info(None)
 
     def _on_gpu_selected(self, index: int) -> None:
         if index < 0:
@@ -450,12 +532,32 @@ class MainWindow(QMainWindow):
         (docs body: "ensure the gpu selector switches every widget")."""
         self._current_gpu = gpu_id
         self.telemetry_hud.set_gpu(gpu_id)
-        self._bridge.subscribe(gpu_id, 2.0)
+        # The Dashboard's device header carries this card's name and address,
+        # straight from the daemon's own `list_gpus`, so switching GPUs in
+        # the status bar re-labels the header too.
+        self.telemetry_hud.set_gpu_info(
+            next((g for g in self._known_gpus if g.id == gpu_id), None)
+        )
+        self._bridge.subscribe(gpu_id, TELEMETRY_HZ)
+        # One-shot, on a user-visible event and never a timer: the
+        # Dashboard's Runtime PM panel shows the daemon's own last-known
+        # state (the tuned offset and power cap) straight away, instead of
+        # waiting for the next state_changed from a mutation.
+        self._bridge.call(
+            METHOD_GET_STATE, {"gpu": gpu_id}, self._on_dashboard_state, self._on_gpus_error
+        )
         self.oc_sliders.set_gpu(gpu_id)
         self.fan_page.set_gpu(gpu_id)
         self.profiles_page.set_gpu(gpu_id)
         self.profiles_page.refresh()
         self.binner_page.set_gpu(gpu_id)
+
+    def _on_dashboard_state(self, state_dict: dict) -> None:
+        """Feed the Dashboard the daemon's read-back `GpuState`."""
+        try:
+            self.telemetry_hud.on_state(GpuState.from_dict(state_dict))
+        except (KeyError, ValueError, TypeError) as exc:
+            log.warning("ignoring malformed get_state result: %s", exc)
 
     # -- state_changed / watchdog fan-out ------------------------------------
 
@@ -465,6 +567,14 @@ class MainWindow(QMainWindow):
         if state.gpu != self._current_gpu:
             return
         self.fan_page.on_state_changed(state)
+
+    def _on_guard_state(self, gpus: dict) -> None:
+        """The daemon's eviction-guard status for the selected card, so the
+        Dashboard's power pill can say "held awake" when the daemon says so
+        and claim nothing when it has not reported."""
+        entry = gpus.get(self._current_gpu) if self._current_gpu else None
+        holding = bool(entry.get("holding")) if isinstance(entry, dict) else None
+        self.telemetry_hud.set_guard_holding(holding)
 
     def _on_watchdog_event(self, event: dict) -> None:
         self.alert_bar.show_event(event)
