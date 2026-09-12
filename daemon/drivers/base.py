@@ -41,16 +41,34 @@ class VramInUseMeasurement:
     taken, in which case `reason` says why. `reason` is never empty and is
     always safe to log, so an unknown measurement can be reported honestly
     instead of being turned into a fabricated 0.
+
+    `sources` names the source(s) that actually contributed (for example
+    `("procfs-drm-fdinfo",)`), so a caller and the UI can see what the number
+    was built from rather than trusting an anonymous integer.
+
+    `complete` says whether that measurement covers the whole device. False
+    means the value is a LOWER BOUND: the scan is known to have missed
+    something (an unreadable process, a client with no VRAM field), so the
+    true figure is at least `bytes` and may be higher. The eviction guard
+    treats a lower bound accordingly: it may engage a hold on one (the true
+    value is at least as large, so engaging stays on the safe side) but it
+    must never release a hold on one, because releasing on an
+    under-measurement is exactly the direction that recreates the freeze.
+    A measurement with `bytes is None` is never complete.
     """
 
     bytes: int | None
     reason: str
+    sources: tuple[str, ...] = ()
+    complete: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.reason, str) or not self.reason.strip():
             raise ValueError("a VRAM-in-use measurement must carry a reason")
         if self.bytes is not None and self.bytes < 0:
             raise ValueError(f"VRAM in use cannot be negative ({self.bytes})")
+        if self.bytes is None and self.complete:
+            raise ValueError("an unknown VRAM-in-use measurement cannot be complete")
 
 
 class BaseDriver(ABC):
@@ -212,11 +230,32 @@ class BaseDriver(ABC):
         The result is a `VramInUseMeasurement`: `.bytes` is the measurement,
         or None when it cannot be taken, with `.reason` always explaining
         which. None never means zero; a caller must not substitute one.
+        `.sources` and `.complete` say what the number was built from and
+        whether it covers the whole device (see `VramInUseMeasurement`).
         """
         return VramInUseMeasurement(
             None,
             f"driver {self.name!r} has no PM-safe VRAM-in-use source for {gpu}",
         )
+
+    def read_vram_in_use_confirm_bytes(self, gpu: str) -> int | None:
+        """Device-wide VRAM in use on `gpu` in bytes, from a PM-REFERENCING
+        source, or None when it is unavailable.
+
+        This is the opt-in coverage confirm for the eviction guard, and it is
+        deliberately NOT PM-safe: on Linux it reads amdgpu's
+        `mem_info_vram_used`, which takes a runtime-PM reference and re-arms
+        the card's 5 s autosuspend timer. It exists because the PM-safe
+        fdinfo aggregate cannot see clients that allocate through ROCm/KFD,
+        so on an AI box the safe source can read far below the truth.
+
+        Contract for callers (docs/SAFETY.md S7): call this at most once per
+        configured confirm interval (>= 60 s), only after `is_awake()` has
+        confirmed the card is already active, and never as a way to wake a
+        sleeping card. It is off by default; a driver that has no such source
+        returns None.
+        """
+        return None
 
     def read_gtt_total_bytes(self, gpu: str) -> int | None:
         """Total GTT (Graphics Translation Table) size for `gpu`, in bytes,

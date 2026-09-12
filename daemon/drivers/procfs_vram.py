@@ -38,6 +38,28 @@ same aggregation correctly for months):
 - Every failure is per item and never raises: a process can exit mid-scan, a
   fd can be closed between readdir and readlink, and `/proc` itself can be
   unreadable. None of those may end the daemon.
+
+THE RESIDUAL BLIND SPOT, which every caller has to know about
+------------------------------------------------------------
+This is not the same quantity the guard used to measure, and it is smaller.
+`mem_info_vram_used` is the device-wide allocation: scanout and display
+buffers, kernel allocations, and buffers whose owning client no longer has a
+live file descriptor. This module sums per-client `drm-total-vram` instead,
+so anything the kernel does not attribute to a live DRM client is missing,
+and so is every client that exposes no `drm-` fields at all. Verified on the
+target machine: a process allocating through ROCm/KFD (the live llama-server
+holding the R9700) publishes NO `drm-` fields, so the aggregate is blind to
+exactly the AI workloads this project exists for. Measured side by side on
+that card while idle: this aggregate reported 831,488 bytes where
+`mem_info_vram_used` reported 59,912,192 bytes.
+
+The error direction is therefore always UNDER-measurement. Every value this
+module returns is a LOWER BOUND, which is why `VramInUseMeasurement.complete`
+exists and why the reason string says so: the guard may engage a hold on a
+lower bound (the truth is at least that large) but must never release one on
+a partial measurement. Closing the gap needs coverage, not a different
+threshold: see the opt-in `EVICT_GUARD_CONFIRM_S` confirm in
+`daemon/config.py` and docs/SAFETY.md S7.
 """
 
 from __future__ import annotations
@@ -54,6 +76,18 @@ PROC_ROOT = pathlib.Path("/proc")
 DRM_FD_TARGET_PREFIX = "/dev/dri/"
 
 BYTES_PER_KIB = 1024
+
+#: Name this source reports in `VramInUseMeasurement.sources`.
+SOURCE_NAME = "procfs-drm-fdinfo"
+
+#: The residual blind spot, in the words the daemon logs and the UI shows.
+#: Deliberately part of every reason string this module returns, so nobody
+#: can read the number as a device-wide total (see the module docstring).
+BLIND_SPOT_NOTE = (
+    "a lower bound: clients allocating through ROCm/KFD expose no drm- fields, and "
+    "device-wide allocations (scanout, display, kernel) belong to no client, so "
+    "neither is counted"
+)
 
 _FIELD_PDEV = "drm-pdev"
 _FIELD_CLIENT_ID = "drm-client-id"
@@ -121,6 +155,15 @@ def measure_vram_in_use_bytes(
     unique DRM client of that device (0 when the scan is complete and no
     client has the device open), or None when that cannot be honestly
     measured, with `.reason` always explaining which it is.
+
+    `.complete` is True only when the scan covered everything it found: every
+    process fd directory listed, every DRM fdinfo block read, every block
+    carrying both an attribution (`drm-pdev` plus `drm-client-id`) and a VRAM
+    field. A DRM fd whose block carries no `drm-` fields at all, which is how
+    a ROCm/KFD client appears, makes the result incomplete: it is an
+    unattributable client that may be holding any amount of VRAM. Even a
+    complete result is still a lower bound on device-wide usage, per
+    `BLIND_SPOT_NOTE` and the module docstring.
     """
     proc_root = pathlib.Path(proc_root)
     try:
@@ -146,6 +189,12 @@ def measure_vram_in_use_bytes(
     #: Whether any fdinfo block at all carried `drm-pdev`. Without it no
     #: client can be attributed to a device, so the whole scan is unknown.
     pdev_seen = False
+    #: DRM fdinfo blocks that were read but carry no usable attribution
+    #: (`drm-pdev` or `drm-client-id` missing). This is how a ROCm/KFD client
+    #: shows up: a live DRM fd whose block has no `drm-` fields at all. Such
+    #: a client may hold any amount of VRAM on this device, so its presence
+    #: makes the scan incomplete rather than being silently ignored.
+    unattributed_blocks = 0
 
     for entry in entries:
         if not entry.name.isdigit():
@@ -179,7 +228,10 @@ def measure_vram_in_use_bytes(
             pdev, client_id, kib = _parse_fdinfo_block(text)
             if pdev is not None:
                 pdev_seen = True
-            if pdev != pci_addr or client_id is None:
+            if pdev is None or client_id is None:
+                unattributed_blocks += 1
+                continue
+            if pdev != pci_addr:
                 continue
             if kib is None:
                 fieldless_clients.add(client_id)
@@ -187,16 +239,44 @@ def measure_vram_in_use_bytes(
             if client_id not in clients or kib > clients[client_id]:
                 clients[client_id] = kib
 
+    gaps: list[str] = []
+    if fieldless_clients:
+        gaps.append(f"{len(fieldless_clients)} client(s) without a VRAM field were not counted")
+    if unattributed_blocks:
+        gaps.append(
+            f"{unattributed_blocks} DRM fd(s) expose no drm- attribution at all "
+            "(a ROCm/KFD client looks exactly like this) and may hold VRAM on this device"
+        )
+    if unreadable_blocks:
+        gaps.append(f"{unreadable_blocks} fdinfo block(s) were unreadable")
+    if unreadable_fd_dirs:
+        gaps.append(f"{unreadable_fd_dirs} process fd director(ies) were unreadable")
+
     if drm_fds_seen == 0 and unreadable_fd_dirs == 0:
         # The scan looked at every process and found no DRM fd at all: no
         # client has a GPU open, so nothing of ours is resident. This is the
         # complete-scan case where 0 is the honest measurement (and the case
         # that lets a hold be dropped after the client that caused it exits).
         return VramInUseMeasurement(
-            0, f"no DRM client fd is open under {proc_root}, so nothing is resident"
+            0,
+            f"no DRM client fd is open under {proc_root}, so nothing is resident",
+            sources=(SOURCE_NAME,),
+            complete=True,
         )
 
-    if drm_fds_seen and not pdev_seen:
+    if blocks_parsed == 0:
+        # Nothing was readable, so there is nothing to attribute: this is an
+        # unknown before it is anything else, whatever the blocks would have
+        # said. Checked ahead of the drm-pdev branch below, which only makes
+        # sense once at least one block has actually been parsed.
+        return VramInUseMeasurement(
+            None,
+            f"the DRM fdinfo of every DRM fd found under {proc_root} could not be read "
+            f"({unreadable_blocks} block(s), {unreadable_fd_dirs} process fd director(ies)), "
+            "so VRAM in use is unknown",
+        )
+
+    if not pdev_seen:
         return VramInUseMeasurement(
             None,
             "no DRM fdinfo block exposed a drm-pdev field, so no client can be "
@@ -205,20 +285,13 @@ def measure_vram_in_use_bytes(
 
     if clients:
         total_kib = sum(clients.values())
-        notes: list[str] = []
-        if fieldless_clients:
-            notes.append(
-                f"{len(fieldless_clients)} client(s) without a VRAM field were not counted"
-            )
-        if unreadable_blocks:
-            notes.append(f"{unreadable_blocks} fdinfo block(s) were unreadable")
-        if unreadable_fd_dirs:
-            notes.append(f"{unreadable_fd_dirs} process fd director(ies) were unreadable")
-        detail = f" ({'; '.join(notes)})" if notes else ""
+        detail = f" ({'; '.join(gaps)})" if gaps else ""
         return VramInUseMeasurement(
             total_kib * BYTES_PER_KIB,
             f"{len(clients)} DRM client(s) of {pci_addr} hold "
-            f"{total_kib * BYTES_PER_KIB} bytes{detail}",
+            f"{total_kib * BYTES_PER_KIB} bytes{detail}; {BLIND_SPOT_NOTE}",
+            sources=(SOURCE_NAME,),
+            complete=not gaps,
         )
 
     if fieldless_clients:
@@ -228,15 +301,19 @@ def measure_vram_in_use_bytes(
             "drm-total-vram nor drm-memory-vram, so their VRAM in use is unknown",
         )
 
-    if unreadable_blocks or unreadable_fd_dirs:
+    if gaps:
+        # Nothing was attributed to this device and the scan has holes in it.
+        # Reporting 0 here would be a fabricated "idle card": the missing
+        # pieces are exactly where a ROCm/KFD client would have been.
         return VramInUseMeasurement(
             None,
-            f"DRM fdinfo under {proc_root} could not be read "
-            f"({unreadable_blocks} block(s), {unreadable_fd_dirs} process fd director(ies)), "
-            "so VRAM in use is unknown",
+            f"DRM fdinfo under {proc_root} could not be read completely "
+            f"({'; '.join(gaps)}), so VRAM in use is unknown",
         )
 
     return VramInUseMeasurement(
         0,
         f"no DRM client fd for {pci_addr} is open under {proc_root}, so nothing is resident",
+        sources=(SOURCE_NAME,),
+        complete=True,
     )

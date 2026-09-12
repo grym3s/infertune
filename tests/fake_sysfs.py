@@ -42,6 +42,13 @@ DISCRETE_CLASS = "0x030000"
 IGPU_DEVICE = "0x164e"
 IGPU_CLASS = "0x030000"
 
+#: Total GTT the fake discrete card reports, in bytes: the 16.6 GB (15.5
+#: GiB) of the freeze incident in the project KB note
+#: [[dgpu-vram-eviction-hazard]], the same number `MockDriver` uses, so every
+#: fixture in the suite agrees on one GTT. (The live card measures
+#: 16,631,009,280 bytes, i.e. 15.489 GiB, which is the same setting.)
+DISCRETE_GTT_TOTAL_BYTES = 16_600_000_000
+
 #: Real hardware fact from the task card: an RDNA4 R9700 with kernel
 #: 7.1.9's amdgpu has hwmon pwm1/pwm1_min/pwm1_max/fan1_enable/
 #: fan1_target/fan1_input but NO pwm1_enable, and exposes
@@ -162,6 +169,12 @@ def _build_discrete_card(device_dir: pathlib.Path, sysfs_root: pathlib.Path, sus
     _write(device_dir / "gpu_busy_percent", "17\n")
     _write(device_dir / "mem_info_vram_used", str(2 * 1024 * 1024 * 1024) + "\n")
     _write(device_dir / "mem_info_vram_total", str(32 * 1024 * 1024 * 1024) + "\n")
+    # Total GTT, as the real card reports it: 16,631,009,280 bytes (15.489
+    # GiB) measured on the hazard hardware. The eviction guard cannot
+    # evaluate anything without it, so the fake discrete card has to expose
+    # it exactly like the real one (the fake iGPU deliberately does not, so
+    # the "driver reports no GTT" path still has a device to exercise).
+    _write(device_dir / "mem_info_gtt_total", str(DISCRETE_GTT_TOTAL_BYTES) + "\n")
     _write(device_dir / "pp_od_clk_voltage", OD_CLK_VOLTAGE_TEXT)
     _write(
         device_dir / "pp_dpm_sclk",
