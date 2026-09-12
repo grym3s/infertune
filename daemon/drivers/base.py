@@ -154,6 +154,23 @@ class BaseDriver(ABC):
         """
         return None
 
+    def refresh_limits(self, gpu: str) -> list[str]:
+        """Re-read the limits/ranges that were unknown when `gpu` was last
+        probed, and return the names of those that are now known.
+
+        Called by the watchdog exactly once, immediately after it detects
+        that `gpu` woke from runtime suspend: a card discovered while it was
+        asleep has no power cap range, no OD range and no fan curve range
+        yet, and this is the documented moment to fill them in (docs/SAFETY.md
+        S4). It deliberately is not a timer and not a poll: it runs only on
+        the existing wake detection, so a card that stays asleep is never
+        woken just to be measured.
+
+        A driver whose GPUs have no "discovered while asleep" gap (the mock
+        and Windows drivers) refreshes nothing and returns an empty list.
+        """
+        return []
+
     def read_vram_in_use_bytes(self, gpu: str) -> int | None:
         """Total VRAM currently in use on `gpu`, in bytes, or None.
 

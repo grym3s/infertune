@@ -1,0 +1,533 @@
+"""Startup and limit probing when the target GPU is in runtime suspend (D3cold).
+
+The daemon used to die at startup whenever the R9700 eGPU was in D3cold: a
+single unreadable attribute raised out of `LinuxSysfsDriver._probe_device`,
+out of `list_gpus()` and out of `tunerd.amain`, and the process exited 1:
+
+    File "daemon/tunerd.py", line 212, in amain
+        gpu_infos = driver.list_gpus()
+    File "daemon/drivers/linux_sysfs.py", line 293, in list_gpus
+        handle = self._probe_device(device_dir)
+    File "daemon/drivers/linux_sysfs.py", line 405, in _probe_device
+        lo = int(self._read(cmin)) / 1_000_000
+    shared.protocol.JsonRpcError: [1004] failed reading
+        .../hwmon/hwmon3/power1_cap_min: [Errno 1] Operation not permitted
+
+On this machine the card spends about 88 percent of its time in D3cold, so
+that was the normal case, not an edge case. These tests pin the replacement
+behaviour (docs/SAFETY.md S2/S4):
+
+  - a card that is not provably active at startup is DISCOVERED, never
+    probed: no sensor, hwmon, `pp_od_*`, `gpu_busy_percent` or `mem_info_*`
+    content is read while it is down, because those reads take a runtime-PM
+    reference and destroy the idle behaviour the project protects;
+  - one unreadable attribute degrades to an honest unknown for that single
+    field, WITH a reason, instead of ending the process;
+  - the limits that were unknown while it was asleep are filled in once, on
+    the watchdog's existing wake detector, and never on a new timer or a
+    periodic poll;
+  - a method that needs a still-unknown limit refuses by name rather than
+    validating against a default or a fabricated range;
+  - a read failure is logged and neither the daemon nor the watchdog task
+    stops serving.
+
+Everything here runs against the synthetic sysfs tree in tests/fake_sysfs.py
+or the in-memory mock driver: no real GPU, no service, no root, no writes to
+any real /sys or /proc path.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import pathlib
+import re
+
+import pytest
+
+from daemon.config import DaemonConfig
+from daemon.drivers.linux_sysfs import LinuxSysfsDriver
+from daemon.drivers.mock_driver import MockDriver
+from daemon.state import DaemonState
+from daemon.watchdog import Watchdog
+from shared.protocol import (
+    ERROR_DRIVER_ERROR,
+    ERROR_GPU_ASLEEP,
+    NOTIFY_DAEMON_LOG,
+    NOTIFY_WATCHDOG,
+    WATCHDOG_EVENT_WOKE,
+    JsonRpcError,
+    Limits,
+    Range,
+    TempLimits,
+)
+from tests.fake_sysfs import DISCRETE_PCI_ID, AccessTrackingPath, build_fake_sysfs
+
+
+#: docs/SAFETY.md S2: the only files this driver may read while the card is
+#: not provably active. Everything else must be an existence check (which
+#: never invokes the attribute's show() and never wakes the card).
+_PM_SAFE_RELATIVE = {
+    f"bus/pci/devices/{DISCRETE_PCI_ID}/power/runtime_status",
+    f"bus/pci/devices/{DISCRETE_PCI_ID}/power_state",
+    f"bus/pci/devices/{DISCRETE_PCI_ID}/power/control",
+    f"bus/pci/devices/{DISCRETE_PCI_ID}/power/runtime_suspended_time",
+}
+
+#: Path fragments that only ever appear in a sensor or limit attribute. A
+#: read of any of these while the card is asleep is the bug this module
+#: exists to prevent.
+_SENSOR_OR_LIMIT_MARKERS = (
+    "hwmon",
+    "pp_od_clk_voltage",
+    "pp_dpm_",
+    "gpu_busy_percent",
+    "mem_info_",
+)
+
+
+class _FakeClock:
+    """Injected monotonic clock: tests advance it instead of sleeping."""
+
+    def __init__(self, start: float = 0.0):
+        self.t = start
+
+    def __call__(self) -> float:
+        return self.t
+
+    def advance(self, seconds: float) -> None:
+        self.t += seconds
+
+
+class _Notifier:
+    """Captures every notification the watchdog emits."""
+
+    def __init__(self):
+        self.events: list[tuple[str, dict]] = []
+
+    async def __call__(self, method: str, params: dict) -> None:
+        self.events.append((method, params))
+
+    def messages(self) -> list[str]:
+        return [p.get("message", "") for m, p in self.events if m == NOTIFY_DAEMON_LOG]
+
+
+def _watchdog_for(driver, tmp_path, clock: _FakeClock, notifier: _Notifier, gpu_ids: list[str]) -> Watchdog:
+    """A watchdog with the eviction guard off, a fake clock, and a settle
+    that advances that clock instead of really sleeping."""
+    state = DaemonState(str(tmp_path / "state"))
+
+    async def _sleep(seconds: float) -> None:
+        clock.advance(seconds)
+        await asyncio.sleep(0)
+
+    return Watchdog(
+        driver,
+        state,
+        notifier,
+        gpu_ids,
+        poll_interval_s=0.01,
+        time_fn=clock,
+        telemetry_source=None,
+        guard_config=DaemonConfig(evict_guard=False),
+        sleep_fn=_sleep,
+    )
+
+
+def _make_unreadable(path: pathlib.Path) -> None:
+    """Replace one synthetic sysfs attribute with a directory of the same name.
+
+    The attribute still exists (`exists()` is True, so the PM-safe capability
+    detection and any `stat()` are unaffected), but reading its content
+    raises `IsADirectoryError`. That is the same shape of failure as the
+    measured `EPERM` from the D3cold card: the attribute is there and the
+    read is refused.
+    """
+    path.unlink()
+    path.mkdir()
+
+
+def _discrete_reads(paths: list[str]) -> list[str]:
+    return [path for path in paths if DISCRETE_PCI_ID in path]
+
+
+def no_em_dash(text: str) -> bool:
+    """True when `text` contains no em dash (house style: plain English)."""
+    return not re.search("\u2014", text)
+
+
+def _assert_no_sensor_or_limit_read(paths: list[str]) -> None:
+    """None of the recorded read paths may be a sensor or limit attribute.
+
+    Uses the exact list from the module docstring so a new read sneaking into
+    the asleep path fails loudly instead of silently taking a runtime-PM
+    reference.
+    """
+    for path in paths:
+        for marker in _SENSOR_OR_LIMIT_MARKERS:
+            assert marker not in path, f"read a sensor or limit attribute while the card was asleep: {path}"
+
+
+# ---------------------------------------------------------------------------
+# Startup with the card asleep
+# ---------------------------------------------------------------------------
+
+
+def test_startup_with_the_target_card_asleep_lists_it_instead_of_raising(tmp_path):
+    """The regression test for the traceback above: `list_gpus()` at startup
+    must return the sleeping card as an entry, not raise."""
+    sysfs_root = build_fake_sysfs(tmp_path, discrete_suspended=True)
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False)
+
+    gpus = driver.list_gpus()  # must not raise
+
+    entry = next(g for g in gpus if g.id == DISCRETE_PCI_ID)
+    assert entry.driver == "amdgpu"
+    # Capabilities come from PM-safe existence checks, so the GUI still sees
+    # what the card can do even though nothing of it was read.
+    assert entry.supports.power_cap is True
+    assert entry.supports.runtime_pm is True
+    assert driver.is_awake(DISCRETE_PCI_ID) is False
+
+
+def test_startup_with_a_mock_gpu_asleep_succeeds_and_yields_an_entry(tmp_path):
+    """The same startup step against the mock driver with its emulated
+    runtime PM actually suspended."""
+    clock = _FakeClock()
+    driver = MockDriver(num_gpus=1, now_fn=clock, seed=11)
+    gpu = driver.list_gpus()[0].id
+    driver.set_test_load_override(gpu, 0.0)
+    clock.advance(60.0)  # well past the mock's 20 s idle-suspend threshold
+    driver.get_state(gpu)  # step the model so its PM state is evaluated
+    assert driver.is_awake(gpu) is False
+
+    gpus = driver.list_gpus()  # must not raise
+    assert [g.id for g in gpus] == [gpu]
+    assert driver.read_runtime_suspended_time_s(gpu) is not None
+
+
+def test_an_unreadable_power1_cap_min_degrades_to_an_unknown_with_a_reason(tmp_path):
+    """The exact measured failure: `power1_cap_min` exists but its read fails.
+    The range becomes an honest unknown with a reason, and the process lives."""
+    sysfs_root = build_fake_sysfs(tmp_path)
+    hwmon = sysfs_root / "bus" / "pci" / "devices" / DISCRETE_PCI_ID / "hwmon" / "hwmon0"
+    _make_unreadable(hwmon / "power1_cap_min")
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False)
+
+    gpus = driver.list_gpus()  # must not raise
+
+    entry = next(g for g in gpus if g.id == DISCRETE_PCI_ID)
+    assert entry.supports.power_cap is True, "the attribute exists, so the card has a power cap"
+
+    limits = driver.get_limits(DISCRETE_PCI_ID)
+    assert limits.power_cap_w.min is None
+    assert limits.power_cap_w.max is None
+    reason = limits.unknown_reasons["power_cap_range_w"]
+    assert reason, "an unknown limit must always carry a non-empty reason"
+    assert "power1_cap_min" in reason
+    # Never a fabricated value: a 0 W range would look clamp-acceptable.
+    assert limits.power_cap_w.min != 0.0
+    assert limits.power_cap_w.max != 0.0
+
+
+def test_startup_with_the_card_asleep_performs_no_sensor_or_hwmon_read(tmp_path):
+    """A driver spy on the single read funnel proves the whole startup path
+    touches no sensor and no hwmon content while the card is not active.
+
+    Those reads are what take a runtime-PM reference, so a single one of them
+    during discovery destroys the D3cold idle behaviour the project protects.
+    """
+    sysfs_root = build_fake_sysfs(tmp_path, discrete_suspended=True)
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False)
+
+    reads: list[str] = []
+    real_read = driver._read
+
+    def spy(path):
+        reads.append(str(path))
+        return real_read(path)
+
+    driver._read = spy  # type: ignore[assignment]
+    try:
+        gpus = driver.list_gpus()
+        driver.get_limits(DISCRETE_PCI_ID)
+        driver.get_state(DISCRETE_PCI_ID)
+        assert driver.is_awake(DISCRETE_PCI_ID) is False
+    finally:
+        driver._read = real_read
+
+    assert gpus, "the sleeping card must still be discovered"
+    discrete = _discrete_reads(reads)
+    assert discrete, "expected the PM-safe identity files to be read"
+    _assert_no_sensor_or_limit_read(discrete)
+
+
+def test_startup_access_tracking_confirms_the_pm_safe_read_set(tmp_path):
+    """The same guarantee through the fake sysfs tree's own access tracker:
+    the sleeping card's reads are the PM-safe files and the identity files,
+    and nothing else."""
+    sysfs_root = build_fake_sysfs(tmp_path, discrete_suspended=True)
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False)
+
+    log: list = []
+    AccessTrackingPath.install(log, sysfs_root)
+    try:
+        driver.list_gpus()
+        driver.get_limits(DISCRETE_PCI_ID)
+    finally:
+        AccessTrackingPath.uninstall()
+
+    touched = {path for kind, path in log if kind == "read" and DISCRETE_PCI_ID in path}
+    _assert_no_sensor_or_limit_read(sorted(touched))
+    allowed = _PM_SAFE_RELATIVE | {
+        f"bus/pci/devices/{DISCRETE_PCI_ID}/{name}"
+        for name in ("vendor", "device", "class", "subsystem_vendor", "subsystem_device")
+    }
+    assert touched <= allowed, f"unexpected reads while the card was asleep: {touched - allowed}"
+
+
+# ---------------------------------------------------------------------------
+# The unknown limits are filled in on the existing wake detection
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_wake_refills_the_limits_that_were_unknown_while_asleep(tmp_path):
+    """After the counter advances exactly as the wake detector expects and the
+    card is active again, the previously unknown limits become known, and no
+    sensor was read while it was asleep."""
+    sysfs_root = build_fake_sysfs(tmp_path, discrete_suspended=True)
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False)
+    gpu = DISCRETE_PCI_ID
+
+    clock = _FakeClock()
+    notifier = _Notifier()
+    watchdog = _watchdog_for(driver, tmp_path, clock, notifier, [gpu])
+
+    log: list = []
+    AccessTrackingPath.install(log, sysfs_root)
+    try:
+        driver.list_gpus()
+        # First look: records the baseline counter only, card still asleep.
+        await watchdog._check_wake(gpu)
+        assert driver.get_limits(gpu).power_cap_w.min is None
+    finally:
+        AccessTrackingPath.uninstall()
+    _assert_no_sensor_or_limit_read(sorted(p for p in {path for kind, path in log if kind == "read"} if gpu in p))
+
+    before = driver.get_limits(gpu)
+    assert before.power_cap_w.min is None
+    assert before.voltage_offset_mv.min is None
+    assert before.unknown_reasons
+
+    # Simulate the wake the same way the detector measures it: the monotonic
+    # runtime_suspended_time counter advances, and the card is active again.
+    suspended_path = sysfs_root / "bus" / "pci" / "devices" / gpu / "power" / "runtime_suspended_time"
+    assert suspended_path.read_text().strip() == "12345"
+    suspended_path.write_text(str(12345 + 5000) + "\n")
+    (sysfs_root / "bus" / "pci" / "devices" / gpu / "power" / "runtime_status").write_text("active\n")
+
+    await watchdog._check_wake(gpu)
+
+    after = driver.get_limits(gpu)
+    assert after.power_cap_w.min == 100.0
+    assert after.power_cap_w.max == 300.0
+    assert after.voltage_offset_mv.min == -300.0
+    assert not after.unknown_reasons, after.unknown_reasons
+    assert driver.degraded_reasons(gpu) == {}
+    assert any("now known" in message for message in notifier.messages())
+
+
+@pytest.mark.asyncio
+async def test_the_wake_fill_in_is_not_a_timer_and_runs_once_per_wake(tmp_path):
+    """Several polls after the wake must not keep re-reading the limits: the
+    fill-in is hooked to the wake event, not to a periodic poll."""
+    sysfs_root = build_fake_sysfs(tmp_path, discrete_suspended=True)
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False)
+    gpu = DISCRETE_PCI_ID
+    driver.list_gpus()
+
+    refreshes: list[str] = []
+    real_refresh = driver.refresh_limits
+
+    def counting_refresh(gpu_id: str):
+        refreshes.append(gpu_id)
+        return real_refresh(gpu_id)
+
+    driver.refresh_limits = counting_refresh  # type: ignore[assignment]
+
+    clock = _FakeClock()
+    notifier = _Notifier()
+    watchdog = _watchdog_for(driver, tmp_path, clock, notifier, [gpu])
+
+    await watchdog._check_wake(gpu)  # baseline only
+    assert refreshes == []
+
+    (sysfs_root / "bus" / "pci" / "devices" / gpu / "power" / "runtime_status").write_text("active\n")
+    (sysfs_root / "bus" / "pci" / "devices" / gpu / "power" / "runtime_suspended_time").write_text("17345\n")
+    await watchdog._check_wake(gpu)
+    assert len(refreshes) == 1
+
+    await watchdog._check_wake(gpu)  # no further movement: no second fill-in
+    await watchdog._check_wake(gpu)
+    assert len(refreshes) == 1
+
+
+# ---------------------------------------------------------------------------
+# Refusing honestly when a limit is still unknown
+# ---------------------------------------------------------------------------
+
+
+def test_a_method_needing_a_still_unknown_limit_refuses_and_names_it(tmp_path):
+    """A card discovered asleep has no known power cap range and no known OD
+    range. A mutation that needs one must refuse, naming the limit and saying
+    the card is asleep, instead of validating against a default or a
+    fabricated range (docs/SAFETY.md S1/S2)."""
+    sysfs_root = build_fake_sysfs(tmp_path, discrete_suspended=True)
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False)
+    driver.list_gpus()
+
+    handle = driver._handles[DISCRETE_PCI_ID]
+    assert handle.hwmon_dir is not None
+    cap_path = handle.hwmon_dir / "power1_cap"
+    cap_before = cap_path.read_text()
+
+    with pytest.raises(JsonRpcError) as cap_error:
+        driver.set_power_cap(DISCRETE_PCI_ID, 200.0, wake=True)
+    assert cap_error.value.code == ERROR_GPU_ASLEEP
+    cap_message = str(cap_error.value)
+    assert "power cap range" in cap_message
+    assert "power1_cap_min" in cap_message
+    assert "asleep" in cap_message
+    assert cap_path.read_text() == cap_before, "a refused mutation must not write anything"
+
+    with pytest.raises(JsonRpcError) as voltage_error:
+        driver.set_voltage_offset(DISCRETE_PCI_ID, -100, wake=True)
+    assert voltage_error.value.code == ERROR_GPU_ASLEEP
+    assert "voltage offset range" in str(voltage_error.value)
+    assert "asleep" in str(voltage_error.value)
+
+    with pytest.raises(JsonRpcError) as clock_error:
+        driver.set_clock_offset(DISCRETE_PCI_ID, -50, wake=True)
+    assert clock_error.value.code == ERROR_GPU_ASLEEP
+    assert "clock offset range" in str(clock_error.value)
+    assert "asleep" in str(clock_error.value)
+
+    # And the limits themselves stay honestly unknown, never defaulted.
+    limits = driver.get_limits(DISCRETE_PCI_ID)
+    assert limits.power_cap_w.min is None
+    assert limits.power_cap_w.default is None
+    assert limits.unknown_reasons
+
+
+def test_a_read_failure_while_active_is_logged_and_degrades_that_field(tmp_path, caplog):
+    """docs/SAFETY.md S4/S5: a failed read is logged, that one field degrades
+    to an honest unknown, and a mutation needing it refuses rather than
+    writing against a guessed range."""
+    sysfs_root = build_fake_sysfs(tmp_path)
+    hwmon = sysfs_root / "bus" / "pci" / "devices" / DISCRETE_PCI_ID / "hwmon" / "hwmon0"
+    _make_unreadable(hwmon / "power1_cap_min")
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False)
+
+    with caplog.at_level(logging.WARNING, logger="tunerd.driver.linux_sysfs"):
+        driver.list_gpus()
+
+    assert any(
+        "power1_cap_min" in record.getMessage() for record in caplog.records
+    ), "a failed read must be logged, not silently swallowed"
+
+    cap_path = driver._handles[DISCRETE_PCI_ID].hwmon_dir
+    assert cap_path is not None
+    cap_file = cap_path / "power1_cap"
+    cap_before = cap_file.read_text()
+    with pytest.raises(JsonRpcError) as exc_info:
+        driver.set_power_cap(DISCRETE_PCI_ID, 220.0)
+    assert exc_info.value.code == ERROR_DRIVER_ERROR
+    message = str(exc_info.value)
+    assert "power cap range" in message
+    assert "active" in message
+    assert cap_file.read_text() == cap_before
+
+    # The driver keeps serving: another card in the same tree is unaffected.
+    assert driver.get_limits("0000:00:08.0").gpu == "0000:00:08.0"
+
+
+# ---------------------------------------------------------------------------
+# A failure during the late fill-in
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_failed_late_fill_in_is_logged_and_the_loop_survives(tmp_path):
+    """A read failure while filling the limits in is logged and leaves the
+    limits honestly unknown; the watchdog task keeps running (S4)."""
+    sysfs_root = build_fake_sysfs(tmp_path, discrete_suspended=True)
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False)
+    gpu = DISCRETE_PCI_ID
+    driver.list_gpus()
+
+    def boom(gpu_id: str):
+        raise JsonRpcError(ERROR_DRIVER_ERROR, "failed reading power1_cap_min: [Errno 1] Operation not permitted")
+
+    driver.refresh_limits = boom  # type: ignore[assignment]
+
+    clock = _FakeClock()
+    notifier = _Notifier()
+    watchdog = _watchdog_for(driver, tmp_path, clock, notifier, [gpu])
+
+    await watchdog.start()
+    try:
+        await asyncio.sleep(0.03)  # the loop records its baseline counter
+        (sysfs_root / "bus" / "pci" / "devices" / gpu / "power" / "runtime_status").write_text("active\n")
+        (sysfs_root / "bus" / "pci" / "devices" / gpu / "power" / "runtime_suspended_time").write_text("17345\n")
+        await asyncio.sleep(0.08)
+
+        assert watchdog._task is not None
+        assert not watchdog._task.done(), "the watchdog task must survive a failed late fill-in"
+        assert any(
+            "filling in the limits" in message for message in notifier.messages()
+        ), notifier.messages()
+        woke = [
+            params
+            for method, params in notifier.events
+            if method == NOTIFY_WATCHDOG and params.get("event") == WATCHDOG_EVENT_WOKE
+        ]
+        assert woke, "the wake itself must still be reported"
+    finally:
+        await watchdog.stop()
+
+
+# ---------------------------------------------------------------------------
+# The wire contract for "unknown, and here is why"
+# ---------------------------------------------------------------------------
+
+
+def test_unknown_reasons_survive_the_wire_only_when_present():
+    """`Limits.unknown_reasons` is the caller-visible half of the fix: an
+    unknown field arrives with a reason instead of a bare null, and a limits
+    message where everything is known is byte-for-byte what it was before."""
+    unknown = Limits(
+        gpu="0000:c7:00.0",
+        power_cap_w=Range(min=None, max=None, default=None),
+        voltage_offset_mv=Range(min=None, max=None),
+        clock_offset_mhz=Range(min=None, max=None),
+        fan_pwm_pct=Range(min=0.0, max=100.0),
+        temp_c=TempLimits(max_safe=90.0, emergency=95.0),
+        unknown_reasons={"power_cap_range_w": "power1_cap_min unreadable while the card is asleep"},
+    )
+    payload = unknown.to_dict()
+    assert payload["unknown_reasons"]["power_cap_range_w"]
+    assert no_em_dash(payload["unknown_reasons"]["power_cap_range_w"])
+    restored = Limits.from_dict(payload)
+    assert restored.unknown_reasons == unknown.unknown_reasons
+    assert restored.power_cap_w.min is None
+
+    known = Limits(
+        gpu="0000:03:00.0",
+        power_cap_w=Range(min=100.0, max=300.0, default=250.0),
+        voltage_offset_mv=Range(min=-300.0, max=0.0),
+        clock_offset_mhz=Range(min=-500.0, max=500.0),
+        fan_pwm_pct=Range(min=0.0, max=100.0),
+        temp_c=TempLimits(max_safe=90.0, emergency=95.0),
+    )
+    assert "unknown_reasons" not in known.to_dict()

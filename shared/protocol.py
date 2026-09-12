@@ -442,6 +442,14 @@ class Limits:
     #: Optional; defaults to "live" for every driver/wire message that
     #: doesn't specify it (docs/PROTOCOL.md).
     source: str = LIMITS_SOURCE_LIVE
+    #: Optional, and serialized only when non-empty: field name -> why that
+    #: field is unknown. A driver that could not read a limit (the card was
+    #: asleep, or the attribute was unreadable) records the reason here so a
+    #: caller sees "unknown, because <reason>" instead of a bare null or,
+    #: worse, a guessed number (docs/SAFETY.md S1/S2). Keys name the wire
+    #: field (`power_cap_w`, `voltage_offset_mv`, `clock_offset_mhz`) or the
+    #: underlying attribute when only part of a limit is missing.
+    unknown_reasons: dict[str, str] = dataclasses.field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.source not in LIMITS_SOURCES:
@@ -458,6 +466,10 @@ class Limits:
         }
         if self.source != LIMITS_SOURCE_LIVE:
             d["source"] = self.source
+        # Only carried when there is something to explain, so a limits
+        # message with every field known stays exactly as it was before.
+        if self.unknown_reasons:
+            d["unknown_reasons"] = dict(self.unknown_reasons)
         return d
 
     @classmethod
@@ -467,6 +479,10 @@ class Limits:
             ("gpu", "power_cap_w", "voltage_offset_mv", "clock_offset_mhz", "fan_pwm_pct", "temp_c"),
             cls.__name__,
         )
+        raw_reasons = d.get("unknown_reasons")
+        unknown_reasons = (
+            {str(k): str(v) for k, v in raw_reasons.items()} if isinstance(raw_reasons, dict) else {}
+        )
         return cls(
             gpu=d["gpu"],
             power_cap_w=Range.from_dict(d["power_cap_w"]),
@@ -475,6 +491,7 @@ class Limits:
             fan_pwm_pct=Range.from_dict(d["fan_pwm_pct"]),
             temp_c=TempLimits.from_dict(d["temp_c"]),
             source=d.get("source", LIMITS_SOURCE_LIVE),
+            unknown_reasons=unknown_reasons,
         )
 
 

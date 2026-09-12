@@ -38,6 +38,15 @@ card is active, re-apply the offset with a bounded retry on transient
 errors, then check the power cap (which survives suspend and is only
 rewritten when it actually came back wrong). The woken event and whether
 the re-apply succeeded are reported on `NOTIFY_WATCHDOG`.
+
+The same wake moment is also when the limits a card could not report while
+it was asleep are filled in: once the settle has elapsed and the card has
+been re-verified active, the watchdog asks the driver for
+`refresh_limits()`. That is the only place it is called, so these reads
+happen exactly once per detected wake, with the card genuinely up, and a
+card that stays asleep is never woken just to be measured. It is not a
+timer and not a poll, and a failure there is logged and leaves the limits
+honestly unknown with their reason instead of taking the task down.
 """
 
 from __future__ import annotations
@@ -475,29 +484,54 @@ class Watchdog:
             return
         await self._reapply_after_wake(gpu)
 
-    async def _reapply_after_wake(self, gpu: str) -> None:
-        """Re-apply the last known state for `gpu` after a D3cold wake.
+    async def _refresh_limits_after_wake(self, gpu: str) -> list[str]:
+        """Fill in the limits `gpu` could not report while it was asleep.
 
-        Measured order: settle first (350 ms), re-verify the card is
-        active, re-apply the voltage offset (the one setting D3cold resets)
-        and only then check the power cap (which survives suspend, so it is
-        rewritten only when it actually came back wrong). Exactly one
-        attempt per wake; a failure is logged and reported, never raised.
+        Called from `_reapply_after_wake` only, i.e. from the existing wake
+        detector and only after the settle has elapsed and the card has been
+        re-verified active (docs/SAFETY.md S2/S4). A card discovered in
+        D3cold has no power cap range and no OD range yet, and this is the
+        documented moment to read them: the card is already up, so the read
+        provokes no wake, and the card is never measured just to find out.
+        It is deliberately not a timer and not a periodic poll.
+
+        Returns the names of the fields that were unknown before and are
+        known now. A failure is logged and swallowed: the limits stay
+        unknown with their reasons, the caller carries on, and the watchdog
+        task is never taken down by a read failure.
         """
-        last = self._state.last_applied(gpu)
-        if last is None:
+        try:
+            filled = await self._call_driver(self._driver.refresh_limits, gpu)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await self._log(
+                "error",
+                f"wake: filling in the limits that were unknown while {gpu} was asleep "
+                f"failed: {exc}; they stay unknown and are still reported with their reason",
+            )
+            return []
+        filled_names = list(filled) if filled else []
+        if filled_names:
             await self._log(
                 "info",
-                f"wake: {gpu} woke from runtime suspend, but no last known state is "
-                "recorded for it, so there is nothing to re-apply",
+                f"wake: the limits of {gpu} that were unknown while it was asleep are now "
+                f"known: {', '.join(filled_names)}",
             )
-            await self._emit_wake(
-                gpu,
-                reapplied=False,
-                detail="the card woke but no last known state is recorded, so nothing was re-applied",
-            )
-            return
+        return filled_names
 
+    async def _reapply_after_wake(self, gpu: str) -> None:
+        """Re-apply the last known state for `gpu` after a D3cold wake, and
+        fill in any limits that were unknown while the card was asleep.
+
+        Measured order: settle first (350 ms), re-verify the card is
+        active, fill in the previously unknown limits (the card is provably
+        up by now, so no read here provokes a wake), then re-apply the
+        voltage offset (the one setting D3cold resets) and only then check
+        the power cap (which survives suspend, so it is rewritten only when
+        it actually came back wrong). Exactly one attempt per wake; a
+        failure is logged and reported, never raised.
+        """
         await self._sleep(self._wake_settle_s)
 
         try:
@@ -522,15 +556,35 @@ class Watchdog:
             )
             return
 
+        # The card is provably active and settled: fill in the limits that
+        # were unknown when it was discovered asleep. This runs even when
+        # no state is recorded for the GPU, because a card that was only
+        # ever discovered in D3cold still needs its real ranges before any
+        # mutation can be validated against them.
+        filled = await self._refresh_limits_after_wake(gpu)
+
+        last = self._state.last_applied(gpu)
+        if last is None:
+            await self._log(
+                "info",
+                f"wake: {gpu} woke from runtime suspend, but no last known state is "
+                "recorded for it, so there is nothing to re-apply",
+            )
+            await self._emit_wake(
+                gpu,
+                reapplied=False,
+                detail="the card woke but no last known state is recorded, so nothing was re-applied",
+            )
+            return
+
         reapplied = await self._reapply_voltage_offset(gpu, last.voltage_offset_mv)
         if reapplied:
             await self._reapply_power_cap_if_needed(gpu, last.power_cap_w)
             await self._log("info", f"wake re-apply: re-applied the last known state for {gpu}")
-            await self._emit_wake(
-                gpu,
-                reapplied=True,
-                detail="the card woke from runtime suspend and its voltage offset was re-applied",
-            )
+            detail = "the card woke from runtime suspend and its voltage offset was re-applied"
+            if filled:
+                detail += f"; limits filled in: {', '.join(filled)}"
+            await self._emit_wake(gpu, reapplied=True, detail=detail)
         else:
             await self._emit_wake(
                 gpu,

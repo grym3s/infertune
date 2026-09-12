@@ -30,13 +30,29 @@ Sysfs layout this module depends on (relative to a device directory such as
         in0_input                                     (mV)
 
 Runtime PM (docs/SAFETY.md S2): the four files listed as "PM-safe" above are
-the *only* files this driver reads while `power/runtime_status` reports
-`suspended`. Everything else (hwmon, `gpu_busy_percent`, `mem_info_vram_used`,
-`mem_info_gtt_total`, `pp_od_clk_voltage`, `gpu_od/fan_ctrl/fan_curve`) is
-read only when the device is not suspended; existence *checks*
-(`Path.exists()`/`stat()`, never `read_text()`) on those same files are
-PM-safe and used for best-effort capability detection on a card seen asleep
-before its first full probe.
+the *only* files this driver reads while `power/runtime_status` does not read
+exactly `active`. Everything else (hwmon, `gpu_busy_percent`,
+`mem_info_vram_used`, `mem_info_vram_total`, `pp_od_clk_voltage`,
+`gpu_od/fan_ctrl/fan_curve` and the other `pp_*` files) is read only while the
+card is provably active; existence *checks* (`Path.exists()`/`stat()`, never
+`read_text()`) on those same files are PM-safe and used for best-effort
+capability detection on a card seen asleep before its first full probe.
+
+This matters at daemon startup: on the hardware this project targets the card
+spends most of its time in D3cold, so discovering it while it is powered down
+is the normal case, not an edge case. A card that is not provably active is
+therefore DISCOVERED, never probed: its identity comes from PM-safe files and
+everything else is recorded as unknown *with a reason* (see
+`_GpuHandle.degraded_reasons`) and filled in later by `refresh_limits()`, which
+the watchdog calls exactly once when its wake detector fires.
+
+Measured detail behind that rule: at boot amdgpu's runtime PM can still report
+`unsupported` (runtime PM not enabled yet) while the card is in D3cold, and a
+hwmon read then fails with `EPERM` ("Operation not permitted"). Only the exact
+value `active` proves the card is up, so `unsupported`, `unknown`, a missing
+file and an unreadable file all mean "do not touch the sensors". No single
+unreadable attribute may ever propagate out of `list_gpus()`: it degrades to an
+honest unknown for that GPU instead of ending the process.
 
 pp_od_clk_voltage sections this parser understands (RDNA3/4 offset mode):
 
@@ -79,6 +95,7 @@ this interface (curve and auto still work) -- manual pwm requires a
 
 from __future__ import annotations
 
+import logging
 import os
 import pathlib
 import re
@@ -111,6 +128,8 @@ from shared.protocol import (
 
 if TYPE_CHECKING:
     from daemon.state import DaemonState, LimitsCache
+
+log = logging.getLogger("tunerd.driver.linux_sysfs")
 
 #: PCI vendor id for AMD.
 VENDOR_AMD = "0x1002"
@@ -179,11 +198,20 @@ class _GpuHandle:
     supports_voltage_offset: bool
     supports_clock_offset: bool
     supports_fan_control: bool
-    power_cap_range_w: tuple[float, float, float] | None  # (min, max, default)
+    power_cap_range_w: tuple[float, float, float | None] | None  # (min, max, default)
     voltage_offset_range_mv: tuple[float, float] | None
     clock_offset_range_mhz: tuple[float, float] | None
     temp_labels: dict[str, str] = field(default_factory=dict)  # label -> "tempN"
     fully_probed: bool = True
+    #: Field name -> why that field is unknown. Populated both when the card
+    #: was only discovered while asleep (its limits could not be read at all)
+    #: and when a single attribute read failed during an awake probe. A
+    #: caller must never see a bare null without this reason, and must never
+    #: see a guessed value in place of it (docs/SAFETY.md S1/S2).
+    degraded_reasons: dict[str, str] = field(default_factory=dict)
+    #: Why this handle was not fully probed (the card was not provably
+    #: active, or its probe failed part way). None on a clean full probe.
+    probe_reason: str | None = None
     #: Cached from the last awake full probe (docs/SAFETY.md S2): reading
     #: mem_info_vram_total is only ever safe while awake, so a suspended
     #: reused-handle must reuse this cached value instead of re-reading it.
@@ -259,6 +287,28 @@ class LinuxSysfsDriver(BaseDriver):
         except OSError as exc:
             raise JsonRpcError(ERROR_DRIVER_ERROR, f"failed reading {path}: {exc}") from exc
 
+    def _read_optional(self, path: pathlib.Path) -> tuple[str | None, str | None]:
+        """Read `path`, returning `(value, None)` on success or
+        `(None, reason)` when the attribute is unreadable.
+
+        Never raises. This is the read used by discovery (docs/SAFETY.md S2):
+        on the target hardware a single attribute read on a card that is
+        powered down (D3cold) or mid-resume can fail with `EPERM`/`EIO`, and
+        that must degrade to an honest unknown for that one field, not end
+        the daemon. The reason names the attribute and the underlying error,
+        so it can be reported to a caller as "unknown, because ...".
+
+        A failure is logged as well as recorded (docs/SAFETY.md S4/S5), so a
+        read that silently degraded a field is still visible in the daemon
+        log; the caller carries on either way.
+        """
+        try:
+            return self._read(path), None
+        except (JsonRpcError, OSError) as exc:
+            reason = f"{path.name} unreadable ({exc})"
+            log.warning("degrading a field to unknown: %s", reason)
+            return None, reason
+
     def write_sysfs(self, path: pathlib.Path, value: str) -> str:
         """Write `value` to `path` and return the read-back content.
 
@@ -286,11 +336,27 @@ class LinuxSysfsDriver(BaseDriver):
     # -----------------------------------------------------------------
 
     def list_gpus(self) -> list[GpuInfo]:
+        """Enumerate every GPU this driver manages, degrading rather than
+        raising.
+
+        docs/SAFETY.md S2: this runs at daemon startup, when on this
+        hardware the target card is usually already in D3cold. A card that
+        is not provably active is *discovered* (identity plus PM-safe
+        existence checks only), never probed for sensor or limit content,
+        and no single unreadable attribute may raise out of here and take
+        the process down: a per-device failure is logged, the device is
+        skipped or reported with a reason, and the loop continues.
+        """
         if not self._pci_devices_dir.is_dir():
             return []
         infos: list[GpuInfo] = []
         for device_dir in sorted(self._pci_devices_dir.iterdir()):
-            handle = self._probe_device(device_dir)
+            try:
+                handle = self._probe_device(device_dir)
+            except Exception as exc:
+                # Last-resort guard: discovery must never end the process.
+                log.warning("skipping %s: probe failed (%s)", device_dir, exc)
+                continue
             if handle is None:
                 continue
             self._handles[handle.pci_id] = handle
@@ -298,16 +364,33 @@ class LinuxSysfsDriver(BaseDriver):
         return infos
 
     def _probe_device(self, device_dir: pathlib.Path) -> _GpuHandle | None:
+        """Identify one device and, only when it is provably active, probe
+        its hwmon/OD content for capabilities and limits.
+
+        Never raises for a per-attribute read failure (docs/SAFETY.md
+        S2/S4): a card that is powered down or mid-resume can fail any
+        individual read with `EPERM`/`EIO`, so every non-identity read here
+        goes through `_read_optional` and a failure is recorded as an honest
+        unknown with a reason on the handle. A device whose identity itself
+        cannot be read is skipped (it cannot be claimed as an AMD display
+        device), which is logged.
+        """
         vendor_path = device_dir / "vendor"
         class_path = device_dir / "class"
         driver_path = device_dir / "driver"
         if not vendor_path.exists() or not class_path.exists():
             return None
-        vendor_id = self._read(vendor_path)
+        vendor_id, vendor_reason = self._read_optional(vendor_path)
+        if vendor_id is None:
+            log.warning("skipping %s: vendor unreadable (%s)", device_dir, vendor_reason)
+            return None
         if vendor_id.lower() != VENDOR_AMD:
             return None
-        pci_class = self._read(class_path).lower()
-        if not pci_class.startswith(PCI_DISPLAY_CLASS_PREFIX):
+        pci_class, class_reason = self._read_optional(class_path)
+        if pci_class is None:
+            log.warning("skipping %s: class unreadable (%s)", device_dir, class_reason)
+            return None
+        if not pci_class.lower().startswith(PCI_DISPLAY_CLASS_PREFIX):
             return None
         if not driver_path.is_symlink() and not driver_path.exists():
             return None
@@ -316,40 +399,65 @@ class LinuxSysfsDriver(BaseDriver):
             return None
 
         pci_id = device_dir.name  # PCI address string, e.g. "0000:03:00.0"; the identity, never a card number.
-        device_id = self._read(device_dir / "device") if (device_dir / "device").exists() else "0x0000"
+        degraded: dict[str, str] = {}
+        device_path = device_dir / "device"
+        device_id = "0x0000"
+        if device_path.exists():
+            device_id_value, device_reason = self._read_optional(device_path)
+            if device_id_value is None:
+                degraded["device_id"] = f"device id unreadable ({device_reason})"
+            else:
+                device_id = device_id_value
         subsystem = None
         sv = device_dir / "subsystem_vendor"
         sd = device_dir / "subsystem_device"
         if sv.exists() and sd.exists():
-            subsystem = f"{self._read(sv)}:{self._read(sd)}"
+            sv_value, sv_reason = self._read_optional(sv)
+            sd_value, sd_reason = self._read_optional(sd)
+            if sv_value is None or sd_value is None:
+                degraded["subsystem"] = f"subsystem id unreadable ({sv_reason or sd_reason})"
+            else:
+                subsystem = f"{sv_value}:{sd_value}"
 
-        status = self._read(device_dir / "power" / "runtime_status") if (device_dir / "power" / "runtime_status").exists() else "unknown"
-        control = self._read(device_dir / "power" / "control") if (device_dir / "power" / "control").exists() else "on"
+        # (docs/SAFETY.md S2): only "active" proves the card is up. This is
+        # the same PM-safe decision `is_awake()` makes, so a card that would
+        # report awake=False to the rest of the daemon is never probed here.
+        active, status, status_reason = self._pm_active_state(device_dir)
+        control_path = device_dir / "power" / "control"
+        control = None
+        if control_path.exists():
+            control, _control_reason = self._read_optional(control_path)
         supports_runtime_pm = control == "auto"
 
         prior = self._handles.get(pci_id)
-        if status == "suspended":
-            # S2: never probe hwmon / pp_* while asleep. Reuse the previous
-            # full probe if we have one; otherwise build a capability-only
-            # handle using PM-safe *existence* checks (os.path.exists /
-            # os.stat on hwmon/power1_cap*, pwm1, pwm1_enable,
-            # pp_od_clk_voltage): stat() on a sysfs attribute does not
-            # invoke the attribute's show() method and does not wake the
-            # card, unlike read_text(). This lets `supports.*` and the
-            # GUI reflect real capabilities instead of going dark just
-            # because the card happens to be asleep the first time it's
-            # seen (W3b).
-            if prior is not None and prior.fully_probed:
-                self._awake_refreshed.discard(pci_id)
-                return _GpuHandle(
-                    **{**prior.__dict__, "supports_runtime_pm": supports_runtime_pm}
-                )
-            # Card asleep and never fully probed (or a previous probe was
-            # itself only existence-based): mark it for re-probe once
-            # actually seen awake, but still report best-effort capability
-            # existence right now so list_gpus()/get_limits() don't have
-            # to lie about the card supporting nothing.
+        if not active:
+            # S2: never probe hwmon / pp_* while the card is not provably
+            # active. Reuse the previous full probe if we have one;
+            # otherwise build a capability-only handle using PM-safe
+            # *existence* checks (os.path.exists / os.stat on
+            # hwmon/power1_cap*, pwm1, pwm1_enable, pp_od_clk_voltage):
+            # stat() on a sysfs attribute does not invoke the attribute's
+            # show() method and does not wake the card, unlike read_text().
+            # This lets `supports.*` and the GUI reflect real capabilities
+            # instead of going dark just because the card happens to be
+            # asleep the first time it's seen (W3b).
             self._awake_refreshed.discard(pci_id)
+            if prior is not None and prior.fully_probed:
+                # We already know this card's real capabilities and limits
+                # from an earlier awake probe; reuse them verbatim rather
+                # than reading anything while it is powered down.
+                return _GpuHandle(
+                    **{
+                        **prior.__dict__,
+                        "supports_runtime_pm": supports_runtime_pm,
+                        "probe_reason": status_reason,
+                    }
+                )
+            # Card not provably active and never fully probed (or a previous
+            # probe was itself only existence-based): mark it for re-probe
+            # once actually seen awake, but still report best-effort
+            # capability existence right now so list_gpus()/get_limits()
+            # don't have to lie about the card supporting nothing.
             hwmon_dir = self._find_hwmon_dir(device_dir)  # directory listing only, no attribute content read
             supports_power_cap = bool(
                 hwmon_dir
@@ -371,6 +479,28 @@ class LinuxSysfsDriver(BaseDriver):
             supports_voltage_offset = has_od
             supports_clock_offset = has_od
             name = VENDOR_PRODUCT_TABLE.get(device_id, f"AMD GPU {device_id}")
+
+            # Limits and ranges need the card awake to be read, so while it
+            # is down they are recorded as unknown *with a reason* rather
+            # than guessed (docs/SAFETY.md S1/S2: a fabricated 0-range looks
+            # like a valid, clamp()-acceptable setting). `refresh_limits()`
+            # fills them in exactly once when the watchdog's wake detector
+            # sees this card wake from D3cold.
+            not_active_note = status_reason or "the card is not active"
+            if supports_power_cap:
+                degraded["power_cap_range_w"] = (
+                    f"power1_cap_min/power1_cap_max cannot be read while {not_active_note}; "
+                    "the power cap range is unknown until the card is probed awake"
+                )
+            if has_od:
+                degraded["voltage_offset_range_mv"] = (
+                    f"pp_od_clk_voltage cannot be read while {not_active_note}; "
+                    "the OD voltage offset range is unknown until the card is probed awake"
+                )
+                degraded["clock_offset_range_mhz"] = (
+                    f"pp_od_clk_voltage cannot be read while {not_active_note}; "
+                    "the OD clock offset range is unknown until the card is probed awake"
+                )
             return _GpuHandle(
                 pci_id=pci_id,
                 device_dir=device_dir,
@@ -388,10 +518,22 @@ class LinuxSysfsDriver(BaseDriver):
                 voltage_offset_range_mv=None,
                 clock_offset_range_mhz=None,
                 fully_probed=False,
+                degraded_reasons=degraded,
+                probe_reason=(
+                    f"{not_active_note}; discovered from PM-safe checks only, "
+                    "no hwmon/pp_* content read"
+                ),
             )
 
         hwmon_dir = self._find_hwmon_dir(device_dir)
-        name = self._read(device_dir / "product_name") if (device_dir / "product_name").exists() else VENDOR_PRODUCT_TABLE.get(device_id, f"AMD GPU {device_id}")
+        name = None
+        product_path = device_dir / "product_name"
+        if product_path.exists():
+            name, name_reason = self._read_optional(product_path)
+            if name is None:
+                degraded["name"] = f"product_name unreadable ({name_reason})"
+        if name is None:
+            name = VENDOR_PRODUCT_TABLE.get(device_id, f"AMD GPU {device_id}")
 
         temp_labels = self._probe_temp_labels(hwmon_dir) if hwmon_dir else {}
 
@@ -402,19 +544,72 @@ class LinuxSysfsDriver(BaseDriver):
             cmax = hwmon_dir / "power1_cap_max"
             cdef = hwmon_dir / "power1_cap_default"
             if cmin.exists() and cmax.exists():
-                lo = int(self._read(cmin)) / 1_000_000
-                hi = int(self._read(cmax)) / 1_000_000
-                dflt = int(self._read(cdef)) / 1_000_000 if cdef.exists() else lo
-                power_cap_range_w = (lo, hi, dflt)
+                # The files exist, so the card has a power cap even if a
+                # read fails right now. The range is then honestly unknown
+                # with a reason, never guessed from a default or a bound
+                # (docs/SAFETY.md S1/S2).
                 supports_power_cap = True
+                lo_raw, lo_reason = self._read_optional(cmin)
+                hi_raw, hi_reason = self._read_optional(cmax)
+                if lo_raw is None or hi_raw is None:
+                    degraded["power_cap_range_w"] = (
+                        "power1_cap_min/power1_cap_max unreadable while the card is active "
+                        f"({lo_reason or hi_reason}); the power cap range is unknown"
+                    )
+                else:
+                    try:
+                        lo = int(lo_raw) / 1_000_000
+                        hi = int(hi_raw) / 1_000_000
+                    except ValueError as exc:
+                        degraded["power_cap_range_w"] = (
+                            f"power1_cap_min/power1_cap_max are not numbers ({exc}); "
+                            "the power cap range is unknown"
+                        )
+                    else:
+                        dflt: float | None = lo
+                        if cdef.exists():
+                            dflt_raw, dflt_reason = self._read_optional(cdef)
+                            if dflt_raw is None:
+                                dflt = None
+                                degraded["power_cap_default_w"] = (
+                                    "power1_cap_default unreadable while the card is active "
+                                    f"({dflt_reason}); the driver default power cap is unknown"
+                                )
+                            else:
+                                try:
+                                    dflt = int(dflt_raw) / 1_000_000
+                                except ValueError as exc:
+                                    dflt = None
+                                    degraded["power_cap_default_w"] = (
+                                        f"power1_cap_default is not a number ({exc}); "
+                                        "the driver default power cap is unknown"
+                                    )
+                        power_cap_range_w = (lo, hi, dflt)
 
         od_info = None
         od_path = device_dir / "pp_od_clk_voltage"
-        if od_path.exists():
-            od_info = self._parse_od_clk_voltage(self._read(od_path))
+        has_od_file = od_path.exists()
+        if has_od_file:
+            od_text, od_reason = self._read_optional(od_path)
+            if od_text is None:
+                # The file exists but its content is unreadable: keep the
+                # best-effort support signal the asleep path would use, and
+                # record why the ranges are unknown.
+                degraded["voltage_offset_range_mv"] = (
+                    f"pp_od_clk_voltage unreadable ({od_reason}); the OD voltage offset range is unknown"
+                )
+                degraded["clock_offset_range_mhz"] = (
+                    f"pp_od_clk_voltage unreadable ({od_reason}); the OD clock offset range is unknown"
+                )
+            else:
+                od_info = self._parse_od_clk_voltage(od_text)
 
-        supports_voltage_offset = od_info is not None and od_info.vddgfx_offset_range is not None
-        supports_clock_offset = od_info is not None and od_info.sclk_offset_range is not None and od_info.sclk_offset_mhz is not None
+        if od_info is not None:
+            supports_voltage_offset = od_info.vddgfx_offset_range is not None
+            supports_clock_offset = od_info.sclk_offset_range is not None and od_info.sclk_offset_mhz is not None
+        else:
+            supports_voltage_offset = has_od_file
+            supports_clock_offset = has_od_file
 
         # RDNA3/4 OD fan-curve interface (docs card body item 1/2): a
         # per-point hardware curve editable via `gpu_od/fan_ctrl/fan_curve`,
@@ -427,7 +622,14 @@ class LinuxSysfsDriver(BaseDriver):
         od_fan_curve_path = device_dir / "gpu_od" / "fan_ctrl" / "fan_curve"
         if od_fan_curve_path.exists():
             fan_curve_path = od_fan_curve_path
-            fan_curve_temp_range, fan_curve_pwm_range = self._parse_fan_curve_ranges(self._read(od_fan_curve_path))
+            curve_text, curve_reason = self._read_optional(od_fan_curve_path)
+            if curve_text is None:
+                degraded["fan_curve_range"] = (
+                    f"gpu_od/fan_ctrl/fan_curve unreadable ({curve_reason}); "
+                    "the fan curve temp/pwm ranges are unknown"
+                )
+            else:
+                fan_curve_temp_range, fan_curve_pwm_range = self._parse_fan_curve_ranges(curve_text)
 
         has_pwm1_enable = bool(hwmon_dir and (hwmon_dir / "pwm1").exists() and (hwmon_dir / "pwm1_enable").exists())
         supports_fan_control = bool(fan_curve_path is not None or has_pwm1_enable)
@@ -435,10 +637,16 @@ class LinuxSysfsDriver(BaseDriver):
         vram_mb = None
         vram_total_path = device_dir / "mem_info_vram_total"
         if vram_total_path.exists():
-            try:
-                vram_mb = int(int(self._read(vram_total_path)) / (1024 * 1024))
-            except (OSError, ValueError):
-                vram_mb = None
+            vram_raw, vram_reason = self._read_optional(vram_total_path)
+            if vram_raw is None:
+                degraded["vram_mb"] = (
+                    f"mem_info_vram_total unreadable ({vram_reason}); the VRAM size is unknown"
+                )
+            else:
+                try:
+                    vram_mb = int(int(vram_raw) / (1024 * 1024))
+                except ValueError as exc:
+                    degraded["vram_mb"] = f"mem_info_vram_total is not a number ({exc})"
 
         return _GpuHandle(
             pci_id=pci_id,
@@ -459,8 +667,9 @@ class LinuxSysfsDriver(BaseDriver):
             temp_labels=temp_labels,
             fully_probed=True,
             vram_mb=vram_mb,
+            degraded_reasons=degraded,
             last_power_cap_w=power_cap_range_w[2] if power_cap_range_w else None,
-            last_voltage_offset_mv=int(od_info.vddgfx_offset_mv) if od_info and od_info.vddgfx_offset_mv is not None else (0 if supports_voltage_offset else None),
+            last_voltage_offset_mv=int(od_info.vddgfx_offset_mv) if od_info and od_info.vddgfx_offset_mv is not None else (0 if (od_info is not None and supports_voltage_offset) else None),
             last_clock_offset_mhz=int(od_info.sclk_offset_mhz) if od_info and od_info.sclk_offset_mhz is not None else None,
             fan_curve_path=fan_curve_path,
             fan_curve_temp_range=fan_curve_temp_range,
@@ -469,9 +678,13 @@ class LinuxSysfsDriver(BaseDriver):
 
     def _find_hwmon_dir(self, device_dir: pathlib.Path) -> pathlib.Path | None:
         hwmon_base = device_dir / "hwmon"
-        if not hwmon_base.is_dir():
+        try:
+            if not hwmon_base.is_dir():
+                return None
+            children = sorted(p for p in hwmon_base.iterdir() if p.is_dir())
+        except OSError as exc:
+            log.warning("hwmon listing failed for %s: %s", device_dir, exc)
             return None
-        children = sorted(p for p in hwmon_base.iterdir() if p.is_dir())
         return children[0] if children else None
 
     def _probe_temp_labels(self, hwmon_dir: pathlib.Path) -> dict[str, str]:
@@ -480,7 +693,12 @@ class LinuxSysfsDriver(BaseDriver):
             label_path = hwmon_dir / f"temp{n}_label"
             input_path = hwmon_dir / f"temp{n}_input"
             if label_path.exists() and input_path.exists():
-                labels[self._read(label_path).lower()] = f"temp{n}"
+                value, _reason = self._read_optional(label_path)
+                if value is None:
+                    # One unreadable label degrades to "that label is
+                    # missing": the remaining labels still resolve.
+                    continue
+                labels[value.lower()] = f"temp{n}"
         return labels
 
     def _parse_od_clk_voltage(self, text: str) -> _OdInfo:
@@ -577,28 +795,56 @@ class LinuxSysfsDriver(BaseDriver):
     # Runtime PM (S2)
     # -----------------------------------------------------------------
 
+    def _pm_active_state(self, device_dir: pathlib.Path) -> tuple[bool, str, str | None]:
+        """PM-safe runtime-PM decision for one device directory.
+
+        Returns `(provably_active, runtime_status_as_read, reason)`. The only
+        file read here is `power/runtime_status`, one of the four PM-safe
+        files (docs/SAFETY.md S2), so calling this can never wake the card.
+
+        A card counts as active **only** when that file reads exactly
+        "active". Anything else ("suspended", "unsupported", "error",
+        "suspending", missing, or unreadable) means the card is not provably
+        up, so none of its non-PM-safe attributes may be read. Measured on
+        the target hardware: at boot amdgpu can report "unsupported" while
+        the card sits in D3cold, and a hwmon read then fails with EPERM.
+        `is_awake()` (via `_read_pm_state`) uses this same decision.
+        """
+        status_path = device_dir / "power" / "runtime_status"
+        if not status_path.exists():
+            return False, "unknown", "power/runtime_status is missing"
+        value, read_reason = self._read_optional(status_path)
+        if value is None:
+            return False, "unknown", f"power/runtime_status could not be read ({read_reason})"
+        if value == "active":
+            return True, value, None
+        return False, value, f"power/runtime_status reads {value!r}"
+
     def _read_pm_state(self, handle: _GpuHandle) -> tuple[bool, RuntimePmState, float]:
         """Read only the four PM-safe files. Returns (awake, RuntimePmState, runtime_suspended_time_s)."""
-        status_path = handle.device_dir / "power" / "runtime_status"
+        active, status, _reason = self._pm_active_state(handle.device_dir)
         control_path = handle.device_dir / "power" / "control"
         power_state_path = handle.device_dir / "power_state"
         suspended_time_path = handle.device_dir / "power" / "runtime_suspended_time"
 
-        status = self._read(status_path) if status_path.exists() else "unknown"
-        control = self._read(control_path) if control_path.exists() else None
+        control = None
+        if control_path.exists():
+            control, _control_reason = self._read_optional(control_path)
         # power_state is read for completeness (it is PM-safe) even though
         # we don't currently surface it on the wire; touching it here keeps
         # the "read only these four files while suspended" contract exact.
         if power_state_path.exists():
-            self._read(power_state_path)
+            _power_state, _power_state_reason = self._read_optional(power_state_path)
         suspended_time_ms = 0.0
         if suspended_time_path.exists():
-            try:
-                suspended_time_ms = float(self._read(suspended_time_path))
-            except (OSError, ValueError):
-                suspended_time_ms = 0.0
+            raw, _suspended_reason = self._read_optional(suspended_time_path)
+            if raw is not None:
+                try:
+                    suspended_time_ms = float(raw)
+                except ValueError:
+                    suspended_time_ms = 0.0
 
-        awake = status != "suspended"
+        awake = active
         pm_status = status if status in ("active", "suspended") else "unknown"
         return awake, RuntimePmState(status=pm_status, control=control), suspended_time_ms / 1000.0
 
@@ -716,6 +962,7 @@ class LinuxSysfsDriver(BaseDriver):
             fan_pwm_pct=fan_pwm_pct,
             temp_c=temp_c,
             source=LIMITS_SOURCE_LIVE,
+            unknown_reasons=dict(handle.degraded_reasons),
         )
 
     def _refresh_limits_cache(self, handle: _GpuHandle) -> None:
@@ -744,6 +991,43 @@ class LinuxSysfsDriver(BaseDriver):
         self._handles[handle.pci_id] = fresh
         self._refresh_limits_cache(fresh)
         return fresh
+
+    def refresh_limits(self, gpu: str) -> list[str]:
+        """Fill in the limits that were unknown when `gpu` was discovered
+        while it was asleep (docs/SAFETY.md S2/S4).
+
+        The watchdog calls this exactly once, from its existing wake
+        detector, after it has confirmed the card is active again. It runs
+        one real full probe (`_reprobe_on_wake`), so the power cap range,
+        the OD voltage/clock ranges and the fan curve ranges it could not
+        read while the card was down become known, and the persisted Limits
+        cache is refreshed. Returns the names of the fields that were
+        unknown before and are known now; a probe failure (a read still
+        failing, or the card having gone back to sleep) leaves the reasons
+        in place and returns an empty list rather than raising.
+        """
+        handle = self._get_handle(gpu)
+        before = dict(handle.degraded_reasons)
+        fresh = self._reprobe_on_wake(handle)
+        filled = sorted(field_name for field_name in before if field_name not in fresh.degraded_reasons)
+        if filled:
+            log.info("probe limits filled in for %s after wake: %s", gpu, ", ".join(filled))
+        return filled
+
+    def degraded_reasons(self, gpu: str) -> dict[str, str]:
+        """Field name -> reason that field is unknown for `gpu`, including
+        (under the key "probe") why the handle was not fully probed.
+
+        Empty for a GPU that was probed cleanly while awake. This is the
+        report a caller uses to tell "unknown, and here is why" apart from a
+        bare null, and it is what `Limits.unknown_reasons` carries on the
+        wire (docs/SAFETY.md S1/S2).
+        """
+        handle = self._get_handle(gpu)
+        reasons = dict(handle.degraded_reasons)
+        if handle.probe_reason:
+            reasons["probe"] = handle.probe_reason
+        return reasons
 
     def get_limits(self, gpu: str) -> Limits:
         handle = self._get_handle(gpu)
@@ -776,6 +1060,11 @@ class LinuxSysfsDriver(BaseDriver):
             fan_pwm_pct=Range(min=0.0, max=100.0),
             temp_c=TempLimits(max_safe=90.0, emergency=95.0),
             source=LIMITS_SOURCE_UNKNOWN,
+            # "Unknown, and here is why": the card is asleep (or a read
+            # failed), so the ranges could not be read without waking it
+            # (docs/SAFETY.md S2). The reasons are filled in for real by
+            # refresh_limits() on the next detected wake.
+            unknown_reasons=dict(handle.degraded_reasons),
         )
 
     def get_state(self, gpu: str) -> GpuState:
@@ -1053,25 +1342,100 @@ class LinuxSysfsDriver(BaseDriver):
         # card).
         return awake
 
-    def _validate_against_cached_limits(self, gpu: str, *, power_cap_w: float | None = None,
-                                         voltage_offset_mv: int | None = None, clock_offset_mhz: int | None = None) -> None:
-        """docs/SAFETY.md S2: "Mutations on a sleeping GPU: validate
-        against cached limits". Called only on the asleep+wake=true path.
-        If no cache exists yet (`get_limits` would answer `source="unknown"`
-        with null ranges), there is nothing to validate against here; the
-        write-then-read-back check each mutation already performs is the
-        remaining safety net in that case."""
+    @staticmethod
+    def _limit_unknown_reason(handle: _GpuHandle, field_name: str) -> str:
+        """The recorded reason `field_name` is unknown, or an honest
+        fallback when nothing was recorded (never a fabricated range)."""
+        return handle.degraded_reasons.get(field_name) or (
+            "the limit was not readable when this GPU was discovered and no reason was recorded"
+        )
+
+    def _require_limit_known(self, handle: _GpuHandle, *, field_name: str, limit_name: str,
+                             action: str, asleep: bool) -> None:
+        """Refuse to act on a limit that is still unknown, naming it.
+
+        docs/SAFETY.md S1/S2: validating against a default, a zero range or
+        any other invented bound would be worse than refusing, because a
+        fabricated range both accepts values the card may reject and reports
+        them as safe. Raises GpuAsleep when the card is runtime-suspended
+        (its limits could not be read without waking it) and DriverError when
+        the card is active but the attribute itself was unreadable.
+        """
+        reason = self._limit_unknown_reason(handle, field_name)
+        if asleep:
+            state_text = "the card is asleep and its limits cannot be read without waking it"
+            remedy = "Wake the card, let it be probed, then retry."
+        else:
+            state_text = "the card is active but that attribute could not be read"
+            remedy = "Retry once it reads cleanly; nothing has been changed."
+        raise JsonRpcError(
+            ERROR_GPU_ASLEEP if asleep else ERROR_DRIVER_ERROR,
+            f"refusing to {action}: the {limit_name} for GPU {handle.pci_id} is still unknown "
+            f"({reason}); {state_text}, so there is no honest range to validate against. {remedy}",
+        )
+
+    def _validate_limits_for_mutation(self, gpu: str, *, awake: bool,
+                                      power_cap_w: float | None = None,
+                                      voltage_offset_mv: int | None = None,
+                                      clock_offset_mhz: int | None = None) -> None:
+        """Check a mutation against the driver-reported limits for `gpu`.
+
+        docs/SAFETY.md S2: "Mutations on a sleeping GPU: validate against
+        cached limits". While the card is runtime-suspended there is no live
+        hardware to read, so a requested value is validated against the
+        cached `Limits`, and the write-then-read-back each mutation performs
+        is the remaining safety net. While the card is active that read-back
+        check is already the safety net, so a *known* range is not re-checked
+        here: that is the pre-existing behaviour.
+
+        What this does check on both paths is the unknown case. When the
+        range a mutation needs is itself still unknown (a card that was only
+        ever discovered in D3cold, or an attribute that could not be read),
+        this raises a specific error naming that limit and saying which state
+        the card is in. It deliberately does not fall back to a default or an
+        invented range: a fabricated range both accepts values the card may
+        reject and reports them as safe (docs/SAFETY.md S1).
+        """
+        handle = self._get_handle(gpu)
+        asleep = not awake
         limits = self.get_limits(gpu)
-        if limits.source == LIMITS_SOURCE_UNKNOWN:
-            return
         if power_cap_w is not None:
-            safety.validate_power_cap_w(power_cap_w, limits.power_cap_w.min, limits.power_cap_w.max)
+            if limits.power_cap_w.min is None or limits.power_cap_w.max is None:
+                self._require_limit_known(
+                    handle,
+                    field_name="power_cap_range_w",
+                    limit_name="power cap range (power1_cap_min..power1_cap_max)",
+                    action=f"validate a power cap of {power_cap_w} W",
+                    asleep=asleep,
+                )
+            elif asleep:
+                safety.validate_power_cap_w(power_cap_w, limits.power_cap_w.min, limits.power_cap_w.max)
         if voltage_offset_mv is not None:
-            safety.validate_voltage_offset_mv(voltage_offset_mv, limits.voltage_offset_mv.min, limits.voltage_offset_mv.max)
+            if limits.voltage_offset_mv.min is None or limits.voltage_offset_mv.max is None:
+                self._require_limit_known(
+                    handle,
+                    field_name="voltage_offset_range_mv",
+                    limit_name="OD voltage offset range (pp_od_clk_voltage OD_RANGE)",
+                    action=f"validate a voltage offset of {voltage_offset_mv} mV",
+                    asleep=asleep,
+                )
+            elif asleep:
+                safety.validate_voltage_offset_mv(
+                    voltage_offset_mv, limits.voltage_offset_mv.min, limits.voltage_offset_mv.max
+                )
         if clock_offset_mhz is not None:
             driver_min = limits.clock_offset_mhz.min if limits.clock_offset_mhz else None
             driver_max = limits.clock_offset_mhz.max if limits.clock_offset_mhz else None
-            safety.validate_clock_offset_mhz(clock_offset_mhz, driver_min, driver_max)
+            if driver_min is None or driver_max is None:
+                self._require_limit_known(
+                    handle,
+                    field_name="clock_offset_range_mhz",
+                    limit_name="OD clock offset range (pp_od_clk_voltage SCLK_OFFSET)",
+                    action=f"validate a clock offset of {clock_offset_mhz} MHz",
+                    asleep=asleep,
+                )
+            elif asleep:
+                safety.validate_clock_offset_mhz(clock_offset_mhz, driver_min, driver_max)
 
     def set_power_cap(self, gpu: str, watts: float, *, wake: bool = False) -> GpuState:
         handle = self._get_handle(gpu)
@@ -1079,8 +1443,7 @@ class LinuxSysfsDriver(BaseDriver):
         awake = self._assert_awake_for_mutation(handle, wake)
         if not handle.supports_power_cap or not handle.hwmon_dir:
             raise JsonRpcError(ERROR_UNSUPPORTED, f"GPU {gpu} does not report a power cap range")
-        if not awake:
-            self._validate_against_cached_limits(gpu, power_cap_w=watts)
+        self._validate_limits_for_mutation(gpu, awake=awake, power_cap_w=watts)
 
         cap_path = handle.hwmon_dir / "power1_cap"
         snapshot = self._read(cap_path) if cap_path.exists() else None
@@ -1114,8 +1477,7 @@ class LinuxSysfsDriver(BaseDriver):
         awake = self._assert_awake_for_mutation(handle, wake)
         if not handle.supports_voltage_offset:
             raise JsonRpcError(ERROR_UNSUPPORTED, f"GPU {gpu} does not support a voltage offset")
-        if not awake:
-            self._validate_against_cached_limits(gpu, voltage_offset_mv=mv)
+        self._validate_limits_for_mutation(gpu, awake=awake, voltage_offset_mv=mv)
 
         od_path = handle.device_dir / "pp_od_clk_voltage"
         snapshot_mv = handle.last_voltage_offset_mv or 0
@@ -1143,8 +1505,7 @@ class LinuxSysfsDriver(BaseDriver):
         awake = self._assert_awake_for_mutation(handle, wake)
         if not handle.supports_clock_offset:
             raise JsonRpcError(ERROR_UNSUPPORTED, f"GPU {gpu} does not support a clock offset")
-        if not awake:
-            self._validate_against_cached_limits(gpu, clock_offset_mhz=mhz)
+        self._validate_limits_for_mutation(gpu, awake=awake, clock_offset_mhz=mhz)
 
         od_path = handle.device_dir / "pp_od_clk_voltage"
         snapshot_mhz = handle.last_clock_offset_mhz or 0
