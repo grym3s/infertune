@@ -394,3 +394,64 @@ def test_window_selector_changes_range_and_tick_set(qtbot):
     _feed_samples(hud, "gpu-0", samples)
     times, _values = hud.chart_series(metric)
     assert times[-1] - times[0] >= max(WINDOW_OPTIONS_S) - 10.0
+
+
+# ---------------------------------------------------------------------------
+# Empty-chart axis honesty
+# ---------------------------------------------------------------------------
+
+
+def test_every_chart_keeps_its_real_unit_scale_before_any_data(qtbot):
+    """An empty chart must not fall back to pyqtgraph's default 0..1 view.
+
+    That default is what put a "0.2 to 0.8 RPM" left axis on an empty
+    Dashboard, which reads as a real reading near zero rather than as the
+    absence of data.
+    """
+    from client.ui.widgets.telemetry_hud import _GAUGE_SPECS
+
+    hud = TelemetryHud()
+    qtbot.addWidget(hud)
+    assert hud.sample_count == 0
+
+    for metric in _CHART_METRICS:
+        _title, _unit, lo, hi = _GAUGE_SPECS[metric]
+        rng = hud.chart_y_range(metric)
+        assert rng is not None, metric
+        ymin, ymax = rng
+        span = ymax - ymin
+        assert ymin <= lo, f"{metric} axis starts above its own minimum: {ymin} > {lo}"
+        assert ymax >= hi, f"{metric} axis stops below its own maximum: {ymax} < {hi}"
+        assert span <= (hi - lo) * 1.10, f"{metric} axis padded too far: {rng}"
+        assert span > 1.0, f"{metric} axis collapsed to the default scale: {rng}"
+
+
+def test_chart_y_range_is_none_for_an_unknown_metric(qtbot):
+    hud = TelemetryHud()
+    qtbot.addWidget(hud)
+    assert hud.chart_y_range("no-such-metric") is None
+
+
+def test_no_data_placeholder_shows_then_hides_once_a_sample_arrives(qtbot):
+    hud = TelemetryHud()
+    qtbot.addWidget(hud)
+    assert hud.no_data_placeholder_visible() is True
+
+    _feed_samples(hud, "gpu-0", [(1.0, 42.0)])
+    hud._render_once()
+
+    assert hud.no_data_placeholder_visible() is False
+
+
+def test_no_data_placeholder_returns_when_the_gpu_selection_changes(qtbot):
+    """Switching GPUs clears history, so the charts are empty again and must
+    say so rather than show a stale-looking empty plot."""
+    hud = TelemetryHud()
+    qtbot.addWidget(hud)
+    _feed_samples(hud, "gpu-0", [(1.0, 42.0)])
+    hud._render_once()
+    assert hud.no_data_placeholder_visible() is False
+
+    hud.set_gpu("gpu-1")
+
+    assert hud.no_data_placeholder_visible() is True

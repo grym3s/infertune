@@ -270,10 +270,11 @@ class TelemetryHud(QWidget):
 
         self.plots: dict[str, pg.PlotWidget] = {}
         self.curves: dict[str, pg.PlotDataItem] = {}
+        self._no_data_items: dict[str, pg.TextItem] = {}
         chart_grid = QGridLayout()
         chart_grid.setSpacing(10)
         for i, key in enumerate(_CHART_METRICS):
-            title, unit, _lo, _hi = _GAUGE_SPECS[key]
+            title, unit, lo, hi = _GAUGE_SPECS[key]
             plot = pg.PlotWidget(title=f"{title} ({unit})")
             plot.showGrid(x=True, y=True, alpha=0.2)
             plot.setBackground("#171a21")
@@ -283,6 +284,11 @@ class TelemetryHud(QWidget):
             #: Fixed tick set only (W6c spec item 3): no auto range, no
             #: auto SI-prefix relabeling as the values change each frame.
             bottom_axis.enableAutoSIPrefix(False)
+            #: Pin the y range to this metric's own display bounds. Without
+            #: this an empty chart falls back to pyqtgraph's default 0..1 view
+            #: and renders ticks at 0.2/0.4/0.6/0.8, which reads as a real
+            #: "0.2 to 0.8 RPM" fan axis and is a lie about the state.
+            plot.setYRange(lo, hi, padding=0.02)
             if use_opengl and HAS_OPENGL:
                 plot.useOpenGL(True)
             plot_item = plot.getPlotItem()
@@ -290,6 +296,12 @@ class TelemetryHud(QWidget):
             plot_item.setDownsampling(auto=True, mode="peak")
             plot_item.getViewBox().setMouseEnabled(x=False, y=False)
             curve = plot.plot([], [], pen=pg.mkPen("#ff6a00", width=2), connect="finite")
+            no_data = pg.TextItem("no data yet", color="#6f7683", anchor=(0.5, 0.5))
+            no_data.setZValue(30)
+            #: addItem goes through the PlotItem here: PlotWidget.addItem takes
+            #: only *args, so passing ignoreBounds to it raises TypeError.
+            plot_item.addItem(no_data, ignoreBounds=True)
+            self._no_data_items[key] = no_data
             self.plots[key] = plot
             self.curves[key] = curve
             chart_grid.addWidget(plot, i // 2, i % 2)
@@ -327,6 +339,7 @@ class TelemetryHud(QWidget):
             gauge.set_value(None)
             self._gauge_ema[key] = None
         self._awake_label.setText("awaiting telemetry\u2026")
+        self._set_no_data_visible(True)
 
     @property
     def sample_count(self) -> int:
@@ -357,6 +370,31 @@ class TelemetryHud(QWidget):
         tests and tooltips), regardless of what the chart is displaying.
         Times are absolute sample timestamps (not relative to "now")."""
         return list(self._times[metric]), list(self._values[metric])
+
+    def chart_y_range(self, metric: str) -> tuple[float, float] | None:
+        """Left-axis (ymin, ymax) currently shown on `metric`'s chart, or
+        None when there is no such chart.
+
+        Exposed so a test (or a future diagnostics view) can assert the axis
+        is on the metric's real unit scale instead of pyqtgraph's default
+        0..1 view, which is what made an empty Fan Speed chart read as a
+        "0.2 to 0.8 RPM" axis.
+        """
+        plot = self.plots.get(metric)
+        if plot is None:
+            return None
+        ymin, ymax = plot.getViewBox().viewRange()[1]
+        return float(ymin), float(ymax)
+
+    def no_data_placeholder_visible(self) -> bool:
+        """True when the "no data yet" placeholders are currently showing.
+
+        They show until the first sample for the selected GPU arrives, and
+        return when the GPU selection changes (which clears the history).
+        """
+        if not self._no_data_items:
+            return False
+        return all(item.isVisible() for item in self._no_data_items.values())
 
     def display_series(self, metric: str) -> tuple[list[float], list[float]]:
         """Return the (x, y) actually plotted on `metric`'s curve right
@@ -453,12 +491,32 @@ class TelemetryHud(QWidget):
         """Apply the currently selected window to every plot's fixed view
         range and tick set (W6c spec item 3). Called once at construction
         and again only when the window selector changes -- never on every
-        render tick -- so the axis never appears to move on its own."""
+        render tick -- so the axis never appears to move on its own.
+
+        The y range is re-pinned here too, from each metric's own display
+        bounds, so the left axis always carries its real unit.
+        """
         ticks = _build_ticks(self._window_s)
         for key, plot in self.plots.items():
             plot.getAxis("bottom").setTicks([ticks])
             plot.setXRange(-self._window_s, 0.0, padding=0)
+            _title, _unit, lo, hi = _GAUGE_SPECS[key]
+            plot.setYRange(lo, hi, padding=0.02)
+            self._place_no_data_label(key)
             self._axis_ticks[key] = ticks
+
+    def _place_no_data_label(self, key: str) -> None:
+        """Centre one metric's placeholder text in its current view range."""
+        item = self._no_data_items.get(key)
+        if item is None:
+            return
+        _title, _unit, lo, hi = _GAUGE_SPECS[key]
+        item.setPos(-self._window_s / 2.0, (lo + hi) / 2.0)
+
+    def _set_no_data_visible(self, visible: bool) -> None:
+        """Show or hide every chart's "no data yet" placeholder."""
+        for item in self._no_data_items.values():
+            item.setVisible(visible)
 
     def _on_render_tick(self) -> None:
         self._render_once()
@@ -466,6 +524,7 @@ class TelemetryHud(QWidget):
     def _render_once(self) -> None:
         if self._last_sample_ts is None:
             return
+        self._set_no_data_visible(False)
         elapsed = time.monotonic() - self._last_sample_wall
         now_ts = self._last_sample_ts + max(0.0, elapsed)
         window = self._window_s
