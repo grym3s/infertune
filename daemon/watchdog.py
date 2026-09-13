@@ -1482,9 +1482,10 @@ class Watchdog:
             # The device-wide figure does not override an engage claim the
             # published value itself makes. Where the published value still
             # meets the engage threshold the one-sided engage rule is what
-            # applies (item 1 above), because releasing there would be undone
-            # by the very next poll: it sees the same sum, finds no hold, and
-            # engages again, so power/control would be written every poll
+            # applies (item 1 above): a release there is undone by the very
+            # next poll, which sees the same sum, finds no hold and engages
+            # again, so the guard would drop and re-take the hold around every
+            # confirm, writing power/control both ways on every confirm
             # interval for as long as the over-counting lasts. Below that
             # threshold there is no engage claim to defend, and that is the
             # whole of the state the guard was holding on a figure its own

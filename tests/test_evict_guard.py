@@ -1535,9 +1535,10 @@ async def test_a_disagreeing_sum_does_not_release_when_the_device_wide_figure_do
 async def test_a_disagreement_never_flaps_between_the_engage_and_release_rules(tmp_path):
     """The one-sided engage rule is not overridden by the device-wide figure.
     A per-client sum can sit above the engage threshold while the device-wide
-    read says the card is idle; releasing there would be undone on the very
-    next poll, which sees the same sum, finds no hold and engages again, so the
-    guard would write power/control at the poll interval for as long as the
+    read says the card is idle; releasing there is undone on the very next
+    poll, which sees the same sum, finds no hold and engages again, so the
+    guard would drop and re-take the hold around every confirm, writing
+    power/control both ways once per confirm interval for as long as the
     over-counting lasted. The hold is kept instead, the report says so, and
     nothing is written: the cost is a sleep cycle, which is the direction the
     guard deliberately takes on an over-measurement, and never the freeze."""

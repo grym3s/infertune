@@ -248,9 +248,10 @@ VRAM than GTT could absorb inside the resume path.
     confirm does not end is the one the engage rule took on a published value
     that still meets the engage threshold (the bullet above): releasing there
     would be undone by the very next poll, which sees the same sum, finds no
-    hold and engages again, so the guard would flap `power/control` at the poll
-    interval. Holding there is the deliberate over-measurement direction and
-    costs a sleep cycle, never the freeze.
+    hold and engages again, so the guard would drop and re-take the hold around
+    every confirm, writing `power/control` both ways once per confirm interval.
+    Holding there is the deliberate over-measurement direction and costs a
+    sleep cycle, never the freeze.
   - `VramInUseMeasurement` carries `complete`, `gaps` and `device_wide_bytes`
     (stable gap-kind slugs, which is what log de-duplication keys on; and the
     device-wide figure the release may be decided on, present only when a
