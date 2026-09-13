@@ -101,6 +101,16 @@ group, installs and enables `tunerd.service` (see `packaging/tunerd.service`
 because it creates a system group and a system systemd unit; use path 2
 above if you only want the mock driver or a user-session daemon.
 
+If an older sibling daemon (`r9700-tunerd.service`) is **running**, the
+installer refuses to continue unless you pass `--handover-legacy`, which
+retires it as a transaction that keeps the discrete GPU's runtime-PM hold:
+it suppresses the legacy unit's `release-hold` stop hook in a temporary
+runtime drop-in, stops it, verifies `power/control` is still `on`, starts
+`tunerd` and waits for its eviction-guard readiness, and only then disables
+the legacy unit and removes the drop-in. Any failure (including an
+interrupted run) restores the hold, brings the legacy daemon back, and exits
+non-zero (docs/SAFETY.md S8).
+
 A Flatpak manifest is also provided at
 `packaging/flatpak/io.github.radeontune.RadeonTune.yml` for a sandboxed GUI
 install (it talks to an already-running host `tunerd`; it cannot itself

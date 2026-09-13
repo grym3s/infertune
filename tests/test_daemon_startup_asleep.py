@@ -41,9 +41,15 @@ any real /sys or /proc path.
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
+import os
 import pathlib
 import re
+import signal
+import subprocess
+import sys
+import time
 
 import pytest
 
@@ -55,6 +61,7 @@ from daemon.watchdog import Watchdog
 from shared.protocol import (
     ERROR_DRIVER_ERROR,
     ERROR_GPU_ASLEEP,
+    ERROR_UNSUPPORTED,
     NOTIFY_DAEMON_LOG,
     NOTIFY_WATCHDOG,
     WATCHDOG_EVENT_WOKE,
@@ -64,6 +71,8 @@ from shared.protocol import (
     TempLimits,
 )
 from tests.fake_sysfs import DISCRETE_PCI_ID, AccessTrackingPath, build_fake_sysfs
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
 #: docs/SAFETY.md S2: the only files this driver may read while the card is
@@ -550,3 +559,175 @@ def test_unknown_reasons_survive_the_wire_only_when_present():
         temp_c=TempLimits(max_safe=90.0, emergency=95.0),
     )
     assert "unknown_reasons" not in known.to_dict()
+
+
+# ---------------------------------------------------------------------------
+# The measured EPERM class, end to end: deduplicated warnings, an honestly
+# unsupported missing attribute, and N fresh daemon starts
+# ---------------------------------------------------------------------------
+
+
+def _make_missing(path: pathlib.Path) -> None:
+    """Remove one synthetic sysfs attribute entirely (the missing case, as
+    opposed to `_make_unreadable`'s present-but-refused case)."""
+    path.unlink()
+
+
+def test_the_measured_eperm_class_is_survivable_and_reported_once(tmp_path, caplog):
+    """The exact measured failure (2026-09-12): reading `power1_cap_min` on a
+    D3cold card raises `[Errno 1] Operation not permitted`. Injecting that
+    errno at the single read funnel reproduces it without depending on the
+    runner's privileges, and proves the whole class: the card is still
+    listed with its capability, the daemon still answers, the range is an
+    honest unknown with a reason, the warning appears once, and a dependent
+    mutation refuses instead of inventing bounds."""
+    sysfs_root = build_fake_sysfs(tmp_path)
+    target = sysfs_root / "bus" / "pci" / "devices" / DISCRETE_PCI_ID / "hwmon" / "hwmon0" / "power1_cap_min"
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False)
+    real_read = driver._read
+
+    def eperm_read(path):
+        if str(path) == str(target):
+            raise PermissionError(errno.EPERM, "Operation not permitted", str(path))
+        return real_read(path)
+
+    driver._read = eperm_read  # type: ignore[assignment]
+
+    with caplog.at_level(logging.WARNING, logger="tunerd.driver.linux_sysfs"):
+        for _ in range(2):
+            gpus = driver.list_gpus()
+        limits = driver.get_limits(DISCRETE_PCI_ID)
+        state = driver.get_state(DISCRETE_PCI_ID)
+
+    entry = next(g for g in gpus if g.id == DISCRETE_PCI_ID)
+    assert entry.supports.power_cap is True, "the attribute exists; only its read was refused"
+    assert limits.power_cap_w.min is None
+    assert limits.power_cap_w.max is None
+    assert "power1_cap_min" in limits.unknown_reasons["power_cap_range_w"]
+    assert state.gpu == DISCRETE_PCI_ID, "the daemon keeps answering for a card with an unreadable attribute"
+
+    warnings = [record.getMessage() for record in caplog.records if "power1_cap_min" in record.getMessage()]
+    assert len(warnings) == 1, f"expected exactly one warning, got {warnings}"
+
+    cap_file = sysfs_root / "bus" / "pci" / "devices" / DISCRETE_PCI_ID / "hwmon" / "hwmon0" / "power1_cap"
+    cap_before = cap_file.read_text()
+    with pytest.raises(JsonRpcError) as exc_info:
+        driver.set_power_cap(DISCRETE_PCI_ID, 200.0)
+    assert exc_info.value.code == ERROR_DRIVER_ERROR
+    assert "power cap range" in str(exc_info.value)
+    assert cap_file.read_text() == cap_before, "a refused mutation must not write anything"
+
+
+def test_repeated_probes_warn_once_per_attribute_and_reason(tmp_path, caplog):
+    """docs/SAFETY.md S2/S4: one unreadable attribute degrades that field and
+    is reported once per (device, attribute, reason) for the driver's
+    lifetime. A repeated list/probe (or a poll loop) must not be able to
+    flood the log, and a fresh process (a fresh daemon start) warns again."""
+    sysfs_root = build_fake_sysfs(tmp_path)
+    hwmon = sysfs_root / "bus" / "pci" / "devices" / DISCRETE_PCI_ID / "hwmon" / "hwmon0"
+    _make_unreadable(hwmon / "power1_cap_min")
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False)
+
+    with caplog.at_level(logging.WARNING, logger="tunerd.driver.linux_sysfs"):
+        for _ in range(3):
+            driver.list_gpus()
+        driver.get_limits(DISCRETE_PCI_ID)
+        driver.get_state(DISCRETE_PCI_ID)
+        driver.read_telemetry(DISCRETE_PCI_ID)
+
+    warnings = [record.getMessage() for record in caplog.records if "power1_cap_min" in record.getMessage()]
+    assert len(warnings) == 1, f"expected exactly one warning, got {warnings}"
+
+
+def test_a_missing_power_cap_range_is_unsupported_with_an_honest_reason(tmp_path):
+    """The other half of the same class: the attribute is not there at all.
+    The card stays listed, the capability is reported as unsupported rather
+    than invented, the reason is non-empty, and a dependent mutation refuses
+    without writing anything."""
+    sysfs_root = build_fake_sysfs(tmp_path)
+    hwmon = sysfs_root / "bus" / "pci" / "devices" / DISCRETE_PCI_ID / "hwmon" / "hwmon0"
+    for name in ("power1_cap_min", "power1_cap_max", "power1_cap_default"):
+        _make_missing(hwmon / name)
+    cap_before = (hwmon / "power1_cap").read_text()
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False)
+
+    entry = next(g for g in driver.list_gpus() if g.id == DISCRETE_PCI_ID)
+    assert entry.supports.power_cap is False, "no power cap attributes means no power cap support"
+
+    limits = driver.get_limits(DISCRETE_PCI_ID)
+    assert limits.power_cap_w.min is None
+    assert limits.power_cap_w.max is None
+    reason = limits.unknown_reasons.get("power_cap_range_w")
+    assert reason, "an unsupported/missing range must still carry a non-empty reason"
+    assert "power1_cap_min" in reason, reason
+
+    cap_file = hwmon / "power1_cap"
+    with pytest.raises(JsonRpcError) as exc_info:
+        driver.set_power_cap(DISCRETE_PCI_ID, 200.0)
+    assert exc_info.value.code == ERROR_UNSUPPORTED
+    assert cap_file.read_text() == cap_before
+
+
+def _daemon_env(tmp_path) -> dict:
+    """A hermetic environment for one simulated daemon start: the synthetic
+    sysfs tree, no sibling evidence to trip the interlock, config defaults
+    (eviction guard enabled), and nothing pointing at the real machine."""
+    env = dict(os.environ)
+    env["TUNERD_SYSFS_ROOT"] = str(tmp_path / "sys")
+    env["TUNERD_CONFIG"] = str(tmp_path / "no-such-tunerd.conf")
+    env["TUNERD_SIBLING_STATE_PATH"] = str(tmp_path / "no-such-sibling-state")
+    env["TUNERD_SIBLING_UNIT"] = "no-such-sibling.service"
+    env.pop("TUNERD_ALLOW_SIBLING", None)
+    return env
+
+
+def test_n_fresh_daemon_starts_survive_an_unreadable_hwmon_attribute(tmp_path):
+    """The measured systemd crash-loop (9 restarts in 27 s, 2026-09-12) is
+    reproduced here against real processes: N fresh daemon starts against a
+    card whose `power1_cap_min` read is refused. Every start must come up,
+    stay up, serve, log exactly one warning for that attribute, publish its
+    eviction-guard readiness, and shut down cleanly (exit 0) so systemd has
+    nothing to restart. No start may exit non-zero."""
+    sysfs_root = build_fake_sysfs(tmp_path)
+    _make_unreadable(sysfs_root / "bus" / "pci" / "devices" / DISCRETE_PCI_ID / "hwmon" / "hwmon0" / "power1_cap_min")
+
+    starts = 3
+    for index in range(starts):
+        socket_path = tmp_path / f"tunerd-{index}.sock"
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "daemon.tunerd",
+                "--socket",
+                str(socket_path),
+                "--state-dir",
+                str(tmp_path / f"state-{index}"),
+                "--log-level",
+                "INFO",
+            ],
+            cwd=REPO_ROOT,
+            env=_daemon_env(tmp_path),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        output = ""
+        try:
+            deadline = time.monotonic() + 30.0
+            while time.monotonic() < deadline and not socket_path.exists():
+                assert proc.poll() is None, f"start {index} exited early ({proc.returncode})"
+                time.sleep(0.05)
+            assert socket_path.exists(), f"start {index} never created its socket"
+            assert proc.poll() is None, f"start {index} is not running"
+            proc.send_signal(signal.SIGTERM)
+            output, _ = proc.communicate(timeout=30)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                output, _ = proc.communicate()
+
+        assert proc.returncode == 0, f"start {index} exited {proc.returncode}:\n{output}"
+        warnings = [line for line in output.splitlines() if "power1_cap_min" in line]
+        assert len(warnings) == 1, f"start {index} warned {len(warnings)} times:\n{output}"
+        assert "eviction guard ready" in output, f"start {index} never published guard readiness:\n{output}"
