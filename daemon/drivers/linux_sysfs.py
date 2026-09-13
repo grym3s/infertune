@@ -62,7 +62,15 @@ hwmon read then fails with `EPERM` ("Operation not permitted"). Only the exact
 value `active` proves the card is up, so `unsupported`, `unknown`, a missing
 file and an unreadable file all mean "do not touch the sensors". No single
 unreadable attribute may ever propagate out of `list_gpus()`: it degrades to an
-honest unknown for that GPU instead of ending the process.
+honest unknown for that GPU instead of ending the process. A degraded read is
+reported once per (device, attribute, failure reason) for this driver's
+lifetime, so a repeated probe or a poll cannot flood the log while a fresh
+daemon start still reports it once.
+
+`sysfs_root` defaults to the real `/sys`; the `TUNERD_SYSFS_ROOT` environment
+variable points it at a synthetic tree (tests, unusual installs), matching the
+sibling-evidence overrides in `daemon/sibling.py`. No shipped unit file sets
+it.
 
 pp_od_clk_voltage sections this parser understands (RDNA3/4 offset mode):
 
@@ -151,6 +159,17 @@ PCI_DISPLAY_CLASS_PREFIX = "0x03"
 
 #: The only kernel driver name we treat as "this is a usable amdgpu device".
 AMDGPU_DRIVER_NAME = "amdgpu"
+
+#: Where the amdgpu sysfs tree lives (the real one).
+SYSFS_ROOT_DEFAULT = "/sys"
+
+#: Environment override for the sysfs root, mirroring the sibling-evidence
+#: overrides in `daemon/sibling.py` (`TUNERD_SIBLING_STATE_PATH`,
+#: `TUNERD_SIBLING_UNIT`): it lets tests and unusual installs point the
+#: daemon at a synthetic tree so a startup path can be exercised end to end
+#: without touching the machine's own hardware. No shipped unit file sets
+#: it, so a production daemon always reads the real `/sys`.
+SYSFS_ROOT_ENV = "TUNERD_SYSFS_ROOT"
 
 #: Fallback product names by PCI device id, used when `product_name` is
 #: missing from sysfs (older kernels don't expose it for every ASIC).
@@ -264,16 +283,24 @@ class LinuxSysfsDriver(BaseDriver):
 
     def __init__(
         self,
-        sysfs_root: str | os.PathLike = "/sys",
+        sysfs_root: str | os.PathLike | None = None,
         require_root: bool = True,
         state: "DaemonState | None" = None,
         proc_root: str | os.PathLike = "/proc",
     ):
-        self._root = sysfs_root if isinstance(sysfs_root, pathlib.PurePath) else pathlib.Path(sysfs_root)
+        configured_root = sysfs_root if sysfs_root is not None else os.environ.get(SYSFS_ROOT_ENV) or SYSFS_ROOT_DEFAULT
+        self._root = configured_root if isinstance(configured_root, pathlib.Path) else pathlib.Path(configured_root)
         self._pci_devices_dir = self._root / "bus" / "pci" / "devices"
         self._require_root_check = require_root
         self._handles: dict[str, _GpuHandle] = {}
         self._fan_curves: dict[str, list[list[float]]] = {}
+        #: (attribute path, failure reason) pairs whose degradation warning has
+        #: already been emitted by this driver, i.e. for this process
+        #: lifetime (docs/SAFETY.md S2/S4). Repeated probes (list_gpus called
+        #: again, a poll loop, a retry) report the same unreadable attribute
+        #: once instead of flooding the log; a fresh daemon start is a fresh
+        #: driver and warns once again.
+        self._warned_reads: set[tuple[str, str]] = set()
         #: docs/SAFETY.md S2/S7: where the process table lives, for the
         #: PM-safe VRAM-in-use measurement (DRM fdinfo). Injectable so tests
         #: can point the driver at a synthetic tree. The default is the real
@@ -322,14 +349,30 @@ class LinuxSysfsDriver(BaseDriver):
 
         A failure is logged as well as recorded (docs/SAFETY.md S4/S5), so a
         read that silently degraded a field is still visible in the daemon
-        log; the caller carries on either way.
+        log; the caller carries on either way. The warning is emitted once
+        per (device, attribute, reason) for this driver's lifetime, so a
+        repeated probe or a retry cannot flood the log with the same fact.
         """
         try:
             return self._read(path), None
         except (JsonRpcError, OSError) as exc:
             reason = f"{path.name} unreadable ({exc})"
-            log.warning("degrading a field to unknown: %s", reason)
+            self._warn_read_failure_once(path, reason)
             return None, reason
+
+    def _warn_read_failure_once(self, path: pathlib.Path, reason: str) -> None:
+        """Log one degraded attribute read, once per (device, attribute,
+        stable failure reason) for this process lifetime.
+
+        The key includes the failure reason, so a genuinely new failure on
+        the same attribute (a different errno, a different device) is still
+        reported; only the repetition of the *same* fact is suppressed.
+        """
+        key = (str(path), reason)
+        if key in self._warned_reads:
+            return
+        self._warned_reads.add(key)
+        log.warning("degrading a field to unknown: %s", reason)
 
     def write_sysfs(self, path: pathlib.Path, value: str) -> str:
         """Write `value` to `path` and return the read-back content.
@@ -514,6 +557,8 @@ class LinuxSysfsDriver(BaseDriver):
                     f"power1_cap_min/power1_cap_max cannot be read while {not_active_note}; "
                     "the power cap range is unknown until the card is probed awake"
                 )
+            else:
+                degraded["power_cap_range_w"] = _missing_power_cap_reason(hwmon_dir)
             if has_od:
                 degraded["voltage_offset_range_mv"] = (
                     f"pp_od_clk_voltage cannot be read while {not_active_note}; "
@@ -607,6 +652,12 @@ class LinuxSysfsDriver(BaseDriver):
                                         "the driver default power cap is unknown"
                                     )
                         power_cap_range_w = (lo, hi, dflt)
+            else:
+                # The attributes are not there at all: the card is reported
+                # without a power cap, and the reason says which attributes
+                # are missing. A missing attribute is never turned into a
+                # fabricated range (docs/SAFETY.md S1/S2).
+                degraded["power_cap_range_w"] = _missing_power_cap_reason(hwmon_dir)
 
         od_info = None
         od_path = device_dir / "pp_od_clk_voltage"
@@ -1790,6 +1841,26 @@ class LinuxSysfsDriver(BaseDriver):
             awake, _, _ = self._read_pm_state(handle)
             if awake and handle.supports_fan_control:
                 self._fan_firmware_fallback(handle)
+
+
+def _missing_power_cap_reason(hwmon_dir: pathlib.Path | None) -> str:
+    """Why no power cap range can be reported: the attributes are not present
+    at all (the present-but-unreadable case records its own reason above).
+
+    A missing attribute is a capability the card does not have, and the
+    reason says so in words rather than leaving a bare null: a fabricated
+    range (or a fabricated 0) would both look like a valid,
+    `safety.clamp()`-acceptable bound (docs/SAFETY.md S1/S2).
+    """
+    if hwmon_dir is None:
+        return (
+            "this card exposes no hwmon directory, so power1_cap_min/power1_cap_max "
+            "are not present; the card reports no power cap range"
+        )
+    return (
+        "power1_cap_min/power1_cap_max are not present in this card's hwmon directory; "
+        "the card reports no power cap range"
+    )
 
 
 def _supports_from_handle(handle: _GpuHandle):

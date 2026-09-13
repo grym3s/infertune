@@ -125,6 +125,19 @@ VRAM than GTT could absorb inside the resume path.
   are read from the daemon's KEY=VALUE config file
   (`daemon/config.py`, default `/etc/tunerd/tunerd.conf`); an invalid value
   falls back to its documented default and is logged, never silently applied.
+- Startup readiness: `Watchdog.start()` performs one *synchronous* initial
+  evaluation per GPU before it returns, so a hold a running daemon needs is
+  already engaged when the daemon first answers on its socket. The outcome is
+  published as `ready` / `ready_reason` (plus per-GPU
+  `evaluated`/`holding`/`reason`) in `guard_status()`, which is the
+  `eviction_guard` block of `daemon_status`, and as exactly one explicit
+  `eviction guard ready:` line per GPU in the daemon log. `ready` is false
+  until that evaluation has completed for every GPU without a driver failure;
+  a failed look is reported as not-ready with its reason and retried on the
+  next poll tick. `daemon/readiness.py` (`python -m daemon.readiness
+  --socket <endpoint>`) is the probe over that contract: exit 0 ready, 1
+  answered but not ready, 2 unreachable. It fails closed on an older daemon
+  that reports no `eviction_guard` block at all.
 
 ## S8 Sibling-daemon interlock (`daemon/sibling.py`, `daemon/tunerd.py`)
 A machine can have two privileged tuner daemons installed at once: this
@@ -174,3 +187,42 @@ sibling first, for example `sudo systemctl disable --now r9700-tunerd.service`,
 confirm it is gone (`systemctl is-active r9700-tunerd.service`), let the
 runtime PM it was holding (`power/control`) return to `auto`, and only then
 start this daemon. Run one tuner daemon per GPU, never two.
+
+### Handing over from the legacy daemon safely
+`packaging/install-linux.sh --handover-legacy` is the supported way to retire
+a **running** legacy daemon without dropping the discrete GPU's hold (the
+2026-09-12 OOM: the legacy unit's `ExecStopPost` ran `release-hold`, the
+replacement daemon never came up, and the card evicted ~18 GB of resident
+VRAM into system RAM). Without that flag the installer refuses to continue
+while a legacy daemon is active; it never stops one behind the operator's
+back.
+
+With the flag, the transaction is ordered and fails closed:
+
+1. a temporary runtime drop-in
+   (`/run/systemd/system/r9700-tunerd.service.d/zz-radeontune-handover.conf`)
+   sets `ExecStopPost=` for the legacy unit, so stopping it cannot release
+   the hold, followed by `systemctl daemon-reload`;
+2. every device reporting `power/control=on` is snapshotted, the legacy unit
+   is stopped, and the run fails if any of them no longer reads `on`;
+3. `tunerd` is enabled and started only now, then the installer waits for
+   *both* an active unit *and* `daemon/readiness.py` reporting the new
+   eviction guard ready;
+4. only then is the legacy unit disabled and the drop-in removed.
+
+On any failure, including an interrupted run, and before any cleanup: every
+snapshotted device is restored to `power/control=on`, the legacy unit is
+started and verified active, the drop-in is removed only after that
+verification (it is deliberately left in place if the legacy daemon cannot be
+brought back), the replacement is stopped so it cannot crash-loop beside the
+restored daemon, the legacy unit's enablement is left exactly as it was, and
+the script exits non-zero. A successful handover is never reported unless
+both the hold continuity and the new guard readiness were proven.
+
+The locations the script touches (`SYSTEMCTL`, `SYSTEMD_UNIT_DIR`,
+`RUN_SYSTEMD_DIR`, `STATE_DIR`, `DESKTOP_DIR`, `ICON_DIR`, `SYSFS_ROOT`,
+`TUNERD_SOCKET`, `READINESS_CMD`, `READINESS_TIMEOUT_S`, `HANDOVER_TIMEOUT_S`,
+`LEGACY_UNIT`, `NEW_UNIT`, `PYTHON_BIN`) are all overridable, which is how
+`tests/test_install_handover.py` drives the whole transaction against a fake
+systemd and a synthetic sysfs tree: no test or default command ever writes
+the host's real `power/control`.

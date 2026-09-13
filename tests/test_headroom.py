@@ -288,7 +288,11 @@ def test_watchdog_guard_status_reports_each_gpu(tmp_path):
         "vram_used_bytes": None,
         "gtt_total_bytes": None,
         "evaluated": False,
+        "reason": "the eviction guard has not evaluated this GPU yet",
     }
+    # And the readiness contract itself is honestly not satisfied yet.
+    assert block["ready"] is False
+    assert block["ready_reason"]
 
     watchdog._guard_held[gpu] = True
     watchdog._guard_last_vram[gpu] = FREEZE_VRAM_BYTES
