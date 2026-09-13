@@ -1319,12 +1319,17 @@ class Watchdog:
            engaged, and the guard says so (`_report_guard_incomplete`). An
            831 KB scan against a 14.9 GB threshold is never quietly reported
            as an idle card. The one case that is not a cannot-evaluate is a
-           measurement that carries `device_wide_bytes`: there the confirm
-           answered with a figure SMALLER than the published per-client sum,
-           so the sum is an upper bound on the device-wide figure and the
-           release is decided on that figure, which is why holding in that
-           state is not conservative but the fan-never-stops bug entered from
-           the other side.
+           measurement that carries `device_wide_bytes` (the confirm answered
+           with a figure SMALLER than the published per-client sum, so the sum
+           is an upper bound on the device-wide figure) and whose published
+           value does not itself meet the engage threshold: the release is
+           decided on that device-wide figure, because holding there holds the
+           card awake on a figure the guard has just measured to be idle,
+           without limit, which is the fan-never-stops bug entered from the
+           other side. Where the published value still meets the engage
+           threshold the one-sided rule in item 1 is what applies, and holding
+           there costs a sleep cycle; releasing under it would only be undone
+           by the next poll's own engage.
         3. An incomplete measurement OBLIGES the guard to obtain a complete
            one, which is what `_confirm_coverage` does: it reads the
            device-wide `mem_info_vram_used` when, and only when, the PM-safe
@@ -1473,9 +1478,20 @@ class Watchdog:
             # while keeping the hold there holds the card awake on a figure
             # the guard has just measured to be idle, without limit, which is
             # the fan-never-stops bug entered from the other side.
+            #
+            # The device-wide figure does not override an engage claim the
+            # published value itself makes. Where the published value still
+            # meets the engage threshold the one-sided engage rule is what
+            # applies (item 1 above), because releasing there would be undone
+            # by the very next poll: it sees the same sum, finds no hold, and
+            # engages again, so power/control would be written every poll
+            # interval for as long as the over-counting lasts. Below that
+            # threshold there is no engage claim to defend, and that is the
+            # whole of the state the guard was holding on a figure its own
+            # device-wide read contradicted.
             device_wide = measurement.device_wide_bytes
             release_decision = None
-            if device_wide is not None and held:
+            if device_wide is not None and held and vram < decision.threshold_bytes:
                 release_decision = safety.evaluate_evict_guard(
                     vram_used_bytes=device_wide,
                     gtt_total_bytes=gtt,
@@ -1572,10 +1588,13 @@ class Watchdog:
         lower bound the card would be let go to sleep on a number known to be
         too small, which is the eviction hazard itself) and it may not be read
         as an idle card. That includes the disagreement case whose carried
-        device-wide figure is still above the release threshold and the case
-        with no hold to drop: there the release is decided on the device-wide
-        figure when there is one, and otherwise nothing is written, so the
-        existing hold, if any, stays exactly as it was.
+        device-wide figure is still above the release threshold, the case
+        whose published value still meets the engage threshold (the one-sided
+        engage rule applies there, and a release under it would be undone by
+        the next poll), and the case with no hold to drop: in each of them the
+        release is decided on the device-wide figure when the rules above
+        allow one, and otherwise nothing is written, so the existing hold, if
+        any, stays exactly as it was.
 
         Rate-limited on the measurement's gap KINDS plus the hold, which are
         stable while the situation is, rather than on the rendered text,
@@ -1653,7 +1672,9 @@ class Watchdog:
         smaller figure, as `device_wide_bytes`: the published value is then an
         upper bound on the device-wide figure, so that figure is the one the
         guard's release rule keys on, and a hold is dropped here rather than
-        kept on a sum the device-wide read has just contradicted. Keeping the
+        kept on a sum the device-wide read has just contradicted (unless the
+        published sum still meets the engage threshold, where the one-sided
+        engage rule keeps the hold; `_check_evict_guard` says why). Keeping the
         honest `complete=False` flag while the release uses the figure the
         flag's own branch proves the published value exceeds is what leaves
         the release rule single: a hold is only ever dropped on a device-wide

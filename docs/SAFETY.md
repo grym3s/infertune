@@ -236,14 +236,21 @@ VRAM than GTT could absorb inside the resume path.
     831 KB scan against a 14.9 GB threshold is reported, not quietly passed
     over.
   - An incomplete measurement **obliges the guard to obtain a complete one**,
-    which is the confirm below. That is the terminating path out of every
-    hold: the invariant is that no hold depends on another process's
-    behaviour to end. The confirm's answer is a device-wide figure, so it
-    ends the hold in both of its outcomes: when it is the larger of the two
-    sources the published measurement becomes device-wide and releases
-    normally, and when the per-client sum is the larger, that sum is an upper
-    bound on the confirm's figure, so the release is decided on the confirm's
-    figure, which the published measurement carries as `device_wide_bytes`.
+    which is the confirm below. That is the terminating path out of every hold
+    that the one-sided engage rule is not itself defending: the invariant is
+    that no such hold depends on another process's behaviour to end. The
+    confirm's answer is a device-wide figure, so it ends the hold in both of
+    its outcomes: when it is the larger of the two sources the published
+    measurement becomes device-wide and releases normally, and when the
+    per-client sum is the larger, that sum is an upper bound on the confirm's
+    figure, so the release is decided on the confirm's figure, which the
+    published measurement carries as `device_wide_bytes`. The one hold the
+    confirm does not end is the one the engage rule took on a published value
+    that still meets the engage threshold (the bullet above): releasing there
+    would be undone by the very next poll, which sees the same sum, finds no
+    hold and engages again, so the guard would flap `power/control` at the poll
+    interval. Holding there is the deliberate over-measurement direction and
+    costs a sleep cycle, never the freeze.
   - `VramInUseMeasurement` carries `complete`, `gaps` and `device_wide_bytes`
     (stable gap-kind slugs, which is what log de-duplication keys on; and the
     device-wide figure the release may be decided on, present only when a
@@ -285,7 +292,8 @@ VRAM than GTT could absorb inside the resume path.
   card awake, without limit, on a figure the guard has just measured to be
   idle, for as long as the over-counting lasts. The single release rule in the
   bullet above is unchanged: a hold is only ever dropped on a device-wide
-  figure.
+  figure, and it is not dropped where the published value itself still meets
+  the engage threshold (see the terminating-path bullet above).
 - A missing measurement is `None`, never a fabricated 0, and a cannot-evaluate
   result never drops an existing hold.
 - The guard only ever writes `power/control`; it never touches fan, voltage or

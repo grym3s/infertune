@@ -1532,6 +1532,47 @@ async def test_a_disagreeing_sum_does_not_release_when_the_device_wide_figure_do
 
 
 @pytest.mark.asyncio
+async def test_a_disagreement_never_flaps_between_the_engage_and_release_rules(tmp_path):
+    """The one-sided engage rule is not overridden by the device-wide figure.
+    A per-client sum can sit above the engage threshold while the device-wide
+    read says the card is idle; releasing there would be undone on the very
+    next poll, which sees the same sum, finds no hold and engages again, so the
+    guard would write power/control at the poll interval for as long as the
+    over-counting lasted. The hold is kept instead, the report says so, and
+    nothing is written: the cost is a sleep cycle, which is the direction the
+    guard deliberately takes on an over-measurement, and never the freeze."""
+    clock = _FakeClock()
+
+    class _OverCountingDriver(_PartialVramDriver):
+        LOWER_BOUND_BYTES = 20 * GIB
+
+        def read_vram_in_use_confirm_bytes(self, gpu: str) -> int | None:
+            return 2 * GIB
+
+    inner = _OverCountingDriver(num_gpus=1, now_fn=clock, seed=54)
+    gpu = inner.list_gpus()[0].id
+    inner.set_test_load_override(gpu, 60.0)
+    driver = _RecordingDriver(inner)
+    notifier = _Notifier()
+    watchdog = _guard_watchdog(driver, tmp_path, gpu, clock, notifier)
+    watchdog._guard_state[gpu].held = True
+
+    assert 20 * GIB >= ENGAGE_BYTES, "the published sum meets the engage threshold"
+    assert 2 * GIB <= RELEASE_BYTES, "while the device-wide figure says idle"
+
+    for _ in range(120):
+        clock.advance(1.0)
+        await watchdog._check_evict_guard(gpu)
+
+    assert watchdog._guard_state[gpu].held is True, "the engage rule keeps the hold"
+    assert "set_pm_hold" not in driver.calls, f"nothing is written, so nothing flaps: {driver.calls}"
+    assert not [m for m in notifier.messages() if "released the hold" in m]
+    warnings = [m for m in notifier.messages() if "not a device-wide figure" in m]
+    assert len(warnings) == 1, warnings
+    assert "the existing hold is kept" in warnings[0]
+
+
+@pytest.mark.asyncio
 async def test_the_confirm_says_where_a_promoted_unknown_came_from(tmp_path):
     """The reproduced ROCm case: the PM-safe scan can attribute nothing, so
     it is unknown, and an unknown never engages. The confirm is what makes
