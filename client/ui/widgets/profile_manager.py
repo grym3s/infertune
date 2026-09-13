@@ -187,6 +187,38 @@ class ProfileManager(QWidget):
             return None
         return self._profiles[row]
 
+    # -- the compact bar's entry points ------------------------------------
+    #
+    # The bar above the sliders is a save/load control, not a second
+    # implementation of one: it reads the names this table already holds and
+    # drives the same apply path the Apply button below drives, so there is one
+    # place where a profile is applied and one sentence describing the
+    # read-back.
+
+    def profile_names(self) -> list[str]:
+        """The names in the table, in table order (what the bar's combo shows)."""
+        return [profile.get("name", "") for profile in self._profiles]
+
+    def select_and_apply(self, name: str) -> bool:
+        """Apply the profile called `name` through the table's own Apply path.
+
+        Returns False (and says so in the status line) when there is no such
+        profile, so a caller that names a profile cannot appear to have applied
+        something it did not.
+        """
+        row = next((i for i, p in enumerate(self._profiles) if p.get("name") == name), None)
+        if row is None:
+            self.status_label.setText(f"no such profile: {name}")
+            return False
+        self.table.selectRow(row)
+        self._on_apply_clicked()
+        return True
+
+    def save_current_state(self) -> None:
+        """Save the device's current state as a named profile: the same action
+        as the table's own "Save current state as profile..." button."""
+        self._on_save_clicked()
+
     # -- Apply / Save / Delete ----------------------------------------------
 
     def _on_apply_clicked(self) -> None:

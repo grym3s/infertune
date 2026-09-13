@@ -399,18 +399,27 @@ class Card(QFrame):
 
 
 class HeroValue(QWidget):
-    """A card's single primary readout: a big number, a small unit beside it.
+    """A card's single primary readout: a big number, a small unit beside it,
+    and the word for what the number measures under it.
 
     Size encodes importance (spec sec 1): number large, unit small beside it.
     An absent value renders the dash placeholder rather than a 0, and an
     optional slim bar carries the gauge look only where a bounded range
     exists.
+
+    `label` is the semantic caption. It is not decoration: three unlabeled
+    numbers on one row say what each value is and nothing about what it
+    measures, and a bare temperature is ambiguous on a card that reports
+    junction, edge and memory sensors. A hero whose number needs a word to be
+    readable passes it here rather than leaving the reader to infer it from
+    position (spec sec 6).
     """
 
     def __init__(
         self,
         unit: str = "",
         *,
+        label: str = "",
         minimum: float = 0.0,
         maximum: float = 0.0,
         with_bar: bool = False,
@@ -438,10 +447,10 @@ class HeroValue(QWidget):
         row.addStretch(1)
         layout.addLayout(row)
 
-        self.verification_label = QLabel("")
-        self.verification_label.setObjectName("VerificationLine")
-        self.verification_label.setWordWrap(True)
-        layout.addWidget(self.verification_label)
+        self.caption = QLabel(label)
+        self.caption.setObjectName("HeroLabel")
+        self.caption.setVisible(bool(label))
+        layout.addWidget(self.caption)
 
         self.bar: QProgressBar | None = None
         if with_bar:
@@ -452,6 +461,18 @@ class HeroValue(QWidget):
             bar.setValue(0)
             self.bar = bar
             layout.addWidget(bar)
+
+        #: The proof is the last line of every hero, so the three heroes on a
+        #: page read in the same order (number, what it measures, the gauge if
+        #: it has one, then when it was read back).
+        self.verification_label = QLabel("")
+        self.verification_label.setObjectName("VerificationLine")
+        self.verification_label.setWordWrap(True)
+        layout.addWidget(self.verification_label)
+
+    def caption_text(self) -> str:
+        """The caption naming what this number measures ("" when unlabelled)."""
+        return self.caption.text()
 
     def text(self) -> str:
         """Exactly what the number is showing right now, unit excluded."""

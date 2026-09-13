@@ -199,10 +199,16 @@ class FanCurveEditor(QWidget):
         # -- the card's state, first (spec sec 6) --------------------------
         #: The page used to show a curve and the word "Curve valid" and never
         #: say how fast the fan was actually turning. These three are the
-        #: measured state, each with its own read-back verification.
-        self.pwm_hero = HeroValue("%", minimum=PWM_AXIS_MIN_PCT, maximum=PWM_AXIS_MAX_PCT, with_bar=True)
-        self.rpm_hero = HeroValue("rpm", minimum=0.0, maximum=4000.0)
-        self.junction_hero = HeroValue("\u00b0C", minimum=TEMP_AXIS_MIN_C, maximum=TEMP_AXIS_MAX_C)
+        #: measured state, each with its own read-back verification, and each
+        #: captioned with the thing it measures: this card reports junction,
+        #: edge and memory temperatures, so a bare `61 °C` would be ambiguous.
+        self.pwm_hero = HeroValue(
+            "%", label="fan output (PWM)", minimum=PWM_AXIS_MIN_PCT, maximum=PWM_AXIS_MAX_PCT, with_bar=True
+        )
+        self.rpm_hero = HeroValue("rpm", label="fan speed (RPM)", minimum=0.0, maximum=4000.0)
+        self.junction_hero = HeroValue(
+            "\u00b0C", label="junction temperature", minimum=TEMP_AXIS_MIN_C, maximum=TEMP_AXIS_MAX_C
+        )
         state_row = QHBoxLayout()
         state_row.setContentsMargins(0, 0, 0, 0)
         state_row.setSpacing(tokens.SECTION_GAP)

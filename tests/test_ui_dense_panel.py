@@ -24,6 +24,7 @@ normal cases, and both are captured here.
 from __future__ import annotations
 
 import ast
+import contextlib
 import datetime
 import os
 import pathlib
@@ -32,12 +33,19 @@ import pytest
 
 pytest.importorskip("pytestqt")
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QObject, QPoint, Signal
+from PySide6.QtWidgets import QApplication, QLabel
 
 from client.app import load_stylesheet
 from client.ipc_client import IpcBridge
 from client.ui import tokens
-from client.ui.primitives import VerifiedValue, Verification, VerificationState, stamp_hhmm
+from client.ui.primitives import (
+    HeroValue,
+    VerifiedValue,
+    Verification,
+    VerificationState,
+    stamp_hhmm,
+)
 from client.ui.widgets import telemetry_hud as hud_module
 from client.ui import primitives as primitives_module
 from client.ui.main_window import MainWindow, NAV_PAGES
@@ -91,6 +99,46 @@ def _shot(window: MainWindow, name: str) -> str:
     assert window.grab().save(path), f"could not write {path}"
     assert os.path.getsize(path) > 0
     return path
+
+
+@contextlib.contextmanager
+def application_stylesheet(app: QApplication | None = None):
+    """Install the application's own rendered stylesheet, then restore the one
+    that was in force before.
+
+    This is the harness every capture in this module is taken with, and both
+    halves are load-bearing. Installing it is what makes a PNG evidence at all:
+    the first round of hard-state captures built a real `MainWindow` against an
+    unstyled `QApplication`, so the 34 px hero treatment the density contract
+    is about simply was not in the images, and the fan's state heroes rendered
+    as small unlabeled numbers. Restoring it matters because every GUI module
+    in this suite shares one `QApplication`: a sheet left behind would render
+    another module's widgets to this module's intent.
+
+    `app.setStyleSheet` re-polishes the live widgets, so this reaches the
+    widgets and not only the application object.
+    """
+    app = app or QApplication.instance() or QApplication([])
+    assert app is not None, "a QApplication is required to render a styled capture"
+    previous = app.styleSheet()
+    app.setStyleSheet(load_stylesheet())
+    try:
+        yield app
+    finally:
+        app.setStyleSheet(previous)
+
+
+@pytest.fixture(autouse=True)
+def styled_application():
+    """Render every window this module builds through the app's own stylesheet.
+
+    Module-wide rather than per-test because `_window()` and the capture
+    harness both construct a real `MainWindow`: a capture of an unstyled window
+    is not evidence of the styled design, which is exactly how the first round
+    of PNGs turned out invalid.
+    """
+    with application_stylesheet() as app:
+        yield app
 
 
 def _telemetry(gpu: str, *, awake: bool = True, ts: float = 1000.0) -> TelemetrySample:
@@ -178,6 +226,41 @@ class _DisagreeingBridge:
             on_result(self.readback.to_dict())
 
 
+class _ProfileBarBridge(QObject):
+    """A bridge that answers the two profile calls the compact bar makes and
+    records them, plus the signals `MainWindow` wires, so the bar's own wiring
+    is asserted without a daemon standing behind it."""
+
+    connected = Signal(object)
+    disconnected = Signal(str)
+    telemetry = Signal(object)
+    state = Signal(object)
+    watchdog = Signal(object)
+    log = Signal(object)
+
+    def __init__(self, readback: GpuState):
+        super().__init__()
+        self.endpoint = "/nonexistent/tunerd.sock"
+        self.readback = readback
+        self.calls: list[tuple[str, dict]] = []
+
+    def call(self, method, params, on_result, on_error) -> None:
+        self.calls.append((method, dict(params)))
+        if method == "list_profiles":
+            on_result([{"name": "Balanced", "source": "builtin", "description": ""}])
+        elif method == "apply_profile":
+            on_result(self.readback.to_dict())
+
+    def subscribe(self, *_args, **_kwargs) -> None:
+        return None
+
+    def start(self) -> None:
+        return None
+
+    def close(self) -> None:
+        return None
+
+
 # ---------------------------------------------------------------------------
 # The tokens reach the application's own stylesheet.
 # ---------------------------------------------------------------------------
@@ -208,6 +291,49 @@ def test_tokens_render_into_the_application_stylesheet():
 
 def test_missing_stylesheet_still_renders_nothing_and_never_raises(tmp_path):
     assert load_stylesheet(str(tmp_path / "absent.qss")) == ""
+
+
+def test_the_capture_harness_installs_the_rendered_stylesheet_and_restores_it(qtbot):
+    """The property the PNG evidence depends on, asserted instead of assumed.
+
+    `test_screenshots_of_every_page_and_every_hard_state` writes the captures
+    this redesign is accepted from. It builds a real `MainWindow`, so the
+    application's own stylesheet has to be in force while it runs: without it
+    the hero numbers render at the default size and every claim the captures
+    are read for (the 34 px hero treatment, the state colours) is absent from
+    the pixels. Both halves are checked here: the rendered sheet is installed
+    while the harness is open and it reaches the widgets, and the sheet that
+    was there before is put back so the next module does not inherit it.
+    """
+    app = QApplication.instance()
+    assert app is not None
+    # Whatever is in force now is what the harness must put back.
+    before = app.styleSheet()
+    # Drop to the unstyled default first, so the install below has something to
+    # change and neither half of this test can pass by accident.
+    app.setStyleSheet("")
+
+    hero = HeroValue("%")
+    qtbot.addWidget(hero)
+    hero.show()
+    QApplication.processEvents()
+    # Unstyled, the hero number is the default widget font, not the token.
+    assert hero.value_label.font().pixelSize() != tokens.NUM_HERO_PX
+
+    with application_stylesheet(app):
+        assert app.styleSheet() == load_stylesheet()
+        assert app.styleSheet().strip(), "the harness must install a real sheet"
+        # Reaching the widgets, not just the application object: the hero
+        # number renders at the size the stylesheet carries (spec sec 2).
+        QApplication.processEvents()
+        assert hero.value_label.font().pixelSize() == tokens.NUM_HERO_PX
+
+    assert app.styleSheet() == ""
+    QApplication.processEvents()
+    assert hero.value_label.font().pixelSize() != tokens.NUM_HERO_PX
+    hero.hide()
+    # Hand the module's stylesheet back: the fixture owns it from here.
+    app.setStyleSheet(before)
 
 
 # ---------------------------------------------------------------------------
@@ -586,6 +712,110 @@ def test_fan_page_shows_its_state_first_and_carries_its_states(qtbot):
         window._bridge.close()
 
 
+def test_the_fan_state_heroes_name_what_each_number_measures(qtbot):
+    """`61 °C`, `38 %`, `1240` on their own say what the number is, not what it
+    measures: three unlabeled hero numbers are three ambiguous numbers.
+
+    The page's whole reason for existing is the measured state of the fan, so
+    each hero carries the word for the thing it measures (spec sec 6): the fan
+    output in PWM, the fan speed in RPM, and the junction temperature (not the
+    edge or memory sensor, which this card also reports).
+    """
+    window = _window(qtbot)
+    try:
+        fan = window.select_page("Fan")
+        fan.set_gpu("gpu-0")
+        fan.update_telemetry(_telemetry("gpu-0", ts=datetime.datetime.now().timestamp()))
+        QApplication.processEvents()
+
+        pwm_caption = fan.pwm_hero.caption_text().lower()
+        rpm_caption = fan.rpm_hero.caption_text().lower()
+        junction_caption = fan.junction_hero.caption_text().lower()
+        assert "fan output" in pwm_caption, pwm_caption
+        assert "pwm" in pwm_caption, pwm_caption
+        assert "rpm" in rpm_caption, rpm_caption
+        assert "junction" in junction_caption, junction_caption
+        # A caption nobody can see is not a caption: this is the visible page.
+        for hero in (fan.pwm_hero, fan.rpm_hero, fan.junction_hero):
+            assert hero.caption.isVisible(), hero.caption_text()
+    finally:
+        window._bridge.close()
+
+
+def test_the_tuning_page_is_a_compact_bar_plus_all_three_tunables(qtbot):
+    """At 1400x860 the page is a compact profile bar and the three tunables,
+    and nothing has to be scrolled to reach them (spec sec 7).
+
+    The first version of this page put the whole legacy profile manager (the
+    table plus the auto-switch rules) in a 300 px card above the sliders, which
+    pushed the third tunable below an 860 px viewport: the page's own headline
+    content was off screen on the window it was designed for. The manager is a
+    collapsed disclosure behind the bar's own button now: reachable, unchanged,
+    and no longer the first thing the page spends itself on.
+    """
+    window = _window(qtbot)
+    try:
+        tuning = window.select_page("Tuning")
+        QApplication.processEvents()
+
+        bar = tuning.profile_bar
+        assert bar.height() > 100, "a save/load bar squeezed to nothing is not a bar"
+        assert bar.height() <= 200, f"the bar is not compact: {bar.height()} px"
+
+        # The manager is collapsed by default, one click away, and still live.
+        assert not window.profiles_page.isVisible()
+        assert not tuning.profiles_toggle.isChecked()
+        tuning.profiles_toggle.setChecked(True)
+        qtbot.waitUntil(lambda: window.profiles_page.isVisible(), timeout=2000)
+        assert window.profiles_page.table.isVisible()
+        assert window.profiles_page.rules_table.isVisible()
+        tuning.profiles_toggle.setChecked(False)
+        qtbot.waitUntil(lambda: not window.profiles_page.isVisible(), timeout=2000)
+
+        # Everything the page is for is inside the first viewport: no scrolling
+        # is needed to reach the third tunable.
+        viewport = tuning.scroll_area.viewport()
+        qtbot.waitUntil(lambda: tuning.scroll_area.verticalScrollBar().maximum() == 0, timeout=2000)
+        assert tuning.scroll_area.verticalScrollBar().maximum() == 0, (
+            "the page scrolls at 1400x860: "
+            f"needs {tuning.content.sizeHint().height()} px in {viewport.height()} px"
+        )
+        for key in ("power_cap_w", "voltage_offset_mv", "clock_offset_mhz"):
+            row = window.oc_sliders.rows[key]
+            top = row.mapTo(viewport, QPoint(0, 0)).y()
+            assert top >= 0, (key, top)
+            assert top + row.height() <= viewport.height(), (
+                key,
+                top + row.height(),
+                viewport.height(),
+            )
+    finally:
+        window._bridge.close()
+
+
+def test_the_compact_profile_bar_loads_through_the_managers_own_apply_path(qtbot):
+    """The bar is a profile load control, not a decoration: its Load button
+    makes the same `apply_profile` call the manager's own Apply button makes,
+    for the profile named in the bar."""
+    bridge = _ProfileBarBridge(_state("pending", power_cap_w=250.0, verified_at=_minutes_ago(1)))
+    window = MainWindow(bridge, mock=True)
+    qtbot.addWidget(window)
+    window.resize(1400, 860)
+    window.show()
+    QApplication.processEvents()
+
+    tuning = window.select_page("Tuning")
+    window.profiles_page.refresh()
+    QApplication.processEvents()
+    assert tuning.profile_combo.currentText() == "Balanced"
+
+    tuning.load_button.click()
+    QApplication.processEvents()
+    applied = [params for method, params in bridge.calls if method == "apply_profile"]
+    assert applied, bridge.calls
+    assert applied[-1]["profile"]["name"] == "Balanced"
+
+
 def test_the_dashboard_reflows_with_the_width_instead_of_clipping(qtbot):
     """The metric cards reflow with the width (spec sec 5: "the grid reflows,
     cards never shrink their type"), and every part of the page keeps its
@@ -804,6 +1034,11 @@ def test_screenshots_of_every_page_and_every_hard_state(qtbot, daemon_thread):
     window.resize(1400, 860)
     window.show()
     try:
+        # The application's own stylesheet is in force for every frame below
+        # (`styled_application`), which is what makes these PNGs evidence of the
+        # dense design rather than of an unstyled QApplication. Stated here as
+        # well, because this is the harness the acceptance reads.
+        assert QApplication.instance().styleSheet() == load_stylesheet()
         with qtbot.waitSignal(bridge.connected, timeout=10000):
             bridge.start()
         qtbot.waitUntil(lambda: window._current_gpu == gpu, timeout=10000)
@@ -818,6 +1053,35 @@ def test_screenshots_of_every_page_and_every_hard_state(qtbot, daemon_thread):
 
         captured: list[str] = []
 
+        def _hold_live_feed(hold: bool) -> None:
+            """Hold or resume the daemon's own telemetry/state broadcasts.
+
+            The hard states below are injected deterministically, and the real
+            daemon keeps broadcasting at 2 Hz throughout the capture. A live
+            sample landing between an injection and the assertion that checks it
+            turned the Dashboard's power pill back to `active` under a test that
+            asserts `asleep` (one failure in a few full-suite runs), and it
+            could equally refresh the fan's own read-outs mid-capture. So the
+            slots the window wires to that live feed are unhooked while an
+            injected state is being captured, and hooked back up wherever the
+            capture is of the live window again (PySide6 has no per-signal
+            `blockSignals`, and blocking the bridge object would stop its
+            `connected`/`disconnected` signals too, which the disconnect
+            capture below needs).
+            """
+            connections = (
+                (bridge.telemetry, hud.on_telemetry),
+                (bridge.telemetry, fan.update_telemetry),
+                (bridge.state, window._on_state_changed),
+                (bridge.state, window.oc_sliders.on_state),
+                (bridge.state, hud.on_state),
+            )
+            for signal_, slot in connections:
+                if hold:
+                    signal_.disconnect(slot)
+                else:
+                    signal_.connect(slot)
+
         # -- Dashboard, connected and awake --------------------------------
         window.select_page("Dashboard")
         QApplication.processEvents()
@@ -825,6 +1089,13 @@ def test_screenshots_of_every_page_and_every_hard_state(qtbot, daemon_thread):
         assert hud.readback_state() == "fresh", hud.readback_text()
         assert hud.metric_text("junction_c") != "--"
         captured.append(_shot(window, "dashboard-connected-awake.png"))
+
+        # The fan's own read-outs are injected in the fan captures below too.
+        fan = window.fan_page
+
+        # Everything from here to the reconnected captures below is an injected
+        # state, not a live one.
+        _hold_live_feed(True)
 
         # -- Dashboard, asleep: the normal case, and it must stay legible ---
         hud.on_telemetry(_telemetry(gpu, awake=False, ts=100000.0))
@@ -843,6 +1114,7 @@ def test_screenshots_of_every_page_and_every_hard_state(qtbot, daemon_thread):
         assert hud.metric_text("power_cap_w") != "0 W"
         captured.append(_shot(window, "dashboard-disconnected.png"))
         # Reconnect, so the remaining captures are of a connected window.
+        _hold_live_feed(False)
         bridge.connected.emit(_daemon_info())
         window._on_gpus_result([gpu_info_dict(g) for g in daemon_thread.driver.list_gpus()])
         QApplication.processEvents()
@@ -850,7 +1122,9 @@ def test_screenshots_of_every_page_and_every_hard_state(qtbot, daemon_thread):
         assert hud.readback_state() in ("fresh", "stale")
 
         # -- Fan, verified after an apply ----------------------------------
-        fan = window.fan_page
+        # Injected read-outs again (the fan's own telemetry and state), so the
+        # live feed is held for these three captures too.
+        _hold_live_feed(True)
         fan.set_gpu(gpu)
         fan.update_telemetry(_telemetry(gpu, ts=datetime.datetime.now().timestamp()))
         fan.on_state_changed(
@@ -859,6 +1133,16 @@ def test_screenshots_of_every_page_and_every_hard_state(qtbot, daemon_thread):
         window.select_page("Fan")
         QApplication.processEvents()
         assert fan.verification.state is VerificationState.FRESH
+        # The three state heroes, rendered by the real stylesheet: the 34 px
+        # hero treatment (spec sec 2) and the semantic caption that says which
+        # sensor each number came from, so `61 °C` is not ambiguous in the PNG.
+        assert fan.pwm_hero.text() == "38"
+        assert fan.rpm_hero.text() == "1240"
+        assert fan.junction_hero.text() == "61"
+        for hero in (fan.pwm_hero, fan.rpm_hero, fan.junction_hero):
+            assert hero.value_label.font().pixelSize() == tokens.NUM_HERO_PX, hero.caption_text()
+            assert hero.caption.isVisible(), hero.caption_text()
+        assert "junction" in fan.junction_hero.caption_text().lower()
         captured.append(_shot(window, "fan-verified.png"))
 
         # -- Fan, a failed apply: the raw reason, visible -------------------
@@ -873,6 +1157,10 @@ def test_screenshots_of_every_page_and_every_hard_state(qtbot, daemon_thread):
         assert fan.verification.state is VerificationState.STALE
         assert "42 min ago" in fan.verification_text()
         captured.append(_shot(window, "fan-stale.png"))
+
+        # The injected read-outs are done; the live window is captured from
+        # here on (the Tuning apply below runs through the real daemon).
+        _hold_live_feed(False)
 
         # -- Tuning, with the profile bar and a real acknowledgement --------
         # The apply goes through this window's own bridge to the daemon, so
@@ -900,9 +1188,31 @@ def test_screenshots_of_every_page_and_every_hard_state(qtbot, daemon_thread):
         assert stamp is not None
         assert row.ack_label.text().rstrip(".").endswith(stamp[11:16])
         # The profiles bar must actually be on screen: a save/load bar that
-        # renders at zero height is not a bar.
+        # renders at zero height is not a bar. It is the compact bar now, and
+        # the legacy manager it replaced is a collapsed disclosure, so the
+        # capture shows the bar and all three tunables rather than a table.
         assert window.tuning_page.profile_bar.height() > 100
+        assert not window.profiles_page.isVisible()
+        assert window.tuning_page.profiles_toggle.isChecked() is False
+        window.tuning_page.profiles_toggle.setChecked(True)
+        QApplication.processEvents()
         assert window.profiles_page.table.isVisible()
+        window.tuning_page.profiles_toggle.setChecked(False)
+        qtbot.waitUntil(lambda: not window.profiles_page.isVisible(), timeout=2000)
+        tuning_viewport = window.tuning_page.scroll_area.viewport()
+        qtbot.waitUntil(
+            lambda: window.tuning_page.scroll_area.verticalScrollBar().maximum() == 0,
+            timeout=5000,
+        )
+        for key in ("power_cap_w", "voltage_offset_mv", "clock_offset_mhz"):
+            tunable = sliders.rows[key]
+            top = tunable.mapTo(tuning_viewport, QPoint(0, 0)).y()
+            assert top >= 0, (key, top)
+            assert top + tunable.height() <= tuning_viewport.height(), (
+                key,
+                top + tunable.height(),
+                tuning_viewport.height(),
+            )
         captured.append(_shot(window, "tuning-acknowledged.png"))
 
         # -- Workload and Daemon -------------------------------------------
@@ -919,6 +1229,16 @@ def test_screenshots_of_every_page_and_every_hard_state(qtbot, daemon_thread):
         window.resize(760, 760)
         window.select_page("Dashboard")
         QApplication.processEvents()
+        # No horizontal clipping at 760 px: a row whose unit is cut off (`70`
+        # for `70 %`) is a value that misstates its own quantity, and a clipped
+        # label still looks like a complete one in a screenshot.
+        clipped = [
+            label.text()
+            for label in hud.findChildren(QLabel)
+            if label.isVisible() and label.text() and not label.wordWrap()
+            and label.width() < label.sizeHint().width()
+        ]
+        assert not clipped, f"clipped in the 760 px capture: {clipped}"
         captured.append(_shot(window, "dashboard-narrow-760.png"))
         window.resize(1400, 860)
         QApplication.processEvents()
@@ -980,13 +1300,36 @@ def test_a_real_daemon_capture_carries_a_real_read_back(qtbot, daemon_thread):
         qtbot.waitUntil(_verified, timeout=10000)
 
         # Tuning too, so the profile bar and a live read-back are captured
-        # together against a real daemon.
+        # together against a real daemon. The bar's combo comes from the
+        # daemon's own `list_profiles`, so this capture shows a save/load
+        # control and the three tunables rather than the legacy manager.
         window.select_page("Tuning")
+        qtbot.waitUntil(lambda: window.tuning_page.profile_combo.count() > 0, timeout=10000)
         QApplication.processEvents()
+        assert window.tuning_page.profile_combo.currentText() in window.profiles_page.profile_names()
+        tuning_viewport = window.tuning_page.scroll_area.viewport()
+        for key in ("power_cap_w", "voltage_offset_mv", "clock_offset_mhz"):
+            tunable = window.oc_sliders.rows[key]
+            top = tunable.mapTo(tuning_viewport, QPoint(0, 0)).y()
+            assert top + tunable.height() <= tuning_viewport.height(), (key, top + tunable.height())
         os.makedirs(SCREENSHOT_DIR, exist_ok=True)
         tuning_path = os.path.join(SCREENSHOT_DIR, "tuning-live-mock-daemon.png")
         assert window.grab().save(tuning_path)
         assert os.path.getsize(tuning_path) > 0
+
+        # And the same page with the full manager disclosed, so the advanced
+        # half of the contract (still reachable, unchanged) has a capture of
+        # its own rather than only an assertion.
+        window.tuning_page.profiles_toggle.setChecked(True)
+        qtbot.waitUntil(lambda: window.profiles_page.table.isVisible(), timeout=5000)
+        QApplication.processEvents()
+        assert window.profiles_page.rules_table.isVisible()
+        expanded_path = os.path.join(SCREENSHOT_DIR, "tuning-profiles-expanded.png")
+        assert window.grab().save(expanded_path)
+        assert os.path.getsize(expanded_path) > 0
+        window.tuning_page.profiles_toggle.setChecked(False)
+        qtbot.waitUntil(lambda: not window.profiles_page.isVisible(), timeout=5000)
+        assert window.tuning_page.profile_bar.height() > 100
 
         window.select_page("Dashboard")
         QApplication.processEvents()
