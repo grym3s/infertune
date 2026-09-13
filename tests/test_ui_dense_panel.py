@@ -37,15 +37,19 @@ from PySide6.QtWidgets import QApplication
 from client.app import load_stylesheet
 from client.ipc_client import IpcBridge
 from client.ui import tokens
-from client.ui.primitives import Verification, VerificationState
+from client.ui.primitives import VerifiedValue, Verification, VerificationState, stamp_hhmm
 from client.ui.widgets import telemetry_hud as hud_module
 from client.ui import primitives as primitives_module
 from client.ui.main_window import MainWindow, NAV_PAGES
+from client.ui.widgets.oc_sliders import OcSliders, _CONTROLS
 from shared.protocol import (
     ClockSample,
     FanState,
     GpuState,
+    Limits,
+    Range,
     RuntimePmState,
+    TempLimits,
     TempSample,
     TelemetrySample,
     verification_stamp,
@@ -133,6 +137,45 @@ def _state(
 def _minutes_ago(minutes: float) -> str:
     moment = datetime.datetime.now() - datetime.timedelta(minutes=minutes)
     return moment.isoformat(timespec="seconds")
+
+
+def _control_spec(key: str):
+    """The `_ControlSpec` for one slider row, as `OcSliders._on_apply` takes."""
+    return next(spec for spec in _CONTROLS if spec.key == key)
+
+
+def _limits(gpu: str) -> Limits:
+    return Limits(
+        gpu=gpu,
+        power_cap_w=Range(min=100.0, max=300.0, default=250.0),
+        voltage_offset_mv=Range(min=-200.0, max=0.0),
+        clock_offset_mhz=Range(min=-200.0, max=200.0),
+        fan_pwm_pct=Range(min=0.0, max=100.0),
+        temp_c=TempLimits(max_safe=90.0, emergency=95.0),
+    )
+
+
+class _DisagreeingBridge:
+    """A bridge whose device read-back disagrees with the request.
+
+    Every `set_*` answers with 250 W whatever was asked for. The real mock
+    daemon honours the requests it accepts, so its read-back can never
+    disagree with the request and the receipt's binding could not be probed
+    through it; this stands in for the hardware that reports something other
+    than what was asked, which is the case the receipt exists to make visible.
+    """
+
+    def __init__(self, limits: Limits, readback: GpuState):
+        self.limits = limits
+        self.readback = readback
+        self.calls: list[tuple[str, dict]] = []
+
+    def call(self, method, params, on_result, on_error) -> None:
+        self.calls.append((method, dict(params)))
+        if method == "get_limits":
+            on_result(self.limits.to_dict())
+        else:
+            on_result(self.readback.to_dict())
 
 
 # ---------------------------------------------------------------------------
@@ -245,6 +288,58 @@ def test_the_four_states_each_carry_their_own_word():
     assert Verification.from_stamp(None).state is VerificationState.UNVERIFIED
 
 
+def test_a_stamp_that_cannot_be_shown_current_never_resolves_fresh():
+    """Freshness is the one state that may not be awarded on a guess, so two
+    stamps that carry no evidence of age resolve unverified:
+
+      * one that will not parse at all (the raw string is named, no age is
+        invented, but nothing supports calling it current);
+      * one dated ahead of this process's clock, which an NTP step back, a DST
+        fall-back or a fast daemon clock produces. Clamping that to age zero
+        rendered the least-evidenced case in the most favourable state.
+    """
+    unreadable = Verification.from_stamp("not-a-timestamp")
+    assert unreadable.state is VerificationState.UNVERIFIED
+    assert unreadable.is_verified is False
+    assert "not-a-timestamp" in unreadable.text  # named verbatim, not hidden
+    assert "min ago" not in unreadable.text  # and no age invented for it
+    assert "just now" not in unreadable.text
+
+    future_stamp = (
+        datetime.datetime.now() + datetime.timedelta(hours=2)
+    ).isoformat(timespec="seconds")
+    future = Verification.from_stamp(future_stamp)
+    assert future.state is VerificationState.UNVERIFIED
+    assert future.is_verified is False
+    assert "2 h in the future" in future.text  # the gap is named, not clamped away
+    assert future.age_s is not None and future.age_s < 0.0  # not a zero age
+
+    # A few seconds ahead is still just now: the daemon and the view share a
+    # clock, so sub-second rounding must not turn a fresh read-back into an
+    # alarm. Only a stamp this process cannot compare with its own is refused.
+    nearly_now = (
+        datetime.datetime.now() + datetime.timedelta(seconds=5)
+    ).isoformat(timespec="seconds")
+    assert Verification.from_stamp(nearly_now).state is VerificationState.FRESH
+
+    # Neither case is upgraded by being asleep either: asleep is its own
+    # state, not a licence to claim freshness.
+    assert Verification.from_stamp(future_stamp, asleep=True).state is VerificationState.ASLEEP
+    assert Verification.from_stamp("not-a-timestamp", asleep=True).state is VerificationState.ASLEEP
+
+
+def test_every_stamp_is_rendered_on_the_same_clock():
+    """One moment, written the two ways this app writes moments (the daemon's
+    naive local stamp, and a profile's UTC-aware `created`), renders as one
+    time. Rendering the aware form verbatim put the same instant on two clocks
+    on the one page that shows both."""
+    moment = datetime.datetime.now().replace(microsecond=0)
+    daemon_style = moment.isoformat(timespec="seconds")
+    profile_style = moment.astimezone(datetime.timezone.utc).isoformat()
+    assert stamp_hhmm(daemon_style) == stamp_hhmm(profile_style)
+    assert stamp_hhmm(daemon_style) == moment.strftime("%H:%M")
+
+
 def test_asleep_is_its_own_state_and_never_reads_as_a_failure():
     """The card being asleep is the product working, so it must not look like
     an error, and staleness never applies to it (spec sec 9.3)."""
@@ -299,15 +394,55 @@ def test_dashboard_renders_fresh_stale_asleep_and_disconnected(qtbot):
 
 def test_dashboard_shows_a_dash_rather_than_a_guess_for_the_asleep_share(qtbot):
     """The suspended share is the product's headline claim, and the Dashboard
-    cannot measure it. It renders what the Sleep card measured, or a dash."""
+    cannot measure it. It renders what the Sleep card measured, or a dash, and
+    because that number is this client's own reading rather than the daemon's
+    it says who measured it and how long ago."""
     window = _window(qtbot)
     try:
         hud = window.telemetry_hud
         assert hud.asleep_share_text() == "not measured yet"
         hud.set_asleep_share(0.69)
         assert "69 %" in hud.asleep_share_text()
+        # A value with no moment says so: it cannot pass as current.
+        assert "time not reported" in hud.asleep_share_text()
+        hud.set_asleep_share(0.69, measured_at=_minutes_ago(3))
+        assert "69 %" in hud.asleep_share_text()
+        assert "3 min ago" in hud.asleep_share_text()
         hud.set_asleep_share(None)
         assert hud.asleep_share_text() == "not measured yet"
+    finally:
+        window._bridge.close()
+
+
+def test_the_runtime_pm_card_does_not_attribute_a_client_measurement_to_the_daemon(qtbot):
+    """The card's note says which values came from where, and the asleep share
+    row names its own measurer with the age.
+
+    Half of the note used to be false: the card said "reported by the daemon;
+    this view reads nothing itself" while the asleep share in the same card is
+    measured by this client (on the Sleep card's Refresh) and forwarded with no
+    moment at all, so a client measurement could sit under a daemon-provenance
+    note with no age.
+    """
+    window = _window(qtbot)
+    try:
+        hud = window.telemetry_hud
+        note = hud.pm_note_text()
+        assert "asleep share" in note, note
+        assert "client" in note, note
+        assert not note.startswith("reported by the daemon; this view reads nothing")
+
+        hud.set_asleep_share(0.69, measured_at=verification_stamp(datetime.datetime.now().timestamp()))
+        text = hud.asleep_share_text()
+        assert "69 %" in text
+        assert "this client" in text, text  # provenance, not the daemon's
+        assert "just now" in text
+
+        # The age comes from the stamp carried with the value, recomputed from
+        # this process's own clock, so it ages on screen instead of standing
+        # as current: the render loop re-renders the same sentence.
+        hud._render_once()
+        assert "this client" in hud.asleep_share_text()
     finally:
         window._bridge.close()
 
@@ -342,21 +477,77 @@ def test_the_acknowledgement_names_the_read_back_and_its_time(qtbot):
     try:
         row = window.oc_sliders.rows["power_cap_w"]
         stamp = verification_stamp(datetime.datetime.now().timestamp())
+        row.set_readback(250.0)
         row.set_verification(Verification.from_stamp(stamp))
-        line = row.acknowledgement_for(210.0)
-        assert line.startswith("Saved. Read back: power cap = 210 W")
+        line = row.acknowledgement_for()
+        assert line.startswith("Saved. Read back: power cap = 250 W")
         assert line.rstrip(".").endswith(f"at {stamp[11:16]}")
 
         # A failure keeps the raw reason, never "something went wrong".
         row.set_verification(Verification.failed("write returned EACCES (permission denied)"))
-        failed = row.acknowledgement_for(210.0)
+        failed = row.acknowledgement_for()
         assert failed == "Apply failed: write returned EACCES (permission denied)"
 
         # No stamp: the line says so rather than inventing a time.
         row.set_verification(Verification.unverified())
-        assert "read-back time not reported" in row.acknowledgement_for(210.0)
+        assert "read-back time not reported" in row.acknowledgement_for()
     finally:
         window._bridge.close()
+
+
+def test_the_receipt_is_bound_to_the_rows_own_read_back(qtbot):
+    """The property the commit is named for, driven through the real apply
+    path rather than asserted on the widget's API surface.
+
+    The device reports 250 W and the request asks for 210 W, so a receipt
+    composed from the read-back and a receipt composed from the request are
+    distinguishable. The binding is inverted easily and invisibly (compose the
+    line from the value the user asked for, or from a parameter a caller
+    supplies), and before this test that inversion passed the whole suite.
+    """
+    gpu = "gpu-0"
+    stamp = verification_stamp(datetime.datetime.now().timestamp())
+    readback = _state(gpu, power_cap_w=250.0, verified_at=stamp)
+    bridge = _DisagreeingBridge(_limits(gpu), readback)
+    sliders = OcSliders(bridge)
+    qtbot.addWidget(sliders)
+    sliders.confirm_fn = lambda _message: True
+    sliders.set_gpu(gpu)
+
+    row = sliders.rows["power_cap_w"]
+    # Configured from the daemon's read-back, not from a default.
+    assert row.last_applied_value == 250.0
+    assert row.readback_label.text() == "read-back: 250 W"
+
+    row.slider.setValue(210)  # what the user asks for
+    sliders._on_apply(_control_spec("power_cap_w"), wake=False)
+
+    assert bridge.calls[-1][0] == "set_power_cap"
+    assert bridge.calls[-1][1]["watts"] == 210.0  # the request really was 210 W
+    line = row.ack_label.text()
+    assert "250 W" in line, line  # the receipt names the read-back
+    assert "210" not in line, line  # and never the requested value
+    assert line.rstrip(".").endswith(f"at {stamp[11:16]}")
+    # The sentence and the row above it agree, which is the point of it.
+    assert row.readback_label.text() == "read-back: 250 W"
+
+
+def test_the_verified_value_receipt_cannot_disagree_with_its_own_row(qtbot):
+    """`VerifiedValue` composes its receipt from the value it is showing, so
+    there is no argument through which a caller can put a number on screen
+    that the read-back did not produce."""
+    value = VerifiedValue("power cap", "W")
+    qtbot.addWidget(value)
+    value.set_value(250.0)
+    stamp = verification_stamp(datetime.datetime.now().timestamp())
+    line = value.acknowledge("power cap", Verification.from_stamp(stamp))
+    assert value.text() in line  # the row's own rendered value
+    assert "250 W" in line
+    assert line.rstrip(".").endswith(f"at {stamp[11:16]}")
+
+    # With nothing read back the placeholder is named, never a number.
+    value.set_value(None)
+    assert tokens.UNKNOWN_TEXT in value.acknowledge("power cap", Verification.unverified())
 
 
 def test_fan_page_shows_its_state_first_and_carries_its_states(qtbot):
@@ -440,19 +631,26 @@ def test_fan_page_curve_read_back_is_verified_with_its_time(qtbot):
         window._bridge.close()
 
 
-def test_binner_save_names_what_the_daemon_stored_not_just_saved(qtbot):
-    """`Saved profile X.` was the one acknowledgement with no read-back."""
+def test_binner_save_names_what_was_stored_and_claims_no_read_back(qtbot):
+    """A profile save reads no device: `save_profile` stores the profile and
+    returns it, and applies nothing. So the line names the stored measurement
+    and never a read-back, and it renders its time on the same local clock a
+    device read-back uses."""
+    stamp = "2026-09-13T15:04:07+08:00"
     line = window_binner_saved_line(
         {
             "name": "Undervolt 1",
             "voltage_offset_mv": -75,
             "power_cap_w": 180.0,
-            "created": "2026-09-13T15:04:07+08:00",
+            "created": stamp,
         }
     )
-    assert line.startswith("Saved profile 'Undervolt 1'. Read back: -75 mV / 180 W at 15:04")
+    assert line.startswith("Saved profile 'Undervolt 1': -75 mV / 180 W, measured ")
+    rendered = stamp_hhmm(stamp)
+    assert rendered is not None and rendered in line  # the one convention, here too
+    assert "read back" not in line.lower(), line
     # An absent stamp says so rather than inventing a time.
-    assert "saved time not reported" in window_binner_saved_line(
+    assert "measurement time not reported" in window_binner_saved_line(
         {"name": "X", "voltage_offset_mv": None, "power_cap_w": None, "created": None}
     )
 
@@ -489,6 +687,15 @@ DEVICE_WORD_MARKERS = (
 #: Dashboard's own source: paths, and the project's device-reading modules.
 SENSOR_ACCESS_MARKERS = (*DEVICE_PATH_MARKERS, "pmdiag", "sysfs", "read_text", "open(")
 
+#: The markers applied to a module that owns a timer. The device *word*
+#: markers alone were bypassable: a page could import this project's own
+#: device reader (`from ..pmdiag import diagnose`) and call it from a timer
+#: without tripping the pin, because "pmdiag" was not in the list. "open(" is
+#: deliberately left out of this set (it is in `SENSOR_ACCESS_MARKERS`, for
+#: the Dashboard's own file): `subprocess.Popen(` contains it, and a module
+#: that starts a process is not reading a device.
+TIMER_DEVICE_MARKERS = (*DEVICE_WORD_MARKERS, "pmdiag", "sysfs", "read_text")
+
 UI_DIR = pathlib.Path(str(hud_module.__file__)).resolve().parent.parent
 
 
@@ -500,6 +707,11 @@ def _code_only(path: pathlib.Path) -> str:
     the prose that *explains* the rule is not mistaken for the rule being
     broken. That distinction matters: the Dashboard's docstring names every
     attribute it must not read, on purpose.
+
+    Imported module and alias names count as code too: without them
+    `from ..pmdiag import diagnose` left no trace at all in this text, so a
+    module that owns a timer could import the project's own device reader and
+    call it without tripping the pin that exists to stop exactly that.
     """
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     docstrings: set[int] = set()
@@ -517,6 +729,11 @@ def _code_only(path: pathlib.Path) -> str:
             words.append(node.id)
         elif isinstance(node, ast.Attribute):
             words.append(node.attr)
+        elif isinstance(node, ast.Import):
+            words.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            words.append(node.module or "")
+            words.extend(alias.name for alias in node.names)
     return " ".join(words)
 
 
@@ -534,15 +751,16 @@ def test_no_ui_module_pairs_a_timer_with_a_device_read():
     """The constraint, asserted structurally over the whole `client/ui` tree so
     a new page cannot quietly add a polling sensor read. A timer that only
     redraws buffers it was handed is fine and is what the Dashboard uses; a
-    timer in a module whose code names a device attribute is the failure this
-    pins. Prose is excluded deliberately (see `_code_only`)."""
+    timer in a module whose code names a device attribute, a device path or
+    this project's own device reader is the failure this pins. Prose is
+    excluded deliberately (see `_code_only`)."""
     offenders: list[str] = []
     for path in sorted(UI_DIR.rglob("*.py")):
         text = path.read_text(encoding="utf-8")
         if "QTimer" not in text:
             continue
         code = _code_only(path)
-        for marker in DEVICE_WORD_MARKERS:
+        for marker in TIMER_DEVICE_MARKERS:
             if marker in code:
                 offenders.append(f"{path.name}: names {marker} in code")
     assert not offenders, "a module that owns a timer reaches a device:\n" + "\n".join(offenders)
@@ -656,14 +874,31 @@ def test_screenshots_of_every_page_and_every_hard_state(qtbot, daemon_thread):
         assert "42 min ago" in fan.verification_text()
         captured.append(_shot(window, "fan-stale.png"))
 
-        # -- Tuning, with the profile bar and its own acknowledgement ------
-        row = window.oc_sliders.rows["power_cap_w"]
-        row.set_verification(
-            Verification.from_stamp(verification_stamp(datetime.datetime.now().timestamp()))
-        )
-        row.set_acknowledgement(row.acknowledgement_for(210.0))
+        # -- Tuning, with the profile bar and a real acknowledgement --------
+        # The apply goes through this window's own bridge to the daemon, so
+        # the capture is the apply path rather than a hand-written sentence:
+        # the number in the receipt is the daemon's read-back, and the
+        # assertion below fails if it is composed from the request instead.
+        # (The older version of this capture injected the literal 210.0 while
+        # the row showed the daemon's 250 W, so the PNG named "acknowledged"
+        # proved nothing.)
+        sliders = window.oc_sliders
+        sliders.confirm_fn = lambda _message: True
+        row = sliders.rows["power_cap_w"]
+        assert row.last_applied_value is not None, "the daemon's read-back must be configured"
+        # A quarter of the way up the range is inside the safe band, so the
+        # apply needs no confirmation, and the mock honours it, so the
+        # read-back the receipt names is the one the device reports.
+        requested = row.min_value + 0.25 * (row.max_value - row.min_value)
+        row.slider.setValue(int(requested))
+        sliders._on_apply(_control_spec("power_cap_w"), wake=False)
+        qtbot.waitUntil(lambda: row.ack_label.text().startswith("Saved. Read back:"), timeout=10000)
         window.select_page("Tuning")
         QApplication.processEvents()
+        assert f"{row.last_applied_value:g} W" in row.ack_label.text()
+        stamp = row.verification.stamp
+        assert stamp is not None
+        assert row.ack_label.text().rstrip(".").endswith(stamp[11:16])
         # The profiles bar must actually be on screen: a save/load bar that
         # renders at zero height is not a bar.
         assert window.tuning_page.profile_bar.height() > 100

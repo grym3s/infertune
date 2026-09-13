@@ -816,13 +816,17 @@ class MainWindow(QMainWindow):
 
         The Dashboard cannot measure this and must not try: reading the card's
         power state is exactly what wakes it. The Sleep card measured it on an
-        explicit Refresh, so the number travels from there to the header's
-        Runtime PM row, carrying the moment it was measured. A diagnosis with
-        no fraction forwards None, and the Dashboard then shows the dash
-        placeholder rather than a number nobody measured.
+        explicit Refresh, and the value travels from there to the header's
+        Runtime PM row together with the moment it was measured
+        (`PmDiagnosis.measured_at`, stamped by the reader), so this process's
+        own measurement cannot sit on the Dashboard with no age: the row names
+        this client as the measurer and shows how long ago the read was. A
+        diagnosis with no fraction forwards None, and the Dashboard then shows
+        the dash placeholder rather than a number nobody measured.
         """
         fraction = getattr(diagnosis, "suspended_fraction", None)
-        self.telemetry_hud.set_asleep_share(fraction)
+        measured_at = getattr(diagnosis, "measured_at", None)
+        self.telemetry_hud.set_asleep_share(fraction, measured_at=measured_at)
 
     def _on_watchdog_event(self, event: dict) -> None:
         self.alert_bar.show_event(event)

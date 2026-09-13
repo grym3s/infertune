@@ -586,8 +586,12 @@ class GpuState:
     #: When the daemon last read these tunables back from the device, as an
     #: ISO 8601 local-time string (see `verification_stamp`), or `None` when
     #: it has not read them (an asleep card with nothing cached, or a daemon
-    #: that predates this field). Mirrors `ApplyResult.timestamp`: the same
-    #: `str | None` shape, so the pattern is not new to the wire.
+    #: that predates this field). A nullable string, matching the shape the
+    #: other optional timestamp fields on this wire already use, so the
+    #: pattern is not new here. (An earlier draft of this comment justified
+    #: the shape by "mirrors ApplyResult.timestamp"; no such type exists in
+    #: this repository, so the citation was removed rather than repeated. The
+    #: shape stands on its own, and docs/PROTOCOL.md documents it.)
     #:
     #: Without it a view cannot tell a fresh read-back from a stale one, and
     #: every staleness rule is undeliverable (spec sec 4.1). Defaulted so

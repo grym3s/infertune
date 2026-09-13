@@ -7,7 +7,12 @@ read-back), and `GpuAsleep` handling with a wake-and-apply retry
 
 No value the user sees is invented: sliders start disabled until real
 `Limits`/`GpuState` arrive from the daemon, and every readout after Apply
-is the daemon's read-back, never the requested value.
+is the daemon's read-back, never the requested value. The acknowledgement
+line is not merely worded that way: `_ControlRow.acknowledgement_for()`
+takes no value at all and composes the sentence from the row's own read-back
+(which only `configure()`/`set_readback()` assign, both from the daemon's
+`GpuState`), and the raw setter is private, so no caller can put a number on
+screen that the device did not report.
 
 Each control also carries the sec 4 verification treatment
 (docs/UI-REDESIGN-SPEC-2026-09-09.md): fresh with the read-back time, stale
@@ -146,14 +151,32 @@ class _ControlRow(QGroupBox):
         self.verify_label.setProperty("state", verification.state.value)
         repolish(self.verify_label)
 
-    def set_acknowledgement(self, text: str) -> None:
-        """Render the acknowledgement line, in the state's own colour/word."""
+    def _render_acknowledgement(self, text: str) -> None:
+        """Put a receipt composed by this widget on screen, in the state's own
+        colour/word.
+
+        Private on purpose: the only sentences this row will show are the ones
+        it composed from its own read-back (`acknowledge`) or the empty string
+        (`clear_acknowledgement`), so no caller can hand it a number the device
+        did not report.
+        """
         self.ack_label.setText(text)
         self.ack_label.setProperty("state", self.verification.state.value)
         repolish(self.ack_label)
 
-    def acknowledgement_for(self, value: float | None) -> str:
-        """The acknowledgement sentence for a read-back of `value`."""
+    def acknowledgement_for(self) -> str:
+        """The acknowledgement sentence for this row's own read-back.
+
+        There is deliberately no value parameter. The receipt is composed
+        from `last_applied_value`, which only `configure()` and
+        `set_readback()` ever assign and both of them assign from the
+        daemon's `GpuState`, so a caller has no way to hand this widget a
+        number the device did not report. That is the whole point: if 220 W
+        was asked for and the device reports 210 W, this line says 210 W,
+        and it keeps saying the row's read-back even if a future call site
+        tries to pass the requested value instead.
+        """
+        value = self.last_applied_value
         if value is None:
             rendered = tokens.UNKNOWN_TEXT
         else:
@@ -161,6 +184,19 @@ class _ControlRow(QGroupBox):
         return acknowledgement_line(
             self.spec.title.lower(), rendered, self.verification.stamp, self.verification
         )
+
+    def acknowledge(self) -> None:
+        """Render the receipt for this row's own read-back.
+
+        The one way to put an acknowledgement on screen for this control:
+        the value in it is read here, from the row, and cannot be supplied by
+        the caller.
+        """
+        self._render_acknowledgement(self.acknowledgement_for())
+
+    def clear_acknowledgement(self) -> None:
+        """Remove the receipt (there is nothing read back to acknowledge)."""
+        self._render_acknowledgement("")
 
     def _on_slider_changed(self, raw: int) -> None:
         self.value_label.setText(f"{raw} {self.spec.unit}")
@@ -338,7 +374,7 @@ class OcSliders(QWidget):
             # newest read-back, so its value and its time never disagree
             # with the row above them.
             if row.ack_label.text():
-                row.set_acknowledgement(row.acknowledgement_for(row.last_applied_value))
+                row.acknowledge()
 
     @Slot(str)
     def set_disconnected(self, _reason: str = "") -> None:
@@ -347,7 +383,7 @@ class OcSliders(QWidget):
         as if it were current."""
         for row in self.rows.values():
             row.set_verification(Verification.disconnected())
-            row.set_acknowledgement("")
+            row.clear_acknowledgement()
 
     # -- apply -----------------------------------------------------------
 
@@ -379,8 +415,9 @@ class OcSliders(QWidget):
             # The receipt is composed from the daemon's read-back, never from
             # the requested value: if 220 W was asked for and the device
             # reports 210 W, this line says 210 W, and the disagreement is
-            # visible instead of hidden.
-            row.set_acknowledgement(row.acknowledgement_for(row.last_applied_value))
+            # visible instead of hidden. `acknowledge()` reads the row's own
+            # read-back, so there is no value here for a caller to get wrong.
+            row.acknowledge()
 
         def on_error(message: str) -> None:
             if "[1005]" in message:
@@ -389,9 +426,10 @@ class OcSliders(QWidget):
             else:
                 reason = message
             row.set_error(reason)
-            # The raw reason, unwrapped, as the failed state (spec sec 4.3).
+            # The raw reason, unwrapped, as the failed state (spec sec 4.3),
+            # with the receipt composed from this row's own read-back.
             row.set_verification(Verification.failed(reason))
-            row.set_acknowledgement(row.acknowledgement_for(row.last_applied_value))
+            row.acknowledge()
 
         self._bridge.call(spec.method, params, on_result, on_error)
 

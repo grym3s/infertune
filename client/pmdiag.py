@@ -7,9 +7,11 @@ verdict a person can read: the DRM nodes that belong to a PCI address, the
 raw power-management state, every process holding the device node open, and
 whether a display is lit on one of this card's connectors.
 
-It is deliberately pure and read-only: standard library only, no GUI, no
-network, no writes, no signals. Every path root is a keyword argument so a
-test can point it at a synthetic tree and never touch the real machine.
+It is deliberately pure and read-only: no GUI, no network, no writes, no
+signals, and (beyond the stamp helper in `shared.protocol`, which is the one
+definition of the read-back timestamp format) nothing but the standard
+library. Every path root is a keyword argument so a test can point it at a
+synthetic tree and never touch the real machine.
 
 The one rule that matters is honesty about an unexplained result. A card
 that reports `suspended` once is not proof it can sleep, and a card that has
@@ -31,7 +33,10 @@ from __future__ import annotations
 
 import dataclasses
 import os
+import time
 from dataclasses import dataclass
+
+from shared.protocol import verification_stamp
 
 # -- blocker kinds -----------------------------------------------------------
 
@@ -108,6 +113,13 @@ class PmDiagnosis:
     can_sleep: bool | None
     verdict: str
     reason: str
+    #: When this diagnosis was measured, as an ISO 8601 local-time stamp
+    #: (`shared.protocol.verification_stamp`), or None for a hand-built
+    #: diagnosis (the function always stamps it). This is a value this
+    #: client read from the device itself, so it must travel with the moment
+    #: it was read: a consumer that forwards the number without this stamp
+    #: can only present it as current, however old it is.
+    measured_at: str | None = None
 
     def to_dict(self) -> dict:
         return dataclasses.asdict(self)
@@ -556,4 +568,5 @@ def diagnose(
         can_sleep=can_sleep,
         verdict=verdict,
         reason=reason,
+        measured_at=verification_stamp(time.time()),
     )

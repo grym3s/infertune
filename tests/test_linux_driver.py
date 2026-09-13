@@ -5,9 +5,11 @@ tests/fake_sysfs.py.
 from __future__ import annotations
 
 import pathlib
+import time
 
 import pytest
 
+import daemon.drivers.linux_sysfs as linux_sysfs_module
 from daemon.drivers.linux_sysfs import LinuxSysfsDriver
 from daemon.state import DaemonState
 from shared.protocol import (
@@ -620,6 +622,9 @@ def test_never_probed_suspended_card_get_state_has_null_fields_not_zeros(tmp_pat
     assert state.power_cap_w is None
     assert state.voltage_offset_mv is None
     assert state.clock_offset_mhz is None
+    # And nothing was read back, so no claim is made that it was: a view then
+    # shows these values as unverified rather than as current.
+    assert state.verified_at is None
 
 
 def test_limits_cache_refreshed_on_first_awake_read_and_used_once_asleep(tmp_path):
@@ -704,6 +709,85 @@ def test_get_state_asleep_falls_back_to_daemon_persisted_last_applied(tmp_path):
     fresh_state = fresh_driver.get_state(DISCRETE_PCI_ID)
     assert fresh_state.power_cap_w == 220.0
     assert fresh_state.voltage_offset_mv == applied.voltage_offset_mv
+
+
+# ---------------------------------------------------------------------------
+# `verified_at`: when the tunables were actually read back
+# ---------------------------------------------------------------------------
+
+
+def _clock_ahead(monkeypatch, seconds: float) -> None:
+    """Run the driver module's view of the wall clock `seconds` ahead.
+
+    A read that mints its own stamp then produces a visibly different value, so
+    a test cannot pass merely because both reads happened inside the same
+    second. `time.monotonic` is untouched, and the patch is undone with the
+    test.
+    """
+    real_time = time.time
+    monkeypatch.setattr(linux_sysfs_module.time, "time", lambda: real_time() + seconds)
+
+
+def test_get_state_asleep_reports_the_last_stamp_rather_than_minting_one(tmp_path, monkeypatch):
+    """The suspended branch reads nothing, so it reports the moment of the last
+    real read-back rather than inventing a fresh one.
+
+    This is the decision the field exists for: minting "now" while suspended
+    would assert a verification that did not happen, and a view would then show
+    last-known values as freshly read. The clock is moved forward for the
+    second read so a freshly minted stamp cannot masquerade as the recorded one
+    just by being taken in the same second.
+    """
+    sysfs_root = build_fake_sysfs(tmp_path, discrete_suspended=False)
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False)
+    driver.list_gpus()
+
+    awake_state = driver.get_state(DISCRETE_PCI_ID)
+    assert awake_state.verified_at is not None
+    recorded = awake_state.verified_at
+    assert driver._handles[DISCRETE_PCI_ID].last_verified_at == recorded
+
+    status_path = sysfs_root / "bus" / "pci" / "devices" / DISCRETE_PCI_ID / "power" / "runtime_status"
+    status_path.write_text("suspended\n")
+    _clock_ahead(monkeypatch, 3600.0)
+
+    asleep_state = driver.get_state(DISCRETE_PCI_ID)
+    assert asleep_state.runtime_pm.status == "suspended"
+    assert asleep_state.verified_at == recorded, (
+        "the suspended branch must report the last stamp, not mint a fresh one"
+    )
+
+
+def test_get_state_will_not_cover_a_cached_tunable_with_a_fresh_stamp(tmp_path, monkeypatch):
+    """One stamp covers the whole payload, so a pass where a tunable came from
+    the in-memory cache must not mint a fresh one: it carries the moment the
+    payload was last read whole.
+
+    `power1_cap` is read conditionally and falls back to the cache when the node
+    is absent, so without this the sentence "verified <now>" would cover a value
+    that was not read on that pass.
+    """
+    sysfs_root = build_fake_sysfs(tmp_path, discrete_suspended=False)
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False)
+    driver.list_gpus()
+
+    first = driver.get_state(DISCRETE_PCI_ID)
+    assert first.verified_at is not None
+    handle = driver._handles[DISCRETE_PCI_ID]
+    assert handle.hwmon_dir is not None
+    assert (handle.hwmon_dir / "power1_cap").exists()
+
+    # The hwmon attribute goes away while the card stays awake: power_cap_w then
+    # comes from the cache, and the clock moves on, so a minted stamp would be
+    # plainly different from the one recorded by the read that really happened.
+    (handle.hwmon_dir / "power1_cap").unlink()
+    _clock_ahead(monkeypatch, 3600.0)
+
+    second = driver.get_state(DISCRETE_PCI_ID)
+    assert second.power_cap_w == first.power_cap_w, "the value comes from the cache"
+    assert second.verified_at == first.verified_at, (
+        "a cached value must not be covered by a freshly minted stamp"
+    )
 
 
 def test_mutation_on_suspended_gpu_with_wake_true_validates_against_cache_and_writes(tmp_path):

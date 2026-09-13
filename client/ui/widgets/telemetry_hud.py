@@ -9,10 +9,12 @@ Density first, but only out of data the daemon already sends:
     clock, mclk, busy, and the daemon's tuned cap and offset);
   * a live trace panel: four strip charts whose header states, in plain
     words, how the samples actually arrive;
-  * a Runtime PM panel carrying only what the daemon reports: the
-    awake/asleep state from telemetry, the tuned values from its
+  * a Runtime PM panel carrying what the daemon reports (the awake/asleep
+    state from telemetry, the tuned values from its
     `state_changed`/`get_state` response, and the wake reports it sends on
-    `NOTIFY_WATCHDOG` (`event: "woke"` with `reapplied`);
+    `NOTIFY_WATCHDOG`, `event: "woke"` with `reapplied`) plus one row that is
+    not the daemon's: the asleep share, which this client measured on the
+    Sleep card's explicit Refresh and shows with the moment it was measured;
   * a journal pane, collapsed by default, fed by the `daemon_log`
     notifications the bridge already delivers.
 
@@ -30,9 +32,11 @@ and it must not gain a way to. Reading hwmon, `pp_od_*`, `gpu_busy_percent`
 or `mem_info_*` on this hardware takes a runtime-PM reference and keeps the
 card awake, so a view that refreshes on a timer must never do it
 (docs/SAFETY.md S2; measured on this card). Every value here arrives over
-IPC, every absent measurement stays "--" (or the word unknown) rather than
-a fabricated number, and the render timer only ever redraws buffers that
-already arrived. tests/test_dashboard_density.py asserts that both ways:
+IPC, except the asleep share, which is this client's own read made on
+another page's explicit Refresh and forwarded with the moment it was
+measured; every absent measurement stays "--" (or the word unknown) rather
+than a fabricated number, and the render timer only ever redraws buffers
+that already arrived. tests/test_dashboard_density.py asserts that both ways:
 dynamically, with spies on every sensor-reading entry point the project has,
 and statically, by reading this file and refusing to find a sensor path in
 it.
@@ -62,6 +66,7 @@ import logging
 import re
 import time
 from collections import deque
+from datetime import datetime
 
 import numpy as np
 import pyqtgraph as pg
@@ -83,7 +88,7 @@ from PySide6.QtWidgets import (
 )
 
 from client.ui import tokens
-from client.ui.primitives import Verification
+from client.ui.primitives import Verification, human_age, parse_stamp
 from client.ui.widgets.strip_chart_math import build_interp_grid, build_raw_gapped, ema_update
 from shared.protocol import (
     GpuInfo,
@@ -630,9 +635,12 @@ class TelemetryHud(QWidget):
         #: the window reports one, which is the honest initial answer.
         self._connected: bool | None = None
         #: The suspended share the Sleep card measured and forwarded, or None
-        #: when it has not measured one. This page never measures it: reading
-        #: the card's power state is what wakes it.
+        #: when it has not measured one, with the moment that read happened.
+        #: This page never measures it (reading the card's power state is what
+        #: wakes it), so the value is one this client took elsewhere and the
+        #: stamp is what keeps it from being presented as current forever.
         self._asleep_share: float | None = None
+        self._asleep_share_measured_at: str | None = None
         #: The verification record behind the read-back row, so a caller can
         #: assert the state rather than parse the sentence.
         self._readback = Verification.unverified()
@@ -870,7 +878,14 @@ class TelemetryHud(QWidget):
 
     def _build_pm_panel(self) -> QFrame:
         """The Runtime PM card: the daemon's own account of the card's power
-        management, never this process's reading of it.
+        management, with the one exception the card's note names.
+
+        Every row here is what the daemon reported, except `asleep share`,
+        which is this client's own read of the card (made on the Sleep card's
+        Refresh, then forwarded with the moment it was measured). That row
+        says who measured it and how old it is, because a client-measured
+        value must not borrow the daemon's provenance or pass itself off as
+        current.
 
         It fills its row's full height (Expanding), so the row it shares
         with the journal pane has no dead region: the width split between
@@ -886,8 +901,14 @@ class TelemetryHud(QWidget):
         title = QLabel("RUNTIME PM")
         title.setObjectName("CardTitle")
         layout.addWidget(title)
-        note = QLabel("reported by the daemon; this view reads nothing itself")
+        note = QLabel("daemon-reported; the asleep share is this client's own measurement")
         note.setObjectName("RowLabel")
+        #: Wrapped, not clipped: this sentence states which values in the card
+        #: came from where, and half of it is exactly the part a reader needs
+        #: (the asleep share is not the daemon's). Exposed as `pm_note_text()`
+        #: so a test can assert the provenance claim rather than only the row.
+        note.setWordWrap(True)
+        self.pm_note = note
         layout.addWidget(note)
 
         grid = QGridLayout()
@@ -1004,6 +1025,7 @@ class TelemetryHud(QWidget):
         # A different card has not been read back here, and any share the
         # previous card measured does not describe this one.
         self._asleep_share = None
+        self._asleep_share_measured_at = None
         self._render_readback()
         self._render_asleep_share()
 
@@ -1044,15 +1066,22 @@ class TelemetryHud(QWidget):
         self._connected = False
         self._render_readback()
 
-    def set_asleep_share(self, fraction: float | None) -> None:
+    def set_asleep_share(self, fraction: float | None, *, measured_at: str | None = None) -> None:
         """Render the suspended share the Sleep card measured (0..1), or the
         placeholder when it has not measured one.
 
-        This page never measures it. Reading the card's power state is what
-        wakes it, so the one number the product leads with travels here from
-        the single place that read it, on an explicit user action.
+        This page never measures it: reading the card's power state is what
+        wakes it. The number and the moment it was measured travel here from
+        the one place that did the read, on an explicit user action, and
+        `measured_at` is that moment (`PmDiagnosis.measured_at`). The row
+        names this client as the measurer and carries the age, so a
+        client-measured value cannot sit on the Dashboard under the card's
+        daemon-provenance note with no age at all. Without a stamp the row
+        says the time was not reported rather than implying the value is
+        current.
         """
         self._asleep_share = None if fraction is None else float(fraction)
+        self._asleep_share_measured_at = measured_at
         self._render_asleep_share()
 
     @property
@@ -1170,6 +1199,15 @@ class TelemetryHud(QWidget):
     def asleep_share_text(self) -> str:
         """The suspended share row as rendered."""
         return self._pm_rows["asleep_share"].text()
+
+    def pm_note_text(self) -> str:
+        """The Runtime PM card's provenance note, as rendered.
+
+        Exposed because the note is a claim about where the card's values came
+        from, and the asleep share row is not the daemon's: a test has to be
+        able to read the claim, not just the value it qualifies.
+        """
+        return self.pm_note.text()
 
     def trace_header_text(self) -> str:
         """The live trace card's plain-words statement of the sampling
@@ -1344,13 +1382,44 @@ class TelemetryHud(QWidget):
     def _render_asleep_share(self) -> None:
         """Render the suspended share the Sleep card measured, or the
         placeholder. Never a guess, never a measured-zero standing in for
-        "not measured"."""
+        "not measured".
+
+        The row states who measured it and how long ago, because this is the
+        one value in this card that is this client's own reading rather than
+        the daemon's: without that, the value could sit here indefinitely
+        under the card's daemon-provenance note with nothing to say it is old.
+        Only touched when the sentence changes, since the render loop calls
+        it every frame.
+        """
         label = self._pm_rows["asleep_share"]
         if self._asleep_share is None:
-            label.setText(NO_ASLEEP_SHARE_YET)
-            return
-        pct = max(0.0, min(1.0, self._asleep_share)) * 100.0
-        label.setText(f"{pct:.0f} % of the card's time spent asleep")
+            text = NO_ASLEEP_SHARE_YET
+            tooltip = "The Sleep card measures this on an explicit Refresh; it has not yet."
+        else:
+            pct = max(0.0, min(1.0, self._asleep_share)) * 100.0
+            text = f"{pct:.0f} % of the card's time spent asleep {self._asleep_share_age_text()}"
+            tooltip = (
+                "Measured by this client's own read of the card on the Sleep card's "
+                "Refresh button, then forwarded here. The daemon did not report it."
+            )
+        if label.text() != text:
+            label.setText(text)
+        if label.toolTip() != tooltip:
+            label.setToolTip(tooltip)
+
+    def _asleep_share_age_text(self) -> str:
+        """Who measured the suspended share, and how long ago, as words.
+
+        An unreadable or absent stamp says so instead of implying the value
+        is current: this is a client-side measurement, so the age is the only
+        thing that keeps it honest on a page that is otherwise the daemon's
+        account of the card.
+        """
+        parsed = parse_stamp(self._asleep_share_measured_at)
+        if parsed is None:
+            return "(measured by this client; time not reported)"
+        age_s = max(0.0, (datetime.now() - parsed).total_seconds())
+        return f"(measured by this client {human_age(age_s)})"
 
     def _render_power_pill(self) -> None:
         """Render the power-state pill, and claim nothing it was not told."""
@@ -1537,7 +1606,10 @@ class TelemetryHud(QWidget):
         # Recomputed from a stamp the daemon already sent plus this process's
         # own clock: a read-back's age grows on screen without anything being
         # read again, which is the whole reason the stamp is on the wire.
+        # Same for the asleep share, whose stamp records when this client
+        # measured it rather than when it was forwarded here.
         self._render_readback()
+        self._render_asleep_share()
         if self._last_sample_ts is None:
             return
         self._set_no_data_visible(False)

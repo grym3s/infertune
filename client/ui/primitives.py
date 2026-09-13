@@ -92,23 +92,41 @@ STATE_WORD: dict[VerificationState, str] = {
 
 
 def parse_stamp(stamp: str | None) -> datetime.datetime | None:
-    """Parse a verification stamp into a local datetime, or None.
+    """Parse a verification stamp into a LOCAL, naive datetime, or None.
 
-    The stamp is ISO 8601 local time, written by whoever read the value back
-    from the device (see `shared.protocol.verification_stamp`). An
-    unparseable stamp returns None, and the caller then shows the stamp
-    verbatim rather than inventing an age for it.
+    The convention every stamp on screen shares, and the one this function
+    exists to enforce: a stamp is rendered in local time. The daemon's own
+    stamps are ISO 8601 local time, written by whoever read the value back
+    from the device (see `shared.protocol.verification_stamp`), so a naive
+    stamp is taken as local. A stamp that carries an offset is the same idea
+    in a different shape (a saved profile's `created` is UTC-aware), so it is
+    converted to local rather than rendered verbatim: rendering it verbatim
+    beside a device read-back made one sentence name a moment in local time
+    and the next name the same moment in UTC.
+
+    An unparseable stamp returns None, and the caller then shows the stamp
+    verbatim while claiming no freshness (never inventing an age for it).
     """
     if not stamp or not isinstance(stamp, str):
         return None
     try:
-        return datetime.datetime.fromisoformat(stamp)
+        parsed = datetime.datetime.fromisoformat(stamp)
     except ValueError:
         return None
+    if parsed.tzinfo is not None:
+        # astimezone() with no argument converts to this machine's local
+        # zone; the naive projection is the same clock reading the daemon's
+        # own stamps carry.
+        parsed = parsed.astimezone().replace(tzinfo=None)
+    return parsed
 
 
 def stamp_hhmm(stamp: str | None) -> str | None:
-    """The `HH:MM` part of a verification stamp, or None."""
+    """The `HH:MM` part of a verification stamp, in LOCAL time, or None.
+
+    Local for every stamp, whatever offset it was written with, so two
+    timestamps on one page are always on the same clock (see `parse_stamp`).
+    """
     parsed = parse_stamp(stamp)
     return parsed.strftime("%H:%M") if parsed is not None else None
 
@@ -131,6 +149,22 @@ def human_age(age_s: float) -> str:
     if hours < 24:
         return f"{hours} h ago"
     return f"{int(round(age_s / 86400.0))} d ago"
+
+
+def human_span(seconds: float) -> str:
+    """A gap in words, with no direction: "40 s", "14 min", "1 h".
+
+    `human_age` answers "how long ago", which is the wrong words for a stamp
+    that sits in the future: the sentence needs to say how big the
+    discrepancy is, not call it an age (see `Verification.from_stamp`).
+    """
+    if seconds < 90.0:
+        return f"{int(round(seconds))} s"
+    if seconds < 3600.0:
+        return f"{int(round(seconds / 60.0))} min"
+    if seconds < 86400.0:
+        return f"{int(round(seconds / 3600.0))} h"
+    return f"{int(round(seconds / 86400.0))} d"
 
 
 class Verification:
@@ -239,6 +273,19 @@ class Verification:
 
         `stale_after_s` is never applied to an asleep card: asleep is its own
         state, not a degraded one (spec sec 9.3).
+
+        Two stamps resolve to UNVERIFIED rather than FRESH, because neither
+        carries evidence that the value is current and freshness is the one
+        state that may not be awarded on a guess:
+
+          * a stamp that will not parse at all: the raw string is named and
+            no age is invented, but claiming "verified" for it would assert
+            a freshness nothing in the payload supports;
+          * a stamp further ahead of this process's clock than
+            `tokens.FUTURE_STAMP_TOLERANCE_S`: the moment it names cannot be
+            compared with ours, so the value cannot be shown current. The
+            future age is named rather than clamped to zero, because a clamp
+            renders the least-evidenced case in the most favourable state.
         """
         if not stamp:
             if asleep:
@@ -247,15 +294,34 @@ class Verification:
 
         parsed = parse_stamp(stamp)
         if parsed is None:
-            # Unparseable: show the stamp verbatim. Never invent an age.
+            # Unparseable: the raw stamp, verbatim, and no age. Unverified,
+            # not fresh: there is no evidence here of when this was read.
+            if asleep:
+                return cls.asleep(stamp)
             return cls(
-                VerificationState.FRESH if not asleep else VerificationState.ASLEEP,
-                f"verified {stamp}" if not asleep else f"card asleep - last verified {stamp}",
+                VerificationState.UNVERIFIED,
+                f"unverified: {stamp!r} is not a read-back time",
                 stamp=stamp,
             )
 
         reference = now or datetime.datetime.now()
-        age_s = max(0.0, (reference - parsed).total_seconds())
+        age_s = (reference - parsed).total_seconds()
+
+        if age_s < -tokens.FUTURE_STAMP_TOLERANCE_S:
+            # Ahead of our clock: an NTP step back, a DST fall-back, or a
+            # daemon whose clock runs fast. The read-back may be genuine, but
+            # its moment cannot be compared with ours, so it is shown as an
+            # anomaly that names the gap instead of as a green value.
+            if asleep:
+                return cls.asleep(stamp)
+            return cls(
+                VerificationState.UNVERIFIED,
+                f"unverified: read-back time is {human_span(-age_s)} in the future",
+                age_s=age_s,
+                stamp=stamp,
+            )
+
+        age_s = max(0.0, age_s)
 
         if asleep:
             return cls.asleep(stamp, age_s=age_s)
@@ -555,26 +621,32 @@ class VerifiedValue(QWidget):
         self.setProperty("state", verification.state.value)
         repolish(self)
 
-    def acknowledge(self, field: str, value: float | None, verification: Verification) -> str:
+    def acknowledge(self, field: str, verification: Verification) -> str:
         """Render the acknowledgement line for a successful apply.
 
-        The value is the daemon's read-back, never the requested one: if the
-        request was 220 W and the device reports 210 W, this line says 210 W,
-        and because it says what the device reports the disagreement is
-        visible instead of hidden. That is the whole point.
+        The value is the one this widget's own row is showing right now, read
+        here rather than taken from the caller: the receipt and the value above
+        it cannot disagree, because there is one source for both. (The row's
+        text comes from `set_value`, and callers pass that from the daemon's
+        read-back, never from the requested value: if the request was 220 W
+        and the device reports 210 W, the row says 210 W and so does this
+        line, which is the whole point.)
         """
-        suffix = f" {self.unit}" if self.unit else ""
-        if value is None:
-            rendered = tokens.UNKNOWN_TEXT
-        else:
-            rendered = f"{value:.{self.decimals}f}{suffix}"
-        return acknowledgement_line(field, rendered, verification.stamp, verification)
+        return acknowledgement_line(field, self.row.text(), verification.stamp, verification)
 
 
 def acknowledgement_line(field: str, value_text: str, stamp: str | None, verification: Verification) -> str:
     """Compose the spec's acknowledgement sentence (sec 4.3).
 
         Saved. Read back: power cap = 210 W at 15:04.
+
+    `value_text` must be a value the device read back: this sentence says
+    "Read back:", so a caller with nothing but its own request, or a value a
+    store operation echoed back, is claiming a provenance it does not have
+    and must word its own sentence instead. The widget-level callers bind
+    that value to the row they render (`_ControlRow.acknowledge`,
+    `VerifiedValue.acknowledge`), so the number cannot be supplied from
+    outside.
 
     When there is no stamp the sentence omits the time rather than inventing
     one, and says the value is unverified, so the line can never claim a

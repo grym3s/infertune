@@ -650,12 +650,14 @@ class FanCurveEditor(QWidget):
         """The sec 4.3 receipt for the fan, from the daemon's read-back.
 
         The value is what the device reports, so if a five-point curve was
-        requested and the device reports four, this line says four.
+        requested and the device reports four, this line says four. When the
+        device reports curve mode without reporting any points, this line
+        says exactly that rather than falling back to the count this client
+        asked for: a receipt names the read-back or it names nothing.
         """
         fan = state.fan
         if fan.mode == "curve":
-            count = len(fan.curve) if fan.curve else len(self._points)
-            value_text = f"{count} points"
+            value_text = f"{len(fan.curve)} points" if fan.curve else "curve mode, no points reported"
         elif fan.mode == "manual":
             value_text = f"{fan.pwm_pct} %" if fan.pwm_pct is not None else "manual"
         else:

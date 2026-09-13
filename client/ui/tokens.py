@@ -87,6 +87,16 @@ KEY_ROW_PX = 23
 #: asleep is its own state, not a degraded one (spec sec 9.3).
 STALE_AFTER_S = 300.0
 
+#: How far ahead of this process's clock a read-back stamp may be and still
+#: count as "just now". A stamp further in the future is not a fresh value
+#: seen early: it is a moment this process cannot compare with its own, from
+#: an NTP step back, a DST fall-back or a daemon whose clock runs fast, and
+#: the UI must not award it the most favourable state (see
+#: `primitives.Verification.from_stamp`). Small, because the daemon and the
+#: view normally share a clock; two minutes absorbs a sub-second rounding
+#: difference plus a little drift, and nothing like an hour.
+FUTURE_STAMP_TOLERANCE_S = 120.0
+
 #: How many tokens a placeholder uses. Never a fabricated 0 (spec sec 3).
 UNKNOWN_TEXT = "--"
 

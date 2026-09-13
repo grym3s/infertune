@@ -1118,9 +1118,20 @@ class LinuxSysfsDriver(BaseDriver):
                 verified_at=handle.last_verified_at,
             )
 
+        #: True while every tunable this payload carries a value for was read
+        #: from the device on this pass. One stamp covers the whole payload by
+        #: the ruling, so a field that fell back to the in-memory cache (its
+        #: node is absent, or the OD block does not carry it) must not be
+        #: covered by a freshly minted "verified now": the payload then reports
+        #: the moment of the last read that did cover everything, which may be
+        #: None and then reads as unverified rather than as current.
+        readback_complete = True
+
         power_cap_w = handle.last_power_cap_w
         if handle.hwmon_dir and (handle.hwmon_dir / "power1_cap").exists():
             power_cap_w = int(self._read(handle.hwmon_dir / "power1_cap")) / 1_000_000
+        elif power_cap_w is not None:
+            readback_complete = False
 
         voltage_offset_mv = handle.last_voltage_offset_mv
         clock_offset_mhz = handle.last_clock_offset_mhz
@@ -1129,8 +1140,14 @@ class LinuxSysfsDriver(BaseDriver):
             od_info = self._parse_od_clk_voltage(self._read(od_path))
             if od_info.vddgfx_offset_mv is not None:
                 voltage_offset_mv = int(od_info.vddgfx_offset_mv)
+            elif voltage_offset_mv is not None:
+                readback_complete = False
             if handle.supports_clock_offset and od_info.sclk_offset_mhz is not None:
                 clock_offset_mhz = int(od_info.sclk_offset_mhz)
+            elif clock_offset_mhz is not None:
+                readback_complete = False
+        elif voltage_offset_mv is not None or clock_offset_mhz is not None:
+            readback_complete = False
 
         fan = self._read_fan_state(handle)
         stock = (
@@ -1145,12 +1162,20 @@ class LinuxSysfsDriver(BaseDriver):
         handle.last_clock_offset_mhz = clock_offset_mhz
         handle.last_fan = fan
         handle.last_stock = stock
-        #: The tunables above were just read from hwmon/pp_od_clk_voltage, so
-        #: this is the moment they were verified. Recorded on the handle so
-        #: the suspended branch can report it verbatim rather than minting a
-        #: time for a read that did not happen.
-        verified_at = verification_stamp(time.time())
-        handle.last_verified_at = verified_at
+        if readback_complete:
+            #: The tunables above were just read from hwmon/pp_od_clk_voltage,
+            #: so this is the moment they were verified. Recorded on the handle
+            #: so the suspended branch can report it verbatim rather than
+            #: minting a time for a read that did not happen.
+            verified_at = verification_stamp(time.time())
+            handle.last_verified_at = verified_at
+        else:
+            #: Part of this payload is a cached value, so a fresh stamp here
+            #: would claim a read of it that did not happen. The stamp is the
+            #: last moment the payload was read whole (None when there has
+            #: never been one), which under-states an age rather than
+            #: over-stating a freshness.
+            verified_at = handle.last_verified_at
 
         return GpuState(
             gpu=gpu,

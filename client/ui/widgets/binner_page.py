@@ -310,12 +310,19 @@ class BinnerPage(QWidget):
         profile = self._last_profile
 
         def _on_result(saved: dict) -> None:
-            # The daemon read the profile back after storing it, so this line
-            # names what the daemon holds rather than what was sent. It used
-            # to be a bare "Saved profile X." with no read-back, which is the
-            # one place the redesign singled out (spec sec 4.4): a save the
-            # daemon did not confirm must not read like one it did.
+            # What the daemon holds, not what was sent: `save_profile` stores
+            # the profile and returns the stored object (daemon/ipc_server.py),
+            # so this line names what is now in the store. It does not say
+            # "Read back": a save reads no device at all, and a receipt that
+            # claims one would be a lie about where the number came from
+            # (spec sec 4.4 asked for a read-back; this path has none to give,
+            # so it says what it does have).
             self.status_label.setText(self._saved_line(saved))
+            self.status_label.setToolTip(
+                "The daemon stored the sweep's result and returned it; the values are the "
+                "measurement this client took, not a device read-back. Saving a profile "
+                "applies nothing and reads nothing."
+            )
 
         def _on_error(message: str) -> None:
             # The raw reason, unwrapped, so a bug report is possible.
@@ -326,12 +333,17 @@ class BinnerPage(QWidget):
 
     @staticmethod
     def _saved_line(saved: dict) -> str:
-        """The acknowledgement for a saved profile, carrying its read-back.
+        """The acknowledgement for a saved profile: what was stored, and when
+        the sweep measured it.
 
-        The values named are the ones the daemon reports it stored, and the
+        The values are the daemon's echo of the profile it stored, and the
         time is the profile's own `created` stamp, so the line says when the
         measurement behind the profile was taken rather than when the button
-        was pressed.
+        was pressed. Both are rendered by `stamp_hhmm`, which renders every
+        stamp on the same local clock (see `primitives.parse_stamp`), so this
+        line and a device read-back on the same page never disagree about
+        what "15:04" means. Deliberately not worded as a read-back: this path
+        reads no device, and `save_profile` does not apply the profile either.
         """
         name = saved.get("name", "?")
         values: list[str] = []
@@ -344,5 +356,5 @@ class BinnerPage(QWidget):
         summary = " / ".join(values) if values else "no tuned values"
         when = stamp_hhmm(saved.get("created"))
         if when is None:
-            return f"Saved profile {name!r}. Read back: {summary} (saved time not reported)."
-        return f"Saved profile {name!r}. Read back: {summary} at {when}."
+            return f"Saved profile {name!r}: {summary}, measurement time not reported."
+        return f"Saved profile {name!r}: {summary}, measured {when}."
