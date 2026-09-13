@@ -1,103 +1,119 @@
-/* RadeonTune dark theme (docs/ARCHITECTURE.md client/ui/styles.qss).
-   Base #0f1115, panels #171a21, accent #ff6a00 (AMD-ish orange),
-   monospace numerics for telemetry/oc readouts. */
+/* RadeonTune dark theme template (docs/ARCHITECTURE.md client/ui/styles.qss;
+   docs/UI-REDESIGN-SPEC-2026-09-09.md sec 2).
+
+   This file is a TEMPLATE. Double-brace placeholders are substituted from
+   client/ui/tokens.py, which is the single source of truth for every colour,
+   type size and space step: there is no raw hex to drift out of sync with the
+   widgets that use it. `client.app.load_stylesheet()` renders it.
+
+   The palette is the app's own and is unchanged (sec 0.1, owner ruling):
+   base {{BG_BASE}}, panels {{BG_PANEL}}, accent {{ACCENT}}. The only additions
+   are the state colours the save-acknowledgement needs: an error must never
+   share a colour with a call to action, and a verified read-back must never
+   share a colour with either. */
 
 * {
     outline: none;
 }
 
 QWidget {
-    background-color: #0f1115;
-    color: #e6e8ec;
-    font-family: "Segoe UI", "Noto Sans", sans-serif;
-    font-size: 13px;
+    background-color: {{BG_BASE}};
+    color: {{TEXT}};
+    font-family: {{FONT_STACK}};
+    font-size: {{NUM_ROW_PX}}px;
 }
 
 QMainWindow {
-    background-color: #0f1115;
+    background-color: {{BG_BASE}};
 }
 
 /* ---- Sidebar navigation ------------------------------------------- */
 
 QListWidget#SidebarNav {
-    background-color: #12141a;
+    background-color: {{BG_RAIL}};
     border: none;
-    border-right: 1px solid #22262f;
-    padding: 6px;
+    border-right: 1px solid {{BORDER}};
+    padding: {{ROW_GAP}}px;
     outline: none;
 }
 
 QListWidget#SidebarNav::item {
-    padding: 8px 10px;
-    border-radius: 6px;
+    padding: {{SPACE_2}}px {{SPACE_3}}px;
+    border-radius: {{ROW_GAP}}px;
     margin: 2px 0;
-    color: #b7bcc7;
+    color: {{TEXT_DIM}};
 }
 
 QListWidget#SidebarNav::item:selected {
-    background-color: #1f232c;
+    background-color: {{RAIL_ITEM}};
     color: #ffffff;
-    border-left: 3px solid #ff6a00;
+    border-left: 3px solid {{ACCENT}};
 }
 
 QListWidget#SidebarNav::item:hover:!selected {
-    background-color: #171a21;
+    background-color: {{BG_PANEL}};
 }
 
-/* ---- Panels / group boxes ------------------------------------------ */
+/* ---- Panels / group boxes / dense cards ---------------------------- */
 
 QFrame#Panel, QGroupBox {
-    background-color: #171a21;
-    border: 1px solid #22262f;
-    border-radius: 8px;
-    padding: 10px;
+    background-color: {{BG_PANEL}};
+    border: 1px solid {{BORDER}};
+    border-radius: {{SPACE_2}}px;
+    padding: {{SPACE_2}}px;
+}
+
+QFrame#Card {
+    background-color: {{BG_PANEL}};
+    border: 1px solid {{BORDER}};
+    border-radius: {{SPACE_2}}px;
 }
 
 QGroupBox {
-    margin-top: 14px;
+    margin-top: {{SPACE_3}}px;
     font-weight: 600;
 }
 
 QGroupBox::title {
     subcontrol-origin: margin;
-    left: 10px;
-    padding: 0 4px;
-    color: #b7bcc7;
+    left: {{SPACE_2}}px;
+    padding: 0 {{SPACE_1}}px;
+    color: {{TEXT_DIM}};
 }
 
 /* ---- Dashboard: device header, cards, pills -------------------------- */
 
 QFrame#DeviceHeader {
-    background-color: #12161b;
-    border: 1px solid #22262f;
+    background-color: {{BG_SUNKEN}};
+    border: 1px solid {{BORDER}};
     border-radius: 10px;
 }
 
 QLabel#DeviceAccent {
-    background-color: #ff6a00;
+    background-color: {{ACCENT}};
     border-radius: 3px;
 }
 
 QLabel#DeviceName {
-    font-size: 16px;
+    font-size: {{SPACE_4}}px;
     font-weight: 700;
     color: #ffffff;
 }
 
 QLabel#DeviceAddress {
-    color: #8a96a3;
-    font-family: "JetBrains Mono", "Consolas", "DejaVu Sans Mono", monospace;
-    font-size: 12px;
+    color: {{TEXT_FAINT}};
+    font-family: {{MONO_STACK}};
+    font-size: {{ROW_LABEL_PX}}px;
 }
 
 QLabel#StatusPill {
-    background-color: #171a21;
+    background-color: {{BG_PANEL}};
     border: 1px solid #2c313c;
     border-radius: 9px;
-    padding: 3px 12px;
-    color: #b7bcc7;
+    padding: 3px {{SPACE_3}}px;
+    color: {{TEXT_DIM}};
     font-weight: 600;
-    font-size: 12px;
+    font-size: {{ROW_LABEL_PX}}px;
 }
 
 QLabel#StatusPill[state="ok"] {
@@ -131,35 +147,108 @@ QLabel#StatusPill[state="down"] {
 }
 
 QLabel#CardTitle {
-    color: #8a96a3;
+    color: {{TEXT_FAINT}};
     font-weight: 700;
-    font-size: 11px;
+    font-size: {{LABEL_PX}}px;
 }
 
-QLabel#RowLabel, QLabel#TraceHint {
-    color: #8a96a3;
-    font-size: 12px;
+QLabel#CardNote, QLabel#RowLabel, QLabel#TraceHint {
+    color: {{TEXT_FAINT}};
+    font-size: {{ROW_LABEL_PX}}px;
+}
+
+/* ---- Compact readouts: hero number, key rows, status chips ----------- */
+
+QLabel#HeroNumber {
+    font-family: {{MONO_STACK}};
+    font-size: {{NUM_HERO_PX}}px;
+    font-weight: 700;
+    color: #ffffff;
+}
+
+QLabel#HeroUnit {
+    font-size: {{UNIT_PX}}px;
+    color: {{TEXT_DIM}};
+}
+
+QLabel#RowValue {
+    font-family: {{MONO_STACK}};
+    font-size: {{NUM_ROW_PX}}px;
+    font-weight: 500;
+    color: {{TEXT}};
+}
+
+QLabel#ChipLabel {
+    font-size: {{META_PX}}px;
+    color: {{TEXT_DIM}};
+}
+
+QLabel#ChipDot {
+    border-radius: 4px;
+    background-color: {{TEXT_FAINT}};
+}
+
+QLabel#ChipDot[tone="ok"] { background-color: {{OK}}; }
+QLabel#ChipDot[tone="err"] { background-color: {{ERR}}; }
+QLabel#ChipDot[tone="asleep"] { background-color: {{ASLEEP}}; }
+QLabel#ChipDot[tone="stale"] { background-color: {{STALE}}; }
+QLabel#ChipDot[tone="down"] { background-color: {{ERR}}; }
+QLabel#ChipDot[tone="pending"] { background-color: {{ACCENT}}; }
+
+/* ---- Verification lines (spec sec 4) --------------------------------- */
+
+QLabel#VerificationLine {
+    font-family: {{MONO_STACK}};
+    font-size: {{META_PX}}px;
+    color: {{TEXT_DIM}};
+}
+
+QLabel#VerificationLine[state="fresh"] {
+    color: {{OK}};
+}
+
+QLabel#VerificationLine[state="stale"],
+QLabel#VerificationLine[state="unverified"] {
+    color: {{STALE}};
+    border-bottom: 1px dashed {{STALE}};
+}
+
+QLabel#VerificationLine[state="failed"] {
+    color: {{ERR}};
+    font-weight: 600;
+}
+
+QLabel#VerificationLine[state="asleep"] {
+    color: {{ASLEEP}};
+}
+
+QLabel#VerificationLine[state="disconnected"] {
+    color: {{ERR}};
+}
+
+QLabel#VerificationLine[state="pending"] {
+    color: {{ACCENT}};
 }
 
 QLabel#WakeHistory {
-    color: #8a96a3;
-    font-family: "JetBrains Mono", "Consolas", "DejaVu Sans Mono", monospace;
-    font-size: 12px;
+    color: {{TEXT_FAINT}};
+    font-family: {{MONO_STACK}};
+    font-size: {{ROW_LABEL_PX}}px;
 }
 
 QPlainTextEdit#JournalView {
-    background-color: #0a0d11;
-    border: 1px solid #22262f;
-    border-radius: 6px;
-    font-family: "JetBrains Mono", "Consolas", "DejaVu Sans Mono", monospace;
-    font-size: 12px;
+    background-color: {{SUNKEN_DEEP}};
+    border: 1px solid {{BORDER}};
+    border-radius: {{ROW_GAP}}px;
+    font-family: {{MONO_STACK}};
+    font-size: {{ROW_LABEL_PX}}px;
 }
 
 /* ---- Connection banner --------------------------------------------- */
 
 QWidget#ConnectionBanner {
     background-color: #2a1710;
-    border-bottom: 1px solid #ff6a00;
+    border-bottom: 1px solid {{ACCENT}};
 }
 
 QLabel#ConnectionBannerText {
@@ -170,24 +259,25 @@ QLabel#ConnectionBannerText {
 /* ---- Numeric / monospace readouts ----------------------------------- */
 
 QLabel[numeric="true"], .Numeric {
-    font-family: "JetBrains Mono", "Consolas", "DejaVu Sans Mono", monospace;
+    font-family: {{MONO_STACK}};
     color: #ffffff;
     font-weight: 600;
 }
 
-/* ---- Buttons --------------------------------------------------------- */
+/* ---- Buttons (a control keeps a real hit target: spec sec 2) --------- */
 
 QPushButton {
-    background-color: #1f232c;
+    background-color: {{RAIL_ITEM}};
     border: 1px solid #2c313c;
-    border-radius: 6px;
-    padding: 6px 14px;
-    color: #e6e8ec;
+    border-radius: {{ROW_GAP}}px;
+    padding: {{ROW_GAP}}px {{SPACE_3}}px;
+    min-height: {{HIT_MIN_PX}}px;
+    color: {{TEXT}};
 }
 
 QPushButton:hover {
     background-color: #262b35;
-    border-color: #ff6a00;
+    border-color: {{ACCENT}};
 }
 
 QPushButton:pressed {
@@ -196,13 +286,13 @@ QPushButton:pressed {
 
 QPushButton:disabled {
     color: #5c6270;
-    border-color: #22262f;
+    border-color: {{BORDER}};
 }
 
 QPushButton#AccentButton {
-    background-color: #ff6a00;
-    border-color: #ff6a00;
-    color: #12141a;
+    background-color: {{ACCENT}};
+    border-color: {{ACCENT}};
+    color: {{BG_RAIL}};
     font-weight: 700;
 }
 
@@ -214,30 +304,44 @@ QPushButton#AccentButton:pressed {
     background-color: #d95c00;
 }
 
+/* A destructive action is not a call to action: it reads as a text button
+   so "Reset to firmware" is never as prominent as "Apply" (spec sec 6). */
+QPushButton#TextButton {
+    background-color: transparent;
+    border: none;
+    color: {{TEXT_DIM}};
+    padding: {{ROW_GAP}}px {{SPACE_2}}px;
+}
+
+QPushButton#TextButton:hover {
+    color: {{ERR}};
+    text-decoration: underline;
+}
+
 /* ---- Sliders ----------------------------------------------------------- */
 
 QSlider::groove:horizontal {
-    height: 6px;
-    background: #22262f;
+    height: {{ROW_GAP}}px;
+    background: {{BORDER}};
     border-radius: 3px;
 }
 
 QSlider::sub-page:horizontal {
-    background: #ff6a00;
+    background: {{ACCENT}};
     border-radius: 3px;
 }
 
 QSlider::add-page:horizontal {
-    background: #22262f;
+    background: {{BORDER}};
     border-radius: 3px;
 }
 
 QSlider::handle:horizontal {
-    width: 16px;
-    margin: -6px 0;
+    width: {{SPACE_4}}px;
+    margin: -{{ROW_GAP}}px 0;
     background: #ffffff;
-    border: 2px solid #ff6a00;
-    border-radius: 8px;
+    border: 2px solid {{ACCENT}};
+    border-radius: {{SPACE_2}}px;
 }
 
 QSlider::handle:horizontal:disabled {
@@ -248,128 +352,129 @@ QSlider::handle:horizontal:disabled {
 /* ---- Tables ------------------------------------------------------------ */
 
 QTableWidget, QTableView {
-    background-color: #171a21;
+    background-color: {{BG_PANEL}};
     alternate-background-color: #1a1e26;
-    gridline-color: #22262f;
-    border: 1px solid #22262f;
-    border-radius: 6px;
+    gridline-color: {{BORDER}};
+    border: 1px solid {{BORDER}};
+    border-radius: {{ROW_GAP}}px;
     selection-background-color: #33261a;
     selection-color: #ffffff;
 }
 
 QHeaderView::section {
-    background-color: #1f232c;
-    color: #b7bcc7;
-    padding: 6px;
+    background-color: {{RAIL_ITEM}};
+    color: {{TEXT_DIM}};
+    padding: {{ROW_GAP}}px;
     border: none;
-    border-bottom: 1px solid #22262f;
+    border-bottom: 1px solid {{BORDER}};
     font-weight: 600;
 }
 
 /* ---- Tabs ---------------------------------------------------------------- */
 
 QTabWidget::pane {
-    border: 1px solid #22262f;
-    border-radius: 6px;
+    border: 1px solid {{BORDER}};
+    border-radius: {{ROW_GAP}}px;
     top: -1px;
 }
 
 QTabBar::tab {
-    background: #171a21;
-    color: #b7bcc7;
-    padding: 8px 16px;
-    border: 1px solid #22262f;
+    background: {{BG_PANEL}};
+    color: {{TEXT_DIM}};
+    padding: {{SPACE_2}}px {{SPACE_4}}px;
+    border: 1px solid {{BORDER}};
     border-bottom: none;
-    border-top-left-radius: 6px;
-    border-top-right-radius: 6px;
+    border-top-left-radius: {{ROW_GAP}}px;
+    border-top-right-radius: {{ROW_GAP}}px;
 }
 
 QTabBar::tab:selected {
-    background: #1f232c;
+    background: {{RAIL_ITEM}};
     color: #ffffff;
-    border-bottom: 2px solid #ff6a00;
+    border-bottom: 2px solid {{ACCENT}};
 }
 
 /* ---- Combo boxes / line edits ------------------------------------------- */
 
 QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox {
-    background-color: #171a21;
+    background-color: {{BG_PANEL}};
     border: 1px solid #2c313c;
-    border-radius: 6px;
-    padding: 4px 8px;
-    color: #e6e8ec;
+    border-radius: {{ROW_GAP}}px;
+    padding: {{SPACE_1}}px {{SPACE_2}}px;
+    min-height: {{SPACE_5}}px;
+    color: {{TEXT}};
 }
 
 QComboBox:hover, QLineEdit:hover {
-    border-color: #ff6a00;
+    border-color: {{ACCENT}};
 }
 
 QComboBox QAbstractItemView {
-    background-color: #171a21;
+    background-color: {{BG_PANEL}};
     border: 1px solid #2c313c;
     selection-background-color: #33261a;
-    color: #e6e8ec;
+    color: {{TEXT}};
 }
 
 /* ---- Status bar ------------------------------------------------------------ */
 
 QStatusBar {
-    background-color: #12141a;
-    border-top: 1px solid #22262f;
-    color: #b7bcc7;
+    background-color: {{BG_RAIL}};
+    border-top: 1px solid {{BORDER}};
+    color: {{TEXT_DIM}};
 }
 
 QStatusBar QLabel {
-    padding: 0 8px;
+    padding: 0 {{SPACE_2}}px;
 }
 
 /* ---- Checkboxes / toggle-style locks ---------------------------------------- */
 
 QCheckBox {
-    spacing: 8px;
+    spacing: {{SPACE_2}}px;
 }
 
 QCheckBox::indicator {
-    width: 16px;
-    height: 16px;
+    width: {{SPACE_4}}px;
+    height: {{SPACE_4}}px;
     border-radius: 3px;
     border: 1px solid #2c313c;
-    background: #171a21;
+    background: {{BG_PANEL}};
 }
 
 QCheckBox::indicator:checked {
-    background: #ff6a00;
-    border-color: #ff6a00;
+    background: {{ACCENT}};
+    border-color: {{ACCENT}};
 }
 
 /* ---- Scrollbars ------------------------------------------------------------- */
 
 QScrollBar:vertical {
-    background: #12141a;
+    background: {{BG_RAIL}};
     width: 10px;
 }
 
 QScrollBar::handle:vertical {
     background: #2c313c;
     border-radius: 5px;
-    min-height: 24px;
+    min-height: {{SPACE_5}}px;
 }
 
 QScrollBar::handle:vertical:hover {
-    background: #ff6a00;
+    background: {{ACCENT}};
 }
 
 QScrollBar:horizontal {
-    background: #12141a;
+    background: {{BG_RAIL}};
     height: 10px;
 }
 
 QScrollBar::handle:horizontal {
     background: #2c313c;
     border-radius: 5px;
-    min-width: 24px;
+    min-width: {{SPACE_5}}px;
 }
 
 QScrollBar::handle:horizontal:hover {
-    background: #ff6a00;
+    background: {{ACCENT}};
 }

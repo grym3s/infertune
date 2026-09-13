@@ -43,6 +43,7 @@ from ...binner import (
     DEFAULT_STEP_MV,
 )
 from ...workload import NullThroughput, build_throughput_source
+from ..primitives import stamp_hhmm
 
 log = logging.getLogger("client.ui.binner_page")
 
@@ -308,10 +309,40 @@ class BinnerPage(QWidget):
             return
         profile = self._last_profile
 
-        def _on_result(_saved: dict) -> None:
-            self.status_label.setText(f"Saved profile {profile.name!r}.")
+        def _on_result(saved: dict) -> None:
+            # The daemon read the profile back after storing it, so this line
+            # names what the daemon holds rather than what was sent. It used
+            # to be a bare "Saved profile X." with no read-back, which is the
+            # one place the redesign singled out (spec sec 4.4): a save the
+            # daemon did not confirm must not read like one it did.
+            self.status_label.setText(self._saved_line(saved))
 
         def _on_error(message: str) -> None:
+            # The raw reason, unwrapped, so a bug report is possible.
+            self.status_label.setText(f"Save failed: {message}")
             QMessageBox.warning(self, "Save profile failed", message)
 
         self._bridge.call(METHOD_SAVE_PROFILE, {"profile": profile.to_dict()}, _on_result, _on_error)
+
+    @staticmethod
+    def _saved_line(saved: dict) -> str:
+        """The acknowledgement for a saved profile, carrying its read-back.
+
+        The values named are the ones the daemon reports it stored, and the
+        time is the profile's own `created` stamp, so the line says when the
+        measurement behind the profile was taken rather than when the button
+        was pressed.
+        """
+        name = saved.get("name", "?")
+        values: list[str] = []
+        offset = saved.get("voltage_offset_mv")
+        if offset is not None:
+            values.append(f"{int(offset):+d} mV")
+        cap = saved.get("power_cap_w")
+        if cap is not None:
+            values.append(f"{cap:g} W")
+        summary = " / ".join(values) if values else "no tuned values"
+        when = stamp_hhmm(saved.get("created"))
+        if when is None:
+            return f"Saved profile {name!r}. Read back: {summary} (saved time not reported)."
+        return f"Saved profile {name!r}. Read back: {summary} at {when}."

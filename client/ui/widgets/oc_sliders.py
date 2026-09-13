@@ -1,13 +1,21 @@
 """OcSliders: voltage offset / power cap / clock offset controls bounded by
 the driver's `Limits`, gated by a safety-lock toggle for voltage/clock, a
-confirm dialog when a requested value leaves the "safe band", Apply (calls
+confirm dialog when a requested value leaves the safe band, Apply (calls
 `set_*`, shows the read-back `GpuState`), Revert (restores the last known
-read-back), and `GpuAsleep` handling with a "wake and apply" retry
+read-back), and `GpuAsleep` handling with a wake-and-apply retry
 (docs/PROTOCOL.md error 1005; docs/SAFETY.md S2).
 
 No value the user sees is invented: sliders start disabled until real
 `Limits`/`GpuState` arrive from the daemon, and every readout after Apply
 is the daemon's read-back, never the requested value.
+
+Each control also carries the sec 4 verification treatment
+(docs/UI-REDESIGN-SPEC-2026-09-09.md): fresh with the read-back time, stale
+with its age, failed with the raw reason, disconnected while there is no
+daemon, and applying while a request is out. There is deliberately no state
+meaning "we think this is applied", and the acknowledgement line under the
+buttons says what the device reported rather than what was asked, so a
+disagreement is visible instead of hidden.
 """
 
 from __future__ import annotations
@@ -28,7 +36,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from shared.protocol import GpuState, Limits
+from shared.protocol import GpuState, Limits, RUNTIME_PM_SUSPENDED
+
+from .. import tokens
+from ..primitives import Verification, acknowledgement_line, repolish
 
 #: Fraction of a control's full magnitude (measured from the "safe" zero
 #: point) beyond which Apply asks for confirmation. Voltage/clock offsets
@@ -71,22 +82,44 @@ class _ControlRow(QGroupBox):
         self.max_value = 0.0
         self.last_applied_value: float | None = None
         self.supported = True
+        #: The row's current sec 4 state. Starts unverified rather than
+        #: fresh: nothing has been read back for this control yet.
+        self.verification = Verification.unverified()
 
         layout = QVBoxLayout(self)
         self.slider = QSlider(Qt.Horizontal)
         self.value_label = QLabel("--")
         self.value_label.setProperty("numeric", "true")
         self.readback_label = QLabel("read-back: --")
-        self.readback_label.setStyleSheet("color: #b7bcc7;")
+        #: The read-back line is a labile colour: an error must never share
+        #: the primary action's colour (spec sec 2).
+        self.readback_label.setStyleSheet(f"color: {tokens.TEXT_DIM};")
         self.error_label = QLabel("")
-        self.error_label.setStyleSheet("color: #ff6a00;")
+        self.error_label.setStyleSheet(f"color: {tokens.ERR};")
         self.error_label.setWordWrap(True)
+
+        #: The verification sentence for this control: fresh with its time,
+        #: stale with its age, failed with the reason, disconnected, or
+        #: applying. Never colour alone: this label always carries a word.
+        self.verify_label = QLabel(self.verification.text)
+        self.verify_label.setObjectName("VerificationLine")
+        self.verify_label.setWordWrap(True)
+
+        #: The sec 4.3 acknowledgement, inline under the buttons that
+        #: produced it and persistent until the next apply on this control.
+        #: Not a toast and not the status bar: an acknowledgement that
+        #: auto-dismisses cannot be re-read.
+        self.ack_label = QLabel("")
+        self.ack_label.setObjectName("VerificationLine")
+        self.ack_label.setWordWrap(True)
+        self.ack_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
 
         row = QHBoxLayout()
         row.addWidget(self.slider, 1)
         row.addWidget(self.value_label)
         layout.addLayout(row)
         layout.addWidget(self.readback_label)
+        layout.addWidget(self.verify_label)
         layout.addWidget(self.error_label)
 
         buttons = QHBoxLayout()
@@ -98,9 +131,36 @@ class _ControlRow(QGroupBox):
         buttons.addWidget(self.apply_button)
         buttons.addWidget(self.revert_button)
         buttons.addWidget(self.wake_button)
+        buttons.addStretch(1)
         layout.addLayout(buttons)
+        layout.addWidget(self.ack_label)
 
         self.slider.valueChanged.connect(self._on_slider_changed)
+
+    # -- verification state (spec sec 4) ------------------------------------
+
+    def set_verification(self, verification: Verification) -> None:
+        """Render this control's sec 4 state."""
+        self.verification = verification
+        self.verify_label.setText(verification.text)
+        self.verify_label.setProperty("state", verification.state.value)
+        repolish(self.verify_label)
+
+    def set_acknowledgement(self, text: str) -> None:
+        """Render the acknowledgement line, in the state's own colour/word."""
+        self.ack_label.setText(text)
+        self.ack_label.setProperty("state", self.verification.state.value)
+        repolish(self.ack_label)
+
+    def acknowledgement_for(self, value: float | None) -> str:
+        """The acknowledgement sentence for a read-back of `value`."""
+        if value is None:
+            rendered = tokens.UNKNOWN_TEXT
+        else:
+            rendered = f"{value:g} {self.spec.unit}"
+        return acknowledgement_line(
+            self.spec.title.lower(), rendered, self.verification.stamp, self.verification
+        )
 
     def _on_slider_changed(self, raw: int) -> None:
         self.value_label.setText(f"{raw} {self.spec.unit}")
@@ -220,6 +280,7 @@ class OcSliders(QWidget):
     def _on_error_generic(self, message: str) -> None:
         for row in self.rows.values():
             row.set_error(message)
+            row.set_verification(Verification.failed(message))
 
     def _on_limits(self, limits_dict: dict) -> None:
         self._limits = Limits.from_dict(limits_dict)
@@ -228,6 +289,16 @@ class OcSliders(QWidget):
     def _on_state_result(self, state_dict: dict) -> None:
         self._pending_state = GpuState.from_dict(state_dict)
         self._maybe_configure()
+
+    @staticmethod
+    def _verification_for(state: GpuState) -> Verification:
+        """The sec 4 state of a daemon read-back: fresh, or stale with its
+        age, or asleep for a suspended card (which is its own state, not a
+        degraded one)."""
+        return Verification.from_stamp(
+            state.verified_at,
+            asleep=state.runtime_pm.status == RUNTIME_PM_SUSPENDED,
+        )
 
     def _maybe_configure(self) -> None:
         if self._limits is None or getattr(self, "_pending_state", None) is None:
@@ -242,6 +313,11 @@ class OcSliders(QWidget):
             state.clock_offset_mhz if clock_supported else None,
             clock_supported,
         )
+        # Every row now states when its value was read back, so a stale
+        # read-back cannot pass for a current one.
+        verification = self._verification_for(state)
+        for row in self.rows.values():
+            row.set_verification(verification)
         self._on_lock_toggled(self.lock_checkbox.isChecked())
 
     @Slot(object)
@@ -251,10 +327,27 @@ class OcSliders(QWidget):
         watchdog) changes the GPU."""
         if self._gpu is not None and state.gpu != self._gpu:
             return
+        verification = self._verification_for(state)
         self.rows["power_cap_w"].set_readback(state.power_cap_w)
         self.rows["voltage_offset_mv"].set_readback(state.voltage_offset_mv)
         if state.clock_offset_mhz is not None:
             self.rows["clock_offset_mhz"].set_readback(state.clock_offset_mhz)
+        for row in self.rows.values():
+            row.set_verification(verification)
+            # A receipt that is already on screen is re-composed from the
+            # newest read-back, so its value and its time never disagree
+            # with the row above them.
+            if row.ack_label.text():
+                row.set_acknowledgement(row.acknowledgement_for(row.last_applied_value))
+
+    @Slot(str)
+    def set_disconnected(self, _reason: str = "") -> None:
+        """Slot for `IpcBridge.disconnected`: with no daemon nothing can be
+        read back, so every control says so instead of showing its last value
+        as if it were current."""
+        for row in self.rows.values():
+            row.set_verification(Verification.disconnected())
+            row.set_acknowledgement("")
 
     # -- apply -----------------------------------------------------------
 
@@ -275,16 +368,30 @@ class OcSliders(QWidget):
         if wake:
             params["wake"] = True
 
+        #: The request is out and nothing has come back yet: the sec 4 pending
+        #: state. A value the daemon has not confirmed is never rendered as
+        #: current, so the row says "applying" with what was asked for.
+        row.set_verification(Verification.pending(f"{value} {spec.unit}"))
+
         def on_result(state_dict: dict) -> None:
             state = GpuState.from_dict(state_dict)
             self.on_state(state)
+            # The receipt is composed from the daemon's read-back, never from
+            # the requested value: if 220 W was asked for and the device
+            # reports 210 W, this line says 210 W, and the disagreement is
+            # visible instead of hidden.
+            row.set_acknowledgement(row.acknowledgement_for(row.last_applied_value))
 
         def on_error(message: str) -> None:
             if "[1005]" in message:
-                row.set_error("GPU is asleep (runtime-suspended); wake it to apply this change.")
+                reason = "GPU is asleep (runtime-suspended); wake it to apply this change."
                 row.wake_button.setVisible(True)
             else:
-                row.set_error(message)
+                reason = message
+            row.set_error(reason)
+            # The raw reason, unwrapped, as the failed state (spec sec 4.3).
+            row.set_verification(Verification.failed(reason))
+            row.set_acknowledgement(row.acknowledgement_for(row.last_applied_value))
 
         self._bridge.call(spec.method, params, on_result, on_error)
 

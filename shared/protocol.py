@@ -11,6 +11,7 @@ See docs/PROTOCOL.md for the frozen wire contract this module implements.
 from __future__ import annotations
 
 import dataclasses
+import datetime
 import json
 import os
 import platform as _platform
@@ -555,6 +556,19 @@ class RuntimePmState:
         return cls(status=d["status"], control=d["control"])
 
 
+def verification_stamp(moment: float) -> str:
+    """An ISO 8601 local-time stamp for a device read-back.
+
+    This is the format every `verified_at` on the wire carries. It is written
+    by whoever read the value back from the device (the driver), never by the
+    view: a view that minted its own "now" would be reporting the time it
+    rendered rather than the time the device was read, and the two are not
+    the same value. Seconds resolution, so an age can be computed exactly; the
+    UI renders the `HH:MM` part for display.
+    """
+    return datetime.datetime.fromtimestamp(moment).isoformat(timespec="seconds")
+
+
 @dataclasses.dataclass
 class GpuState:
     gpu: str
@@ -569,6 +583,18 @@ class GpuState:
     runtime_pm: RuntimePmState
     stock: bool
     ts: float
+    #: When the daemon last read these tunables back from the device, as an
+    #: ISO 8601 local-time string (see `verification_stamp`), or `None` when
+    #: it has not read them (an asleep card with nothing cached, or a daemon
+    #: that predates this field). Mirrors `ApplyResult.timestamp`: the same
+    #: `str | None` shape, so the pattern is not new to the wire.
+    #:
+    #: Without it a view cannot tell a fresh read-back from a stale one, and
+    #: every staleness rule is undeliverable (spec sec 4.1). Defaulted so
+    #: every existing construction site and every message that omits it still
+    #: parses: an absent stamp means "not reported", and the view then shows
+    #: the value as unverified rather than as current.
+    verified_at: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -581,6 +607,7 @@ class GpuState:
             "runtime_pm": self.runtime_pm.to_dict(),
             "stock": self.stock,
             "ts": self.ts,
+            "verified_at": self.verified_at,
         }
 
     @classmethod
@@ -600,6 +627,7 @@ class GpuState:
             runtime_pm=RuntimePmState.from_dict(d["runtime_pm"]),
             stock=d["stock"],
             ts=d["ts"],
+            verified_at=d.get("verified_at"),
         )
 
 

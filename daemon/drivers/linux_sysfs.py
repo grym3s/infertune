@@ -124,6 +124,7 @@ from shared.protocol import (
     TelemetrySample,
     TempLimits,
     TempSample,
+    verification_stamp,
 )
 
 if TYPE_CHECKING:
@@ -228,6 +229,13 @@ class _GpuHandle:
     last_clock_offset_mhz: int | None = None
     last_fan: FanState = field(default_factory=lambda: FanState(mode="auto", pwm_pct=None, curve=None))
     last_stock: bool = True
+    #: When this handle's tunables were last read back from the device, as an
+    #: ISO 8601 local-time stamp (`shared.protocol.verification_stamp`). None
+    #: until the first awake read. The suspended branch of `get_state` reports
+    #: this rather than minting a fresh time, because while the card is
+    #: suspended nothing was read: reporting "now" there would claim a
+    #: verification that did not happen.
+    last_verified_at: str | None = None
 
     # -- gpu_od/fan_ctrl/fan_curve (RDNA3/4 OD fan-curve interface) --
     #: Set only when `gpu_od/fan_ctrl/fan_curve` exists on this device; when
@@ -1103,6 +1111,11 @@ class LinuxSysfsDriver(BaseDriver):
                 runtime_pm=pm_state,
                 stock=stock,
                 ts=time.time(),
+                #: Nothing was read on this path: the card is suspended and
+                #: these are the last-known values. The stamp is the moment
+                #: they were actually read back, which may be None, so a view
+                #: shows them as stale or unverified instead of current.
+                verified_at=handle.last_verified_at,
             )
 
         power_cap_w = handle.last_power_cap_w
@@ -1132,6 +1145,12 @@ class LinuxSysfsDriver(BaseDriver):
         handle.last_clock_offset_mhz = clock_offset_mhz
         handle.last_fan = fan
         handle.last_stock = stock
+        #: The tunables above were just read from hwmon/pp_od_clk_voltage, so
+        #: this is the moment they were verified. Recorded on the handle so
+        #: the suspended branch can report it verbatim rather than minting a
+        #: time for a read that did not happen.
+        verified_at = verification_stamp(time.time())
+        handle.last_verified_at = verified_at
 
         return GpuState(
             gpu=gpu,
@@ -1143,6 +1162,7 @@ class LinuxSysfsDriver(BaseDriver):
             runtime_pm=pm_state,
             stock=stock,
             ts=time.time(),
+            verified_at=verified_at,
         )
 
     def _read_fan_state(self, handle: _GpuHandle) -> FanState:

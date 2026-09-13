@@ -82,8 +82,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from client.ui import tokens
+from client.ui.primitives import Verification
 from client.ui.widgets.strip_chart_math import build_interp_grid, build_raw_gapped, ema_update
-from shared.protocol import GpuInfo, GpuState, TelemetrySample, WATCHDOG_EVENT_WOKE
+from shared.protocol import (
+    GpuInfo,
+    GpuState,
+    RUNTIME_PM_SUSPENDED,
+    TelemetrySample,
+    WATCHDOG_EVENT_WOKE,
+)
 
 log = logging.getLogger("client.ui.dashboard")
 
@@ -149,6 +157,23 @@ UNKNOWN_ADDRESS = "address not reported yet"
 #: Runtime PM panel defaults, used until the daemon reports the state.
 NO_WAKE_REPORTED = "no wake reported yet"
 NO_SAMPLES_YET = "no samples yet"
+
+#: The suspended share: the fraction of the card's time it has been able to
+#: spend asleep. Measured by the Sleep card on an explicit Refresh and
+#: forwarded here, never read by this page (spec sec 5).
+NO_ASLEEP_SHARE_YET = "not measured yet"
+
+#: The card that owns the daemon's read-back of the tuned values. Its line
+#: states when those values were verified, so a stale read-back cannot pass
+#: for a current one (spec sec 4).
+NO_READBACK_YET = "no read-back reported yet"
+
+#: How the compact metric cards reflow with the available width (spec sec 5):
+#: three columns at or above this many px, two below it, one below
+#: `CARD_COLUMNS_ONE`. The thresholds are on the page's own width, since the
+#: page is what the cards have to fit in.
+CARD_COLUMNS_WIDE = 1100
+CARD_COLUMNS_ONE = 760
 
 #: Status pill states (matched by the [state="..."] rules in styles.qss).
 PILL_UNKNOWN = "unknown"
@@ -239,10 +264,14 @@ _CARD_SPECS = (
 #: than in a telemetry sample.
 _STATE_ROW_UNITS = {"power_cap_w": "W", "voltage_offset_mv": "mV"}
 
-#: Runtime PM panel rows: key -> label.
+#: Runtime PM panel rows: key -> label. `readback` is the verification line
+#: for the daemon's read-back of the tuned values, and `asleep_share` is the
+#: measured fraction of time the card spent suspended.
 _PM_ROWS = (
     ("telemetry", "telemetry"),
     ("daemon_state", "daemon state"),
+    ("readback", "read-back"),
+    ("asleep_share", "asleep share"),
     ("latest_wake", "latest wake"),
 )
 
@@ -359,7 +388,11 @@ class MetricValue(QWidget):
             layout = QVBoxLayout(self)
             layout.setContentsMargins(0, 0, 0, 0)
             layout.setSpacing(3)
-            self._value_label.setStyleSheet("font-size: 24px; font-weight: 700;")
+            #: The one size change that does most of the work the redesign
+            #: asked for: a hero number is 34 px, up from 24 (spec sec 2).
+            self._value_label.setStyleSheet(
+                f"font-size: {tokens.NUM_HERO_PX}px; font-weight: 700;"
+            )
             layout.addWidget(self._value_label)
             bar = QProgressBar()
             bar.setRange(0, 1000)
@@ -374,7 +407,7 @@ class MetricValue(QWidget):
             layout.setSpacing(6)
             self._title_label = QLabel(title)
             self._title_label.setObjectName("RowLabel")
-            self._value_label.setStyleSheet("font-size: 13px;")
+            self._value_label.setStyleSheet(f"font-size: {tokens.NUM_ROW_PX}px;")
             layout.addWidget(self._title_label)
             layout.addStretch(1)
             layout.addWidget(self._value_label)
@@ -479,6 +512,13 @@ class DeviceHeader(QFrame):
         layout.addLayout(name_box)
         layout.addStretch(1)
 
+        #: The daemon's version, so the header (the most permanent slot on
+        #: screen) carries it instead of only the status bar's developer line.
+        self.version_label = QLabel("")
+        self.version_label.setObjectName("DeviceAddress")
+        self.version_label.setVisible(False)
+        layout.addWidget(self.version_label)
+
         self.daemon_pill = QLabel()
         self.daemon_pill.setObjectName("StatusPill")
         self.power_pill = QLabel()
@@ -486,9 +526,23 @@ class DeviceHeader(QFrame):
         layout.addWidget(self.daemon_pill)
         layout.addWidget(self.power_pill)
 
+        #: Every label in the header wraps. That is what lets the header shrink
+        #: with the window: a label with word wrap has a minimum width of its
+        #: longest word, so a narrow window makes the name and the pills take a
+        #: second line instead of being squeezed off the right edge. A status
+        #: pill cut in half is a status pill that is not there.
+        for wrapping in (self.name_label, self.address_label, self.version_label, self.daemon_pill, self.power_pill):
+            wrapping.setWordWrap(True)
+
         self.set_device(None, None)
         _set_pill(self.daemon_pill, f"daemon: {PILL_UNKNOWN}", PILL_UNKNOWN, "the daemon has not reported its state yet")
         _set_pill(self.power_pill, f"power: {PILL_UNKNOWN}", PILL_UNKNOWN, "no telemetry has arrived yet")
+
+    def set_version(self, text: str) -> None:
+        """The daemon's version, in the header rather than only in the status
+        bar's developer line (spec sec 5)."""
+        self.version_label.setText(text or "")
+        self.version_label.setVisible(bool(text))
 
     def set_device(self, name: str | None, address: str | None) -> None:
         """Show the device identity, or the honest unknown when the daemon
@@ -572,6 +626,17 @@ class TelemetryHud(QWidget):
         self._wake_lines: deque[str] = deque(maxlen=WAKE_HISTORY_MAX)
         self._journal_count = 0
 
+        #: Connection outcome, for the sec 4 disconnected state. None until
+        #: the window reports one, which is the honest initial answer.
+        self._connected: bool | None = None
+        #: The suspended share the Sleep card measured and forwarded, or None
+        #: when it has not measured one. This page never measures it: reading
+        #: the card's power state is what wakes it.
+        self._asleep_share: float | None = None
+        #: The verification record behind the read-back row, so a caller can
+        #: assert the state rather than parse the sentence.
+        self._readback = Verification.unverified()
+
         outer = QVBoxLayout(self)
         outer.setContentsMargins(8, 8, 8, 8)
         outer.setSpacing(6)
@@ -584,7 +649,13 @@ class TelemetryHud(QWidget):
         self.scroll_area.setObjectName("DashboardScroll")
         self.scroll_area.setWidgetResizable(True)
         self.scroll_area.setFrameShape(QFrame.Shape.NoFrame)
-        self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        #: The cards, the header and the trace controls all reflow with the
+        #: width (see `_reflow`), so this bar is a backstop rather than the
+        #: mechanism: if a page ever ends up a few pixels wider than its
+        #: viewport, the content stays reachable instead of being silently
+        #: clipped, because a window that hides its own content
+        #: misrepresents the card's state.
+        self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         outer.addWidget(self.scroll_area, 1)
 
         #: The scrollable page itself, holding every card in order.
@@ -602,11 +673,18 @@ class TelemetryHud(QWidget):
         body.addWidget(self.header, 0)
 
         # -- compact metric cards ------------------------------------------
+        #: A grid rather than a row, because the cards reflow with the width
+        #: (spec sec 5): three columns at >= `CARD_COLUMNS_WIDE` px, two below
+        #: that, one below `CARD_COLUMNS_ONE`. A row of cards that cannot wrap
+        #: is a row that gets clipped in a narrow window, which is the same
+        #: failure class as a chart drawn on a fabricated axis. Cards never
+        #: shrink their type; the grid moves them instead.
         self.gauges: dict[str, MetricValue] = {}
         self.cards: dict[str, MetricCard] = {}
-        card_row = QHBoxLayout()
-        card_row.setContentsMargins(0, 0, 0, 0)
-        card_row.setSpacing(6)
+        self._card_grid = QGridLayout()
+        self._card_grid.setContentsMargins(0, 0, 0, 0)
+        self._card_grid.setSpacing(6)
+        self._card_order: list[str] = []
         for title, primary_key, rows in _CARD_SPECS:
             _p_title, primary_unit, lo, hi = _GAUGE_SPECS[primary_key]
             row_specs = []
@@ -615,10 +693,12 @@ class TelemetryHud(QWidget):
                 row_specs.append((key, label, unit))
             card = MetricCard(title, primary_key, primary_unit, (lo, hi), tuple(row_specs))
             self.cards[title] = card
+            self._card_order.append(title)
             for key, value in card.values.items():
                 self.gauges[key] = value
-            card_row.addWidget(card, 1)
-        body.addLayout(card_row, 0)
+        self._card_columns = 0
+        self._reflow_cards()
+        body.addLayout(self._card_grid, 0)
 
         # -- live trace panel ----------------------------------------------
         trace_panel = QFrame()
@@ -634,6 +714,11 @@ class TelemetryHud(QWidget):
         trace_title.setObjectName("CardTitle")
         self._trace_header_label = QLabel("no samples yet")
         self._trace_header_label.setObjectName("TraceHint")
+        #: Wraps, like the device header's labels: in a narrow window this
+        #: sentence is the longest thing in the row, and a wrapping label has a
+        #: minimum width of its longest word, so the row fits by taking a
+        #: second line rather than by clipping the window selector beside it.
+        self._trace_header_label.setWordWrap(True)
         trace_header.addWidget(trace_title)
         trace_header.addWidget(self._trace_header_label, 1)
 
@@ -739,6 +824,8 @@ class TelemetryHud(QWidget):
 
         self._render_power_pill()
         self._update_trace_header()
+        self._render_readback()
+        self._render_asleep_share()
 
         self._render_interval_ms = max(1, round(1000.0 / render_fps))
         self._render_timer = QTimer(self)
@@ -746,6 +833,40 @@ class TelemetryHud(QWidget):
         self._render_timer.timeout.connect(self._on_render_tick)
 
     # -- construction helpers ---------------------------------------------
+
+    def _card_columns_for_width(self, width: int) -> int:
+        """The column count the card grid should use at `width` px."""
+        if width >= CARD_COLUMNS_WIDE:
+            return 3
+        if width >= CARD_COLUMNS_ONE:
+            return 2
+        return 1
+
+    def _reflow_cards(self) -> None:
+        """Re-place the metric cards for the current width.
+
+        Only the cards need this: their arrangement genuinely changes with the
+        width, and the header and the trace header handle a narrow window by
+        wrapping their own labels instead. Idempotent, so a resize storm does
+        not churn the grid. Re-reading the window width is not a device read
+        and starts no timer.
+        """
+        columns = self._card_columns_for_width(self.width())
+        if columns == self._card_columns:
+            return
+        self._card_columns = columns
+        for index, title in enumerate(self._card_order):
+            card = self.cards[title]
+            self._card_grid.removeWidget(card)
+            self._card_grid.addWidget(card, index // columns, index % columns)
+        for column in range(max(3, columns)):
+            self._card_grid.setColumnStretch(column, 1 if column < columns else 0)
+        for row in range(len(self._card_order)):
+            self._card_grid.setRowStretch(row, 0)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt's spelling
+        super().resizeEvent(event)
+        self._reflow_cards()
 
     def _build_pm_panel(self) -> QFrame:
         """The Runtime PM card: the daemon's own account of the card's power
@@ -775,16 +896,26 @@ class TelemetryHud(QWidget):
         grid.setVerticalSpacing(2)
         grid.setColumnStretch(1, 1)
         self._pm_rows: dict[str, QLabel] = {}
+        initials = {
+            "telemetry": NO_SAMPLES_YET,
+            "daemon_state": UNKNOWN_TEXT,
+            "readback": NO_READBACK_YET,
+            "asleep_share": NO_ASLEEP_SHARE_YET,
+            "latest_wake": NO_WAKE_REPORTED,
+        }
         for row, (key, label) in enumerate(_PM_ROWS):
             row_label = QLabel(label)
             row_label.setObjectName("RowLabel")
-            initial = NO_SAMPLES_YET if key == "telemetry" else (
-                NO_WAKE_REPORTED if key == "latest_wake" else UNKNOWN_TEXT
-            )
+            initial = initials[key]
             value_label = QLabel(initial)
             value_label.setProperty("numeric", "true")
             value_label.setWordWrap(True)
             value_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            if key == "readback":
+                # The verification line is the one row whose whole job is to
+                # state how fresh the read-back is, so it carries the sec 4
+                # treatment rather than the plain numeric one.
+                value_label.setObjectName("VerificationLine")
             grid.addWidget(row_label, row, 0)
             grid.addWidget(value_label, row, 1)
             self._pm_rows[key] = value_label
@@ -870,6 +1001,11 @@ class TelemetryHud(QWidget):
         self._render_power_pill()
         self._update_trace_header()
         self._set_no_data_visible(True)
+        # A different card has not been read back here, and any share the
+        # previous card measured does not describe this one.
+        self._asleep_share = None
+        self._render_readback()
+        self._render_asleep_share()
 
     def set_gpu_info(self, info: GpuInfo | None) -> None:
         """The device identity for the header strip, from `list_gpus`."""
@@ -891,6 +1027,33 @@ class TelemetryHud(QWidget):
         the daemon has not said, and the pill then claims nothing."""
         self._power_hold = holding
         self._render_power_pill()
+
+    def set_daemon_version(self, text: str) -> None:
+        """The daemon's version, for the device header (spec sec 5)."""
+        self.header.set_version(text)
+
+    def set_connected(self, connected: bool) -> None:
+        """Record the connection outcome. While disconnected every value on
+        this page is in the sec 4 disconnected state: nothing can have been
+        read back, so nothing may look current."""
+        self._connected = connected
+        self._render_readback()
+
+    def set_disconnected(self, _reason: str = "") -> None:
+        """Slot for `IpcBridge.disconnected`."""
+        self._connected = False
+        self._render_readback()
+
+    def set_asleep_share(self, fraction: float | None) -> None:
+        """Render the suspended share the Sleep card measured (0..1), or the
+        placeholder when it has not measured one.
+
+        This page never measures it. Reading the card's power state is what
+        wakes it, so the one number the product leads with travels here from
+        the single place that read it, on an explicit user action.
+        """
+        self._asleep_share = None if fraction is None else float(fraction)
+        self._render_asleep_share()
 
     @property
     def sample_count(self) -> int:
@@ -987,6 +1150,26 @@ class TelemetryHud(QWidget):
 
     def header_address_text(self) -> str:
         return self.header.address_label.text()
+
+    def header_version_text(self) -> str:
+        """The daemon version the header is showing ("" until it reports)."""
+        return self.header.version_label.text()
+
+    def readback_text(self) -> str:
+        """The verification sentence for the daemon's read-back (sec 4)."""
+        return self._pm_rows["readback"].text()
+
+    def readback_state(self) -> str:
+        """The sec 4 state behind that sentence, as its own word."""
+        return self._readback.state.value
+
+    def readback_verification(self) -> Verification:
+        """The whole verification record, for callers that want the age."""
+        return self._readback
+
+    def asleep_share_text(self) -> str:
+        """The suspended share row as rendered."""
+        return self._pm_rows["asleep_share"].text()
 
     def trace_header_text(self) -> str:
         """The live trace card's plain-words statement of the sampling
@@ -1096,6 +1279,9 @@ class TelemetryHud(QWidget):
         self.gauges["power_cap_w"].set_value(cap)
         self.gauges["voltage_offset_mv"].set_value(offset)
         self._pm_rows["daemon_state"].setText(self._tuned_text())
+        # The read-back now carries a verification state and a time, so a
+        # stale reading cannot pass for a current one (spec sec 4).
+        self._render_readback()
         # The offset is what a wake line names, so re-render the wake report
         # once the daemon's state has caught up with it.
         self._render_wake_history()
@@ -1126,6 +1312,45 @@ class TelemetryHud(QWidget):
         self.journal_toggle.setText(self._journal_label_text())
 
     # -- rendering helpers -------------------------------------------------
+
+    def _render_readback(self) -> None:
+        """Render the sec 4 state of the daemon's read-back.
+
+        Driven only by what the daemon last sent plus this process's own clock:
+        no timer here reads anything, and the render loop calling this only
+        recomputes an age from a stamp it was already given. A read-back with
+        no stamp is shown as unverified rather than as current, which is the
+        honest degradation the spec asks for.
+        """
+        if self._connected is False:
+            verification = Verification.disconnected()
+        elif self._state is None:
+            verification = Verification.unverified()
+        else:
+            verification = Verification.from_stamp(
+                self._state.verified_at,
+                asleep=self._state.runtime_pm.status == RUNTIME_PM_SUSPENDED,
+            )
+        self._readback = verification
+        label = self._pm_rows["readback"]
+        # Only touch the widget when the sentence actually changed: this runs
+        # from the ~30 fps render loop, and a repolish every frame would be
+        # work for nothing.
+        if label.text() != verification.text or label.property("state") != verification.state.value:
+            label.setText(verification.text)
+            label.setProperty("state", verification.state.value)
+            _repolish(label)
+
+    def _render_asleep_share(self) -> None:
+        """Render the suspended share the Sleep card measured, or the
+        placeholder. Never a guess, never a measured-zero standing in for
+        "not measured"."""
+        label = self._pm_rows["asleep_share"]
+        if self._asleep_share is None:
+            label.setText(NO_ASLEEP_SHARE_YET)
+            return
+        pct = max(0.0, min(1.0, self._asleep_share)) * 100.0
+        label.setText(f"{pct:.0f} % of the card's time spent asleep")
 
     def _render_power_pill(self) -> None:
         """Render the power-state pill, and claim nothing it was not told."""
@@ -1309,6 +1534,10 @@ class TelemetryHud(QWidget):
         self._render_once()
 
     def _render_once(self) -> None:
+        # Recomputed from a stamp the daemon already sent plus this process's
+        # own clock: a read-back's age grows on screen without anything being
+        # read again, which is the whole reason the stamp is on the wire.
+        self._render_readback()
         if self._last_sample_ts is None:
             return
         self._set_no_data_visible(False)

@@ -1,6 +1,16 @@
 """Fan curve editor widget: a pyqtgraph canvas with draggable curve nodes,
 a mode selector (auto/manual/curve), and Apply/Revert/Reset controls.
 
+The layout inverts the old one (docs/UI-REDESIGN-SPEC-2026-09-09.md sec 6):
+state first, curve second, chart chrome last. It used to spend about
+three-quarters of its area on a fan-curve chart with ten labelled Y
+gridlines, eleven X gridlines and axis titles, for a curve with five control
+points, while the actual speed the fan was turning appeared nowhere. Now the
+page opens with the measured state (pwm %, rpm, junction temperature, each
+with its own read-back verification), then the curve with its chrome cut
+hard, then a left-aligned apply row sized to its content, with `Reset to
+firmware` as a text button rather than a peer of `Apply`.
+
 Follows docs/ARCHITECTURE.md "Every control -> IPC call -> read-back
 GpuState updates the widgets. No widget stores a value the daemon did not
 confirm." The model shown on screen is provisional (editable) until Apply
@@ -39,10 +49,14 @@ from shared.protocol import (
     METHOD_RESET_DEFAULTS,
     METHOD_SET_FAN_CURVE,
     METHOD_SET_FAN_MODE,
+    RUNTIME_PM_SUSPENDED,
     TelemetrySample,
+    verification_stamp,
 )
 
 from ...ipc_client import IpcBridge
+from .. import tokens
+from ..primitives import Card, HeroValue, KeyRow, Verification, acknowledgement_line, repolish
 
 log = logging.getLogger("client.ui.fan_curve_editor")
 
@@ -62,15 +76,29 @@ DEFAULT_CURVE = [[30.0, 25.0], [50.0, 35.0], [65.0, 50.0], [80.0, 70.0], [90.0, 
 NUDGE_STEP = 1.0
 NUDGE_STEP_LARGE = 5.0
 
-_VALID_PEN = pg.mkPen(80, 200, 120, width=2)
-_VALID_BRUSH = pg.mkBrush(80, 200, 120, 220)
-_INVALID_PEN = pg.mkPen(220, 70, 70, width=2)
-_INVALID_BRUSH = pg.mkBrush(220, 70, 70, 220)
+#: Curve colours. The curve itself takes ACCENT, not green: green now means
+#: "verified" (spec sec 2), and one colour gets one meaning. An invalid curve
+#: is the one case that is a genuine error, so it takes ERR.
+_VALID_PEN = pg.mkPen(tokens.ACCENT, width=2)
+_VALID_BRUSH = pg.mkBrush(255, 106, 0, 220)
+_INVALID_PEN = pg.mkPen(tokens.ERR, width=2)
+_INVALID_BRUSH = pg.mkBrush(248, 113, 113, 220)
 _SELECTED_PEN = pg.mkPen(255, 210, 90, width=3)
-_LINE_VALID_PEN = pg.mkPen(80, 200, 120, width=2)
-_LINE_INVALID_PEN = pg.mkPen(220, 70, 70, width=2, style=Qt.DashLine)
-_CURRENT_MARKER_PEN = pg.mkPen(90, 170, 255, width=2)
-_CURRENT_MARKER_BRUSH = pg.mkBrush(90, 170, 255, 140)
+_LINE_VALID_PEN = pg.mkPen(tokens.ACCENT, width=2)
+_LINE_INVALID_PEN = pg.mkPen(tokens.ERR, width=2, style=Qt.DashLine)
+#: The live-position marker is a position, not a state, so it takes neither
+#: of the state colours.
+_CURRENT_MARKER_PEN = pg.mkPen(tokens.TEXT_DIM, width=2)
+_CURRENT_MARKER_BRUSH = pg.mkBrush(183, 188, 199, 140)
+
+#: A floor on the curve canvas' height, so a short window scrolls or squeezes
+#: the surrounding controls rather than collapsing the thing being edited.
+MIN_CURVE_HEIGHT = 140
+
+#: The cut chart chrome (spec sec 6): two Y labels instead of ten, X labels
+#: only at the actual control points. `%` and `°C` move onto the tick labels,
+#: so the axis titles can go.
+PWM_TICK_VALUES = (0.0, 50.0, 100.0)
 
 
 class _NodeMarker(pg.TargetItem):
@@ -137,6 +165,13 @@ class FanCurveEditor(QWidget):
         self._fan_pwm_min = PWM_AXIS_MIN_PCT
         self._fan_pwm_max = PWM_AXIS_MAX_PCT
 
+        #: The curve's own sec 4 state. Starts unverified: nothing has been
+        #: read back for this widget yet, and an unverified value must never
+        #: render as a current one.
+        self.verification = Verification.unverified()
+        #: The last daemon-confirmed state, or None before the first one.
+        self._last_state: GpuState | None = None
+
         self._build_ui()
         self._rebuild_nodes()
         self._update_validity()
@@ -145,19 +180,63 @@ class FanCurveEditor(QWidget):
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(tokens.SPACE_2, tokens.SPACE_2, tokens.SPACE_2, tokens.SPACE_2)
+        layout.setSpacing(tokens.CARD_GAP)
 
+        # -- the card's state, first (spec sec 6) --------------------------
+        #: The page used to show a curve and the word "Curve valid" and never
+        #: say how fast the fan was actually turning. These three are the
+        #: measured state, each with its own read-back verification.
+        self.pwm_hero = HeroValue("%", minimum=PWM_AXIS_MIN_PCT, maximum=PWM_AXIS_MAX_PCT, with_bar=True)
+        self.rpm_hero = HeroValue("rpm", minimum=0.0, maximum=4000.0)
+        self.junction_hero = HeroValue("\u00b0C", minimum=TEMP_AXIS_MIN_C, maximum=TEMP_AXIS_MAX_C)
+        state_row = QHBoxLayout()
+        state_row.setContentsMargins(0, 0, 0, 0)
+        state_row.setSpacing(tokens.SECTION_GAP)
+        for hero in (self.pwm_hero, self.rpm_hero, self.junction_hero):
+            state_row.addWidget(hero, 1)
+        layout.addLayout(state_row)
+
+        #: The curve itself is a tunable, so it carries the same sec 4
+        #: verification treatment as the sliders do.
+        self.verify_label = QLabel(Verification.unverified().text)
+        self.verify_label.setObjectName("VerificationLine")
+        self.verify_label.setWordWrap(True)
+        layout.addWidget(self.verify_label)
+
+        #: A tight mode/curve summary, so the two facts the chart cannot state
+        #: in a glance (the mode in force and how many points are in play).
+        #: The rows hug their content rather than sharing the width: a
+        #: right-aligned value on a half-width row reads as a second column.
+        self.mode_row = KeyRow("mode")
+        self.curve_row = KeyRow("fan curve")
+        summary = QHBoxLayout()
+        summary.setContentsMargins(0, 0, 0, 0)
+        summary.setSpacing(tokens.SECTION_GAP)
+        summary.addWidget(self.mode_row)
+        summary.addWidget(self.curve_row)
+        summary.addStretch(1)
+        layout.addLayout(summary)
+
+        # -- the curve, with its chrome cut hard ---------------------------
+        curve_card = Card("Curve", dense=True)
+        self.curve_card = curve_card
         self.plot_widget = pg.PlotWidget()
         plot_item = self.plot_widget.getPlotItem()
-        plot_item.setLabel("bottom", "Temperature", units="\u00b0C")
-        plot_item.setLabel("left", "Fan PWM", units="%")
+        #: No axis titles: the units ride on the tick labels themselves, and
+        #: X labels appear only at the actual control points (spec sec 6).
+        self.plot_widget.setBackground(tokens.BG_SUNKEN)
         plot_item.setXRange(TEMP_AXIS_MIN_C, TEMP_AXIS_MAX_C, padding=0.02)
         plot_item.setYRange(PWM_AXIS_MIN_PCT, PWM_AXIS_MAX_PCT, padding=0.05)
-        plot_item.showGrid(x=True, y=True, alpha=0.25)
+        plot_item.showGrid(x=True, y=True, alpha=0.15)
         view_box = plot_item.getViewBox()
         view_box.setLimits(
             xMin=TEMP_AXIS_MIN_C, xMax=TEMP_AXIS_MAX_C, yMin=PWM_AXIS_MIN_PCT, yMax=PWM_AXIS_MAX_PCT
         )
         view_box.setMouseEnabled(x=False, y=False)
+        #: A floor so the curve stays editable in a short window rather than
+        #: collapsing to a sliver.
+        self.plot_widget.setMinimumHeight(MIN_CURVE_HEIGHT)
         self.plot_widget.scene().sigMouseClicked.connect(self._on_scene_clicked)
 
         self._curve_line = pg.PlotCurveItem(pen=_LINE_VALID_PEN)
@@ -168,7 +247,8 @@ class FanCurveEditor(QWidget):
         )
         self.plot_widget.addItem(self._current_marker)
 
-        layout.addWidget(self.plot_widget, stretch=1)
+        curve_card.body.addWidget(self.plot_widget, 1)
+        layout.addWidget(curve_card, 1)
 
         self.status_label = QLabel("Curve valid")
         layout.addWidget(self.status_label)
@@ -193,19 +273,74 @@ class FanCurveEditor(QWidget):
 
         layout.addLayout(controls)
 
+        #: Left-aligned and sized to content, with `Reset to firmware` as a
+        #: text button: it used to be a full-width peer of `Apply`, which made
+        #: the most destructive action as prominent as the primary one.
         button_row = QHBoxLayout()
+        button_row.setContentsMargins(0, 0, 0, 0)
+        button_row.setSpacing(tokens.SPACE_2)
         self.apply_button = QPushButton("Apply")
+        self.apply_button.setObjectName("AccentButton")
         self.apply_button.clicked.connect(self.apply)
         self.revert_button = QPushButton("Revert")
         self.revert_button.clicked.connect(self.revert)
         self.reset_button = QPushButton("Reset to firmware")
+        self.reset_button.setObjectName("TextButton")
         self.reset_button.clicked.connect(self.reset_to_firmware)
         button_row.addWidget(self.apply_button)
         button_row.addWidget(self.revert_button)
         button_row.addWidget(self.reset_button)
+        button_row.addStretch(1)
         layout.addLayout(button_row)
 
+        #: The acknowledgement sits directly under the buttons that produced
+        #: it and stays there until the next apply (spec sec 4.4).
+        self.ack_label = QLabel("")
+        self.ack_label.setObjectName("VerificationLine")
+        self.ack_label.setWordWrap(True)
+        self.ack_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(self.ack_label)
+
         self.setFocusPolicy(Qt.StrongFocus)
+
+    # -- verification state (spec sec 4) ------------------------------------
+
+    def set_verification(self, verification: Verification) -> None:
+        """Render the curve's own sec 4 state."""
+        self.verification = verification
+        self.verify_label.setText(verification.text)
+        self.verify_label.setProperty("state", verification.state.value)
+        repolish(self.verify_label)
+
+    def verification_text(self) -> str:
+        return self.verify_label.text()
+
+    def acknowledgement_text(self) -> str:
+        return self.ack_label.text()
+
+    def set_disconnected(self, _reason: str = "") -> None:
+        """Slot for `IpcBridge.disconnected`: with no daemon the curve's
+        read-back cannot be current."""
+        self.set_verification(Verification.disconnected())
+
+    def _apply_axis_ticks(self) -> None:
+        """Two Y labels and one X label per control point, with the units
+        moved onto the labels so the axis titles can go (spec sec 6)."""
+        plot_item = self.plot_widget.getPlotItem()
+        plot_item.getAxis("left").setTicks(
+            [[(value, f"{value:.0f} %") for value in PWM_TICK_VALUES]]
+        )
+        plot_item.getAxis("bottom").setTicks(
+            [[(temp, f"{temp:.0f} \u00b0C") for temp, _pwm in self.points]]
+        )
+
+    def _update_summary(self) -> None:
+        """The mode in force and the curve's point count, as key rows."""
+        self.mode_row.set_text(self.mode)
+        count = len(self._points)
+        plural = "point" if count == 1 else "points"
+        state = "valid" if self.is_valid else "invalid"
+        self.curve_row.set_text(f"{count} {plural}, {state}")
 
     # -- model <-> daemon ----------------------------------------------
 
@@ -273,20 +408,58 @@ class FanCurveEditor(QWidget):
 
         self._rebuild_nodes()
         self._update_validity()
+        # The mode and point count are read from the daemon's own read-back,
+        # so the curve carries the same verification treatment as a slider:
+        # fresh with its time, stale with its age, asleep for a suspended
+        # card, unverified when the daemon reported no read-back time.
+        self.set_verification(
+            Verification.from_stamp(
+                state.verified_at,
+                asleep=state.runtime_pm.status == RUNTIME_PM_SUSPENDED,
+            )
+        )
+        #: The last daemon-confirmed state, so a receipt can name what the
+        #: device actually reported rather than what was requested.
+        self._last_state = state
         self.applied.emit(state)
 
     # -- telemetry -------------------------------------------------------
 
     def update_telemetry(self, sample: TelemetrySample) -> None:
         """Public slot-like hook: move the live temp/pwm marker from a
-        `TelemetrySample`. Connect to `IpcBridge.telemetry` filtered to this
-        GPU, or call directly."""
-        if sample.gpu != self.gpu_id or not sample.awake:
-            self._current_marker.setData([], [])
+        `TelemetrySample`, and fill the page's state readouts.
+
+        The verification stamp is derived from the sample's own ts minus the
+        daemon's `stale_s`: that is the moment the sensors were actually read,
+        which is what a verified value means. A held-back reading therefore
+        shows its real age instead of looking fresh.
+        """
+        if sample.gpu != self.gpu_id:
             return
-        junction = sample.temp_c.junction
+
+        read_ts = float(sample.ts) - max(0.0, float(sample.stale_s))
+        verifications = {
+            "pwm": Verification.from_stamp(
+                verification_stamp(read_ts), asleep=not sample.awake
+            ),
+            "rpm": Verification.from_stamp(
+                verification_stamp(read_ts), asleep=not sample.awake
+            ),
+            "junction": Verification.from_stamp(
+                verification_stamp(read_ts), asleep=not sample.awake
+            ),
+        }
         pwm = sample.fan_pwm_pct
-        if junction is None or pwm is None:
+        rpm = sample.fan_rpm
+        junction = sample.temp_c.junction
+        self.pwm_hero.set_value(pwm, decimals=0)
+        self.rpm_hero.set_value(rpm, decimals=0)
+        self.junction_hero.set_value(junction, decimals=0)
+        self.pwm_hero.set_verification(verifications["pwm"])
+        self.rpm_hero.set_verification(verifications["rpm"])
+        self.junction_hero.set_verification(verifications["junction"])
+
+        if not sample.awake or junction is None or pwm is None:
             self._current_marker.setData([], [])
             return
         self._current_marker.setData([junction], [pwm])
@@ -413,6 +586,10 @@ class FanCurveEditor(QWidget):
         self._redraw()
         needs_curve = self.mode == "curve"
         self.apply_button.setEnabled(not needs_curve or self.is_valid)
+        # The tick labels track the control points, so the X axis names the
+        # temps that actually exist on the curve (spec sec 6).
+        self._apply_axis_ticks()
+        self._update_summary()
         self.curve_changed.emit()
 
     def _redraw(self) -> None:
@@ -447,6 +624,9 @@ class FanCurveEditor(QWidget):
         if self.mode == "curve" and not self.is_valid:
             return
         self.apply_button.setEnabled(False)
+        # The request is out and nothing has come back: the sec 4 pending
+        # state, so the curve is not shown as current until it is read back.
+        self.set_verification(Verification.pending(self.mode))
         if self.mode == "curve":
             self.bridge.call(
                 METHOD_SET_FAN_CURVE,
@@ -466,11 +646,42 @@ class FanCurveEditor(QWidget):
             params["pwm_pct"] = self.manual_pwm
         self.bridge.call(METHOD_SET_FAN_MODE, params, self._on_apply_result, self._on_apply_error)
 
+    def _acknowledgement(self, state: GpuState) -> str:
+        """The sec 4.3 receipt for the fan, from the daemon's read-back.
+
+        The value is what the device reports, so if a five-point curve was
+        requested and the device reports four, this line says four.
+        """
+        fan = state.fan
+        if fan.mode == "curve":
+            count = len(fan.curve) if fan.curve else len(self._points)
+            value_text = f"{count} points"
+        elif fan.mode == "manual":
+            value_text = f"{fan.pwm_pct} %" if fan.pwm_pct is not None else "manual"
+        else:
+            value_text = fan.mode
+        return acknowledgement_line(
+            "fan curve", value_text, self.verification.stamp, self.verification
+        )
+
     def _on_apply_result(self, state_dict: dict) -> None:
         self._absorb_state(state_dict)
+        # `_absorb_state` refreshed the verification from the read-back, so
+        # the receipt is dated by the same stamp the row above it shows.
+        state = self._last_state
+        if state is None:
+            return
+        self.ack_label.setText(self._acknowledgement(state))
+        self.ack_label.setProperty("state", self.verification.state.value)
+        repolish(self.ack_label)
 
     def _on_apply_error(self, message: str) -> None:
         self.status_label.setText(f"apply failed: {message}")
+        # The raw reason, unwrapped, as the failed state and the receipt.
+        self.set_verification(Verification.failed(message))
+        self.ack_label.setText(f"Apply failed: {message}")
+        self.ack_label.setProperty("state", self.verification.state.value)
+        repolish(self.ack_label)
         self._update_validity()
 
     def revert(self) -> None:
