@@ -22,8 +22,11 @@
 # Any failure (including an interrupted run) restores or keeps
 # `power/control=on`, restarts and verifies the legacy daemon, leaves it
 # enabled exactly as it was, removes the drop-in only after that verification,
-# and exits non-zero. Without the flag, this script refuses to continue while
-# a legacy daemon is actually running rather than stopping it silently.
+# and exits non-zero. The rollback is armed on the script's exit path (plus
+# INT/TERM/HUP/QUIT), so a Ctrl-C on any command, or a terminal that goes away,
+# cannot leave the transaction half-applied. Without the flag, this script
+# refuses to continue while a legacy daemon is actually running rather than
+# stopping it silently.
 #
 # Usage: sudo ./packaging/install-linux.sh [--prefix DIR] [--handover-legacy]
 #
@@ -137,6 +140,8 @@ legacy_was_enabled=0
 new_was_active=0
 new_was_enabled=0
 handover_started=0
+handover_done=0
+handover_rollback_ran=0
 interrupted=0
 held_devices=()
 dropin_dir="$RUN_SYSTEMD_DIR/$LEGACY_UNIT.d"
@@ -208,9 +213,17 @@ DROPIN
 
 # Fail closed: the guard on the discrete GPU comes back first, then the legacy
 # daemon, and only then the cleanup. Never reports a successful handover.
-handover_abort() {
-    local why="$1"
-    warn "handover aborted: $why"
+#
+# This is the transaction's ONLY rollback body, and it runs at most once: the
+# explicit abort below and the EXIT trap armed when the transaction starts both
+# end up here, so no exit path can roll back twice, skip a step, or - the
+# failure this trap exists for - skip the rollback entirely.
+handover_rollback() {
+    [[ "$handover_rollback_ran" -eq 0 ]] || return 0
+    handover_rollback_ran=1
+    # The rollback itself must not be cut short by a second Ctrl-C: ignore the
+    # interrupts for its duration (SIGKILL stays available to the operator).
+    trap '' INT TERM HUP QUIT
     warn "fail-closed rollback: keeping power/control=on, restoring the legacy daemon, then cleaning up"
     restore_holds
     if [[ "$legacy_was_active" -eq 1 ]]; then
@@ -230,11 +243,43 @@ handover_abort() {
         "$SYSTEMCTL" disable "$NEW_UNIT" >/dev/null 2>&1 || true
     fi
     warn "no hold was handed over and $NEW_UNIT was not accepted; the legacy daemon is unchanged"
+}
+
+handover_abort() {
+    warn "handover aborted: $1"
+    handover_rollback
     exit 1
+}
+
+# The exit path is the interrupt path: a signal that lands anywhere in the
+# transaction (Ctrl-C on any command, a terminal or SSH session that goes away,
+# a command that fails outside an `if`) leaves through this handler. That is why
+# the rollback no longer depends on a flag polled inside the two wait loops.
+# `handover_done=1` disarms it; nothing else may end the script while the
+# transaction is unfinished.
+handover_rollback_on_exit() {
+    local status=$?
+    if [[ "$handover_started" -ne 1 ]] || [[ "$handover_done" -eq 1 ]]; then
+        return 0
+    fi
+    if [[ "$handover_rollback_ran" -eq 0 ]]; then
+        warn "handover did not complete (exit status $status); running the fail-closed rollback"
+    fi
+    handover_rollback
+    if [[ "$status" -eq 0 ]]; then
+        exit 1
+    fi
+    exit "$status"
 }
 
 on_signal() {
     interrupted=1
+    # Outside the wait loops the flag alone would never be read, so abort here
+    # as well: the EXIT trap is the backstop for the paths where this handler
+    # does not get to run.
+    if [[ "$handover_started" -eq 1 ]] && [[ "$handover_done" -eq 0 ]]; then
+        handover_abort "interrupted by a signal"
+    fi
 }
 
 check_interrupted() {
@@ -337,13 +382,20 @@ read -r -a readiness_argv <<<"$READINESS_CMD"
 readiness_last_error=""
 
 if [[ "$HANDOVER_LEGACY" -eq 1 ]]; then
-    trap 'on_signal' INT TERM
+    # Ctrl-C, a terminal that goes away (SIGHUP) and an explicit kill all take
+    # the same route: the handler aborts, and the EXIT trap below catches every
+    # other way out of the transaction.
+    trap 'on_signal' INT TERM HUP QUIT
     echo "==> handover mode: retiring $LEGACY_UNIT in favour of $NEW_UNIT"
     if unit_is_active "$LEGACY_UNIT"; then legacy_was_active=1; fi
     if unit_is_enabled "$LEGACY_UNIT"; then legacy_was_enabled=1; fi
     if unit_is_active "$NEW_UNIT"; then new_was_active=1; fi
     if unit_is_enabled "$NEW_UNIT"; then new_was_enabled=1; fi
     handover_started=1
+    trap 'handover_rollback_on_exit' EXIT
+    # An interrupt that arrived while the flags above were being captured is
+    # already pending: do not begin the transaction on top of it.
+    check_interrupted
 
     snapshot_held_devices
     if (( ${#held_devices[@]} == 0 )); then
@@ -395,7 +447,10 @@ if [[ "$handover_started" -eq 1 ]]; then
         fi
     fi
     remove_handover_dropin
-    trap - INT TERM
+    # The transaction is finished only now: the legacy unit is retired and the
+    # temporary drop-in is gone. Disarm the rollback before claiming success.
+    handover_done=1
+    trap - EXIT INT TERM HUP QUIT
     echo "==> handover complete: the hold was preserved and the replacement guard is ready"
 else
     "$SYSTEMCTL" restart "$NEW_UNIT" || {

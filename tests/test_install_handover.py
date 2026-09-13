@@ -71,6 +71,16 @@ SYSTEMCTL_STUB = r"""#!/usr/bin/env bash
 set -u
 log() { printf '%s\n' "$*" >> "${FAKE_LOG}"; }
 marker() { printf '%s/%s.%s' "${FAKE_SYSTEMD_STATE}" "$1" "$2"; }
+dropin_present() { [[ -f "${FAKE_RUN_SYSTEMD_DIR}/${FAKE_LEGACY_UNIT}.d/${FAKE_DROPIN_NAME}" ]]; }
+# Rendezvous hook for the interrupt tests: when the script reaches the call the
+# test armed, park here until the test has delivered the signal to the whole
+# process group. A real Ctrl-C reaches every process in the group, including
+# this stub, so the interrupted window is deterministic instead of raced.
+signal_at() {
+    [[ "${FAKE_SIGNAL_AT:-}" == "$1" ]] || return 0
+    printf '%s\n' "$1" > "${FAKE_SIGNAL_REACHED}"
+    sleep "${FAKE_SIGNAL_HOLD:-20}"
+}
 verb="${1:-}"
 shift || true
 unit=""
@@ -81,8 +91,16 @@ if [[ -f "${FAKE_FAIL}" ]] && grep -qx "${verb} ${unit}" "${FAKE_FAIL}"; then
     exit 1
 fi
 case "${verb}" in
-    daemon-reload) exit 0 ;;
+    daemon-reload)
+        # The reload that happens while the drop-in is installed is the one the
+        # transaction does right after writing it.
+        dropin_present && signal_at "daemon-reload --handover"
+        exit 0
+        ;;
     is-active)
+        # Armed only once the transaction is underway (drop-in installed), so
+        # the pre-transaction flag read can never be mistaken for the wait.
+        dropin_present && signal_at "is-active ${unit} --handover"
         if [[ -f "$(marker "${unit}" active)" ]]; then echo active; exit 0; fi
         echo inactive
         exit 3
@@ -110,7 +128,7 @@ case "${verb}" in
         fi
         rm -f "$(marker "${unit}" active)"
         ;;
-    enable) touch "$(marker "${unit}" enabled)"; touch "$(marker "${unit}" present)" ;;
+    enable) signal_at "enable ${unit}"; touch "$(marker "${unit}" enabled)"; touch "$(marker "${unit}" present)" ;;
     disable) rm -f "$(marker "${unit}" enabled)" ;;
     *) : ;;
 esac
@@ -119,6 +137,10 @@ exit 0
 
 READINESS_STUB = r"""#!/usr/bin/env bash
 printf '%s\n' "readiness-probe: ran" >> "${FAKE_LOG}"
+if [[ "${FAKE_SIGNAL_AT:-}" == "readiness-probe" ]]; then
+    printf '%s\n' "readiness-probe" > "${FAKE_SIGNAL_REACHED}"
+    sleep "${FAKE_SIGNAL_HOLD:-20}"
+fi
 if [[ -n "${FAKE_READINESS_SLEEP:-}" ]]; then
     printf '%s\n' "readiness-probe: waiting" >> "${FAKE_LOG}"
     sleep "${FAKE_READINESS_SLEEP}"
@@ -161,6 +183,7 @@ def _make_tree(
     readiness_sleep: str = "",
     always_release: bool = False,
     run_systemd_dir: pathlib.Path | None = None,
+    signal_at: str = "",
 ) -> SimpleNamespace:
     base = tmp_path / "fake-system"
     app_prefix = base / "opt" / "radeontune"
@@ -174,6 +197,7 @@ def _make_tree(
     bin_dir = tmp_path / "fake-bin"
     log = tmp_path / "calls.log"
     fail_file = tmp_path / "fail-commands.txt"
+    signal_marker = tmp_path / "interrupt-rendezvous"
 
     unit_dir.mkdir(parents=True)
     state_dir.mkdir(parents=True)
@@ -232,12 +256,17 @@ def _make_tree(
     }
     if readiness_sleep:
         env["FAKE_READINESS_SLEEP"] = readiness_sleep
+    env["FAKE_SIGNAL_REACHED"] = str(signal_marker)
+    env["FAKE_SIGNAL_HOLD"] = "20"
+    if signal_at:
+        env["FAKE_SIGNAL_AT"] = signal_at
 
     return SimpleNamespace(
         base=base,
         env=env,
         log=log,
         fail_file=fail_file,
+        signal_marker=signal_marker,
         app_prefix=app_prefix,
         unit_dir=unit_dir,
         systemd_state=systemd_state,
@@ -277,6 +306,75 @@ def _order(haystack: str, needle: str, start: int = 0) -> int:
 
 def _control(tree: SimpleNamespace) -> str:
     return tree.control_file.read_text().strip()
+
+
+def _state(tree: SimpleNamespace) -> dict[str, object]:
+    """The observable transaction state: the hold, both units, the drop-in."""
+    return {
+        "control": _control(tree),
+        "legacy_active": (tree.systemd_state / f"{LEGACY_UNIT}.active").exists(),
+        "legacy_enabled": (tree.systemd_state / f"{LEGACY_UNIT}.enabled").exists(),
+        "new_active": (tree.systemd_state / f"{NEW_UNIT}.active").exists(),
+        "new_enabled": (tree.systemd_state / f"{NEW_UNIT}.enabled").exists(),
+        "dropin": tree.dropin.exists(),
+    }
+
+
+def _run_until_interrupt(
+    tree: SimpleNamespace, sig: int
+) -> tuple[subprocess.Popen, str, dict[str, object]]:
+    """Run the handover in its own process group, wait until the installer
+    reaches the call this tree armed (`signal_at`), then deliver `sig` to the
+    whole group: what Ctrl-C does in the operator's terminal, and what a
+    dropped SSH session does to every process it started.
+
+    Deliberately `start_new_session=True` + `os.killpg`, never
+    `Popen.send_signal`: the interrupt has to reach the shell *and* the stub it
+    is waiting for, like the real thing. Returns (process, output, state
+    captured just before the signal).
+    """
+    prefix = list(FAKE_ROOT_PREFIX) if FAKE_ROOT_PREFIX else []
+    proc = subprocess.Popen(
+        [*prefix, "bash", str(SCRIPT), "--prefix", str(tree.app_prefix), "--handover-legacy"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        env=tree.env,
+        start_new_session=True,
+    )
+    deadline = time.monotonic() + 30.0
+    while time.monotonic() < deadline and not tree.signal_marker.exists():
+        if proc.poll() is not None:
+            raise AssertionError(f"installer exited early ({proc.returncode}):\n{_calls(tree)}")
+        time.sleep(0.02)
+    assert tree.signal_marker.exists(), f"installer never reached the interrupt window:\n{_calls(tree)}"
+    before = _state(tree)
+    os.killpg(os.getpgid(proc.pid), sig)
+    try:
+        output, _ = proc.communicate(timeout=90)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        output, _ = proc.communicate()
+    return proc, output, before
+
+
+def _assert_failed_closed(tree: SimpleNamespace, proc: subprocess.Popen | subprocess.CompletedProcess, output: str) -> None:
+    """The contract every interrupted handover must satisfy (docs/SAFETY.md S8):
+    non-zero exit, no success claim, the rollback reported, the hold intact,
+    the legacy guard running again with its enablement untouched, the
+    replacement stopped, and the drop-in gone."""
+    assert proc.returncode != 0, output
+    assert "handover complete" not in output, output
+    assert "handover aborted" in output or "handover did not complete" in output, output
+    assert "fail-closed rollback" in output, output
+
+    assert _control(tree) == "on", output
+    assert (tree.systemd_state / f"{LEGACY_UNIT}.active").exists(), output
+    assert (tree.systemd_state / f"{LEGACY_UNIT}.enabled").exists(), output
+    assert f"systemctl start {LEGACY_UNIT}" in _calls(tree), _calls(tree)
+    assert not (tree.systemd_state / f"{NEW_UNIT}.active").exists(), output
+    assert f"systemctl stop {NEW_UNIT}" in _calls(tree), _calls(tree)
+    assert not tree.dropin.exists(), _calls(tree)
 
 
 # ---------------------------------------------------------------------------
@@ -539,6 +637,136 @@ def test_interrupting_the_readiness_wait_rolls_back(tmp_path):
     assert f"systemctl start {LEGACY_UNIT}" in calls
     assert not tree.dropin.exists()
     assert "handover aborted" in output
+
+
+# ---------------------------------------------------------------------------
+# Process-group interrupts: a real Ctrl-C, and a terminal that goes away
+# ---------------------------------------------------------------------------
+# The single-process test above covers a deploy that is signalled directly.
+# These cover what an operator actually does - Ctrl-C in the terminal that runs
+# the installer, or closing that terminal / losing the SSH session - where the
+# signal goes to the *whole process group* and lands on whatever command is
+# running at that moment, not just inside a wait loop.
+
+
+@requires_root_sim
+def test_group_sigint_on_the_enable_rolls_back(tmp_path):
+    """Ctrl-C landing on the top-level `systemctl enable tunerd.service`: the
+    legacy daemon is already stopped and the drop-in installed, so this is the
+    window that used to strand the host (rc=130 and no rollback at all)."""
+    tree = _make_tree(
+        tmp_path,
+        legacy_active=True,
+        legacy_enabled=True,
+        legacy_present=True,
+        signal_at=f"enable {NEW_UNIT}",
+    )
+    proc, output, before = _run_until_interrupt(tree, signal.SIGINT)
+
+    # The signal landed exactly on the hazardous window: legacy down, drop-in
+    # in place, replacement not yet started.
+    assert before == {
+        "control": "on",
+        "legacy_active": False,
+        "legacy_enabled": True,
+        "new_active": False,
+        "new_enabled": False,
+        "dropin": True,
+    }, before
+
+    _assert_failed_closed(tree, proc, output)
+
+    # Ordering inside the rollback: the legacy daemon is stopped *before* the
+    # interrupt, restarted after it, and the drop-in is only removed after that
+    # restart was verified.
+    calls = _calls(tree)
+    legacy_stop = _order(calls, f"systemctl stop {LEGACY_UNIT}")
+    legacy_restart = _order(calls, f"systemctl start {LEGACY_UNIT}")
+    legacy_verified = _order(calls, f"systemctl is-active --quiet {LEGACY_UNIT}", legacy_restart)
+    dropin_reload = _order(calls, "systemctl daemon-reload", legacy_restart + 1)
+    assert legacy_stop < legacy_restart < legacy_verified < dropin_reload
+
+
+@requires_root_sim
+def test_group_sigint_on_the_dropin_reload_rolls_back(tmp_path):
+    """Ctrl-C on the `systemctl daemon-reload` that installs the temporary
+    drop-in. The file was written but never reloaded, and the legacy daemon has
+    not been touched yet: the run must still clean up its half-written state."""
+    tree = _make_tree(
+        tmp_path,
+        legacy_active=True,
+        legacy_enabled=True,
+        legacy_present=True,
+        signal_at="daemon-reload --handover",
+    )
+    proc, output, before = _run_until_interrupt(tree, signal.SIGINT)
+
+    # The signal landed with the drop-in on disk and the legacy daemon still
+    # running: nothing hazardous had happened yet, but the transaction owns the
+    # drop-in now and must not leave it behind.
+    assert before["dropin"] is True, before
+    assert before["legacy_active"] is True, before
+    assert before["control"] == "on", before
+
+    _assert_failed_closed(tree, proc, output)
+    assert f"systemctl stop {LEGACY_UNIT}" not in _calls(tree), _calls(tree)
+
+
+@requires_root_sim
+def test_sighup_during_the_active_wait_rolls_back(tmp_path):
+    """A terminal that goes away (SIGHUP) while the installer waits for tunerd
+    to become active. SIGHUP used to kill the script outright (rc=-1) with the
+    legacy daemon stopped, the replacement not started, and the drop-in
+    stranded in /run/systemd/system."""
+    tree = _make_tree(
+        tmp_path,
+        legacy_active=True,
+        legacy_enabled=True,
+        legacy_present=True,
+        signal_at=f"is-active {NEW_UNIT} --handover",
+    )
+    proc, output, before = _run_until_interrupt(tree, signal.SIGHUP)
+
+    # The window: the legacy daemon is down and the replacement is already
+    # started (service health is exactly what the installer was waiting for).
+    assert before["legacy_active"] is False, before
+    assert before["new_active"] is True, before
+
+    _assert_failed_closed(tree, proc, output)
+
+
+@requires_root_sim
+def test_sighup_during_the_readiness_wait_rolls_back(tmp_path):
+    """The same session loss while the installer waits for the new daemon's
+    eviction-guard readiness - the last gate before the legacy unit is retired,
+    and a window SIGHUP was not trapped in at all."""
+    tree = _make_tree(
+        tmp_path,
+        legacy_active=True,
+        legacy_enabled=True,
+        legacy_present=True,
+        signal_at="readiness-probe",
+    )
+    proc, output, before = _run_until_interrupt(tree, signal.SIGHUP)
+
+    assert before["new_active"] is True, before
+
+    _assert_failed_closed(tree, proc, output)
+
+
+@requires_root_sim
+def test_a_failed_enable_rolls_back_from_the_exit_path(tmp_path):
+    """The non-signal half of the same defect: before this, a top-level command
+    failing outside any `if` (here the `enable`) left through `set -e` with no
+    rollback at all. The exit trap is what covers it now - asserted by the
+    'did not complete' wording, which only the exit handler prints."""
+    tree = _make_tree(tmp_path, legacy_active=True, legacy_enabled=True, legacy_present=True)
+    tree.fail_file.write_text(f"enable {NEW_UNIT}\n")
+    result = _run(tree, ["--handover-legacy"], as_root=True)
+
+    output = result.stdout + result.stderr
+    assert "handover did not complete" in output, output
+    _assert_failed_closed(tree, result, result.stdout + result.stderr)
 
 
 # ---------------------------------------------------------------------------
