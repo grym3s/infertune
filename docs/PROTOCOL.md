@@ -73,7 +73,7 @@ Limits         {gpu, power_cap_w:{min,max,default}, voltage_offset_mv:{min,max},
 GpuState       {gpu, power_cap_w|null, voltage_offset_mv|null, clock_offset_mhz|null,
                 fan:{mode, pwm_pct|null, curve:[[t,p],...]|null}, profile:str|null,
                 runtime_pm:{status:"active"|"suspended"|"unknown", control:str|null},
-                stock:bool, ts:float}
+                stock:bool, ts:float, verified_at:str|null (optional, default null)}
 TelemetrySample{gpu, ts:float, awake:bool, temp_c:{junction,edge,memory}|nulls,
                 power_w, fan_rpm, fan_pwm_pct, clock_mhz:{gfx,mem}, busy_pct,
                 vram_used_mb, voltage_mv, stale_s?:float (optional, default 0.0)}
@@ -84,6 +84,43 @@ AutoSwitchRule {process:str, profile:str, enabled:bool}
 DaemonStatus   {uptime_s, connections:int, driver, gpus:[id], watchdog:{armed,
                 last_event|null}, applied:{gpu:GpuState}}
 ```
+
+### `GpuState.verified_at`: when the tunables were read back
+
+`verified_at` is when the daemon last read the tunables in that same
+`GpuState` (`power_cap_w`, `voltage_offset_mv`, `clock_offset_mhz`, the fan
+state) back **from the device**. Format: ISO 8601 local time, seconds
+resolution, produced by `shared.protocol.verification_stamp()`. It is written
+by the driver that did the read, never by a view: a view that minted its own
+"now" would report when it rendered rather than when the device was read.
+`null` means the daemon has not read those values back, and a client must
+render them as unverified rather than as current. The field exists so a client
+can tell a fresh read-back from a stale one, which is otherwise undeliverable
+(UI redesign spec sec 4.1).
+
+What a client may rely on:
+
+* Only a device read mints a stamp. `linux_sysfs` stamps after reading
+  hwmon/`pp_od_clk_voltage`; `mock_driver` reads its own model, so it stamps
+  the wall clock at that instant.
+* On a **runtime-suspended** card `get_state()` reads nothing, so it reports
+  the handle's previous stamp (`last_verified_at`) rather than minting a fresh
+  one, and `null` until the first awake read. A suspended card therefore
+  renders as asleep-with-its-age, stale, or "no read-back yet", never as
+  freshly verified.
+* The stamp covers the whole payload: it is the moment the payload was last
+  read whole. Where a tunable node is absent, or the OD block does not report a
+  field, that value falls back to the in-memory cache and the payload carries
+  the last complete read's stamp instead of a newly minted one (which may be
+  `null`).
+* Additive and optional in both directions: a payload with the key removed
+  parses with `verified_at = null`, and a client that predates the field
+  ignores the extra key.
+
+Client-side rendering: every stamp is shown in local time. A stamp that carries
+an offset (a `Profile.created`, for instance) is converted to local rather than
+rendered verbatim, so two timestamps on one page never name the same moment on
+two different clocks.
 
 ## Errors (JSON-RPC `error.code`)
 

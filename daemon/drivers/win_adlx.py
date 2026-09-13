@@ -114,6 +114,7 @@ from shared.protocol import (
     TelemetrySample,
     TempLimits,
     TempSample,
+    verification_stamp,
 )
 
 #: main's canonical `daemon/drivers/base.py` (merged from wt/w2-daemon) does
@@ -1185,6 +1186,9 @@ class WinAdlxDriver(BaseDriver):
             runtime_pm=RuntimePmState(status=RUNTIME_PM_ACTIVE, control=None),
             stock=stock,
             ts=time.time(),
+            #: These values were just read back through the ADLX binding, so
+            #: this is their verification moment.
+            verified_at=verification_stamp(time.time()),
         )
 
     # -- mutations (SAFETY S3: validate, snapshot, write, read back,

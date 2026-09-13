@@ -98,6 +98,10 @@ class HeadroomPage(QWidget):
 
         heading = QLabel("Headroom")
         heading.setStyleSheet("font-size: 18px; font-weight: 700;")
+        #: Exposed so the page that hosts this card can hide it: Headroom is
+        #: not a standalone page any more (spec sec 7), so its own page
+        #: heading would be a second title under the card's.
+        self.heading = heading
         layout.addWidget(heading)
 
         button_row = QHBoxLayout()

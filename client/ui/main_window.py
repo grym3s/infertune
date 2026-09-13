@@ -1,14 +1,26 @@
-"""MainWindow: sidebar nav (Dashboard/Tuning/Fan/Profiles/Binner/Daemon)
-over a QStackedWidget, connection banner, non-modal watchdog alert bar,
-status bar (connection state, gpu selector, daemon pid/version)
-(docs/ARCHITECTURE.md client/ui/main_window.py).
+"""MainWindow: sidebar nav and a QStackedWidget, connection banner,
+non-modal watchdog alert bar, status bar (connection state, gpu selector,
+daemon pid/version) (docs/ARCHITECTURE.md client/ui/main_window.py).
 
-Fan/Profiles/Binner host the real W7/W9 widgets (`FanCurveEditor`,
-`ProfileManager`, `BinnerPage`). Every widget is GPU-aware: `_select_gpu`
-re-targets each one when the status-bar GPU combo changes, and every
-mutating page listens to `IpcBridge.state` (`state_changed`, including
-watchdog-driven mutations) so no widget ever holds a value the daemon
-did not confirm.
+The nav is the five pages the dense-panel redesign collapses nine into
+(docs/UI-REDESIGN-SPEC-2026-09-09.md sec 7):
+
+  Dashboard   Dashboard                       sec 5
+  Tuning      Tuning + Profiles               sliders first, a profile bar above them
+  Fan         Fan                             sec 6
+  Workload    Binner + Headroom + Models      one question, asked three ways
+  Daemon      Daemon + Sleep                  RUNTIME PM + SERVICE cards
+
+Nothing was deleted: the Profiles, Binner, Models, Headroom and Sleep widgets
+are the same widgets, hosted inside their new page instead of owning a nav
+row of their own. `MainWindow.profiles_page`, `binner_page`, `models_page`,
+`headroom_page` and `pm_page` all still point at the live widget, so anything
+that reached them before still does.
+
+Every widget is GPU-aware: `_select_gpu` re-targets each one when the
+status-bar GPU combo changes, and every mutating page listens to
+`IpcBridge.state` (`state_changed`, including watchdog-driven mutations) so
+no widget ever holds a value the daemon did not confirm.
 """
 
 from __future__ import annotations
@@ -19,6 +31,7 @@ from typing import Callable
 from PySide6.QtCore import QTimer, Signal
 from PySide6.QtWidgets import (
     QComboBox,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QListWidget,
@@ -27,6 +40,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -41,6 +55,8 @@ from shared.protocol import (
     METHOD_SHUTDOWN,
 )
 
+from . import tokens
+from .primitives import Card
 from .widgets.binner_page import BinnerPage
 from .widgets.fan_curve_editor import FanCurveEditor
 from .widgets.headroom_page import HeadroomPage
@@ -52,15 +68,14 @@ from .widgets.telemetry_hud import TelemetryHud
 
 log = logging.getLogger("client.ui.main_window")
 
+#: The five pages, in nav order. Order matters: `nav.setCurrentRow(i)` and
+#: `stack.setCurrentIndex(i)` are the same index, which is the app's own
+#: navigation API that the acceptance test drives.
 NAV_PAGES = [
     "Dashboard",
     "Tuning",
     "Fan",
-    "Profiles",
-    "Binner",
-    "Models",
-    "Headroom",
-    "Sleep",
+    "Workload",
     "Daemon",
 ]
 
@@ -247,6 +262,9 @@ class DaemonPage(QWidget):
         layout.setContentsMargins(12, 12, 12, 12)
         heading = QLabel("Daemon")
         heading.setStyleSheet("font-size: 18px; font-weight: 700;")
+        #: Exposed so the Daemon page's host can hide it: this widget is a card
+        #: on the Service page now, not a page of its own (spec sec 7).
+        self.heading = heading
         layout.addWidget(heading)
 
         self.status_label = QLabel("Connecting\u2026")
@@ -349,6 +367,178 @@ class DaemonPage(QWidget):
         self._bridge.call(METHOD_SHUTDOWN, {}, _after_shutdown, self._on_error)
 
 
+class TuningPage(QWidget):
+    """Tuning, with Profiles folded in (spec sec 7).
+
+    Sliders first, because the sliders are what a person came here to change.
+    Profiles becomes a save/load bar above them: a profile is a named set of
+    exactly these values, so it belongs beside them rather than one nav click
+    away. The `ProfileManager` is the same live widget it always was, simply
+    shorter, so its table, its Apply button and its `applied` signal are
+    unchanged.
+    """
+
+    #: The profile bar keeps a bounded height so the sliders, not the table,
+    #: are the thing the page is spending itself on. It is a floor as well as
+    #: a ceiling: a bar squeezed to nothing is a bar that is not there, and
+    #: Profiles is supposed to become a save/load bar, not disappear.
+    PROFILE_BAR_MIN_HEIGHT = 300
+    PROFILE_BAR_MAX_HEIGHT = 340
+
+    def __init__(self, sliders: OcSliders, profiles: ProfileManager, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.sliders = sliders
+        self.profiles = profiles
+
+        # The page scrolls rather than demanding the height its two stacked
+        # panels would like: a page whose own minimum is taller than the
+        # window gets clipped by it, which is the defect the Dashboard's
+        # scroll area was added to fix, so this page does not reintroduce it.
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        scroll = QScrollArea()
+        scroll.setObjectName("TuningScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        outer.addWidget(scroll)
+
+        content = QWidget()
+        content.setObjectName("TuningContent")
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(tokens.SPACE_2, tokens.SPACE_2, tokens.SPACE_2, tokens.SPACE_2)
+        layout.setSpacing(tokens.CARD_GAP)
+
+        bar = Card("Profiles: save and load the values below", dense=True)
+        self.profile_bar = bar
+        bar.body.addWidget(profiles)
+        bar.setMinimumHeight(self.PROFILE_BAR_MIN_HEIGHT)
+        bar.setMaximumHeight(self.PROFILE_BAR_MAX_HEIGHT)
+        layout.addWidget(bar, 0)
+
+        layout.addWidget(sliders, 0)
+
+        scroll.setWidget(content)
+        self.scroll_area = scroll
+        self.content = content
+
+
+class WorkloadPage(QWidget):
+    """Binner + Headroom + Models on one page (spec sec 7).
+
+    Three cards answering one question, "what can this card run", asked three
+    ways: MODELS is what is resident, HEADROOM is what still fits, BINNER is
+    what was measured. The three widgets are unchanged; only their host is
+    new. The page scrolls rather than clipping, because the binner's table and
+    its own curve are tall and a page that hides its own content
+    misrepresents the card's state.
+    """
+
+    def __init__(
+        self,
+        models: ModelsPage,
+        headroom: HeadroomPage,
+        binner: BinnerPage,
+        parent: QWidget | None = None,
+    ):
+        super().__init__(parent)
+        self.models = models
+        self.headroom = headroom
+        self.binner = binner
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        scroll = QScrollArea()
+        scroll.setObjectName("WorkloadScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        outer.addWidget(scroll)
+
+        content = QWidget()
+        content.setObjectName("WorkloadContent")
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(tokens.SPACE_2, tokens.SPACE_2, tokens.SPACE_2, tokens.SPACE_2)
+        layout.setSpacing(tokens.CARD_GAP)
+
+        for title, widget, note in (
+            ("Models: what is resident", models, "probed on demand; nothing here is inferred"),
+            ("Headroom: what still fits", headroom, "the eviction guard's own measurement"),
+            ("Binner: what was measured", binner, "a sweep writes only through the daemon"),
+        ):
+            card = Card(title, dense=True)
+            # The widget's own page heading would now be a second title
+            # directly under the card's: these are cards, not pages.
+            heading = getattr(widget, "heading", None)
+            if heading is not None:
+                heading.setVisible(False)
+            card.body.addWidget(widget)
+            if note:
+                card.set_note(note)
+            layout.addWidget(card, 0)
+
+        layout.addStretch(1)
+        scroll.setWidget(content)
+        self.scroll_area = scroll
+        self.content = content
+
+
+class DaemonServicesPage(QWidget):
+    """Daemon + Sleep on one page (spec sec 7).
+
+    Sleep is daemon behaviour, not a separate concept, so it is a card on this
+    page rather than a page of its own: RUNTIME PM (does the card reach
+    D3cold, and what is stopping it) above the SERVICE card (uptime,
+    connections, log tail, Shutdown/Restart). Both are the same live widgets.
+    """
+
+    def __init__(self, daemon: "DaemonPage", sleep: PmPage, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.daemon = daemon
+        self.sleep = sleep
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        scroll = QScrollArea()
+        scroll.setObjectName("DaemonScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        outer.addWidget(scroll)
+
+        content = QWidget()
+        content.setObjectName("DaemonContent")
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(tokens.SPACE_2, tokens.SPACE_2, tokens.SPACE_2, tokens.SPACE_2)
+        layout.setSpacing(tokens.CARD_GAP)
+
+        pm_card = Card("Runtime PM: can this card sleep", dense=True)
+        # The Sleep widget's own page heading would be a second title under
+        # the card's: it is a card on this page now, not a page.
+        pm_card.body.addWidget(sleep)
+        sleep.heading.setVisible(False)
+        pm_card.set_note(
+            "Only ever read when you press Refresh: this is the one place in the "
+            "client that samples the card's power state."
+        )
+        layout.addWidget(pm_card, 0)
+
+        service_card = Card("Service", dense=True)
+        daemon.heading.setVisible(False)
+        service_card.body.addWidget(daemon)
+        layout.addWidget(service_card, 0)
+        layout.addStretch(1)
+
+        scroll.setWidget(content)
+        self.scroll_area = scroll
+        self.content = content
+        self.pm_card = pm_card
+        self.service_card = service_card
+
+
 class MainWindow(QMainWindow):
     def __init__(
         self,
@@ -409,16 +599,25 @@ class MainWindow(QMainWindow):
         self.pm_page = PmPage(bridge)
         self.daemon_page = DaemonPage(bridge, launch_tunerd_fn=launch_tunerd_fn, mock=mock)
 
+        #: The five pages (spec sec 7). Each is a host for the live widgets
+        #: above; building a page never reads a device, and none of these
+        #: hosts owns a timer.
+        self.dashboard_page = self.telemetry_hud
+        self.tuning_page = TuningPage(self.oc_sliders, self.profiles_page)
+        self.fan_page_host = self.fan_page
+        self.workload_page = WorkloadPage(
+            self.models_page, self.headroom_page, self.binner_page
+        )
+        self.daemon_services_page = DaemonServicesPage(self.daemon_page, self.pm_page)
+
+        #: In NAV_PAGES order, so nav row i and stack index i are the same
+        #: thing: that identity is the app's own navigation API.
         for widget in (
-            self.telemetry_hud,
-            self.oc_sliders,
-            self.fan_page,
-            self.profiles_page,
-            self.binner_page,
-            self.models_page,
-            self.headroom_page,
-            self.pm_page,
-            self.daemon_page,
+            self.dashboard_page,
+            self.tuning_page,
+            self.fan_page_host,
+            self.workload_page,
+            self.daemon_services_page,
         ):
             self.stack.addWidget(widget)
 
@@ -459,11 +658,38 @@ class MainWindow(QMainWindow):
         # "held awake" rides on the daemon_status poll the Daemon page
         # already makes; the Dashboard issues no request of its own for it.
         self.daemon_page.guard_state.connect(self._on_guard_state)
+        # The suspended share is the product's headline claim, and the
+        # Dashboard cannot measure it: this forwards the number the Sleep
+        # card read on an explicit Refresh, so the Dashboard renders it
+        # without reading a device attribute of its own.
+        self.pm_page.diagnosed.connect(self._on_pm_diagnosed)
+        # The disconnected case, as a first-class state on the Dashboard's
+        # verified values rather than only in the status bar.
+        bridge.disconnected.connect(self.telemetry_hud.set_disconnected)
+        bridge.disconnected.connect(self.oc_sliders.set_disconnected)
+        bridge.disconnected.connect(self.fan_page.set_disconnected)
 
         # binner.finished -> profile_manager.accept_profile (docs body).
         self.binner_page.sweep_finished.connect(self._on_binner_finished)
 
     # -- navigation --------------------------------------------------------
+
+    def page_names(self) -> list[str]:
+        """The nav's page names, in nav order."""
+        return list(NAV_PAGES)
+
+    def select_page(self, name: str) -> QWidget:
+        """Select a page through the app's own navigation API and return it.
+
+        Raises KeyError for an unknown name so a typo in a caller (or a test)
+        fails loudly instead of silently leaving the old page selected.
+        """
+        row = NAV_PAGES.index(name)
+        self.nav.setCurrentRow(row)
+        current = self.stack.currentWidget()
+        if current is None:
+            raise RuntimeError(f"the nav selected {name!r} but the stack has no page")
+        return current
 
     def _on_nav_changed(self, row: int) -> None:
         if row < 0:
@@ -476,6 +702,11 @@ class MainWindow(QMainWindow):
         self.banner.set_connected(True, detail=str(info.pid))
         self.connection_label.setText("connected")
         self.daemon_info_label.setText(f"tunerd pid={info.pid} v{info.version} ({info.driver})")
+        # The header carries the daemon version, so the most permanent slot
+        # on screen speaks the user's language instead of the status bar's
+        # developer vocabulary (spec sec 5).
+        self.telemetry_hud.set_daemon_version(f"daemon v{info.version}")
+        self.telemetry_hud.set_connected(True)
         self.daemon_page.set_connected(True)
         self._bridge.call("list_gpus", {}, self._on_gpus_result, self._on_gpus_error)
 
@@ -551,6 +782,10 @@ class MainWindow(QMainWindow):
         self.profiles_page.set_gpu(gpu_id)
         self.profiles_page.refresh()
         self.binner_page.set_gpu(gpu_id)
+        self.headroom_page.set_gpu(gpu_id)
+        # Only re-targets the Sleep card; it samples nothing until the user
+        # presses its Refresh, so switching GPUs stays a pure IPC action.
+        self.pm_page.set_pci_address(gpu_id)
 
     def _on_dashboard_state(self, state_dict: dict) -> None:
         """Feed the Dashboard the daemon's read-back `GpuState`."""
@@ -575,6 +810,23 @@ class MainWindow(QMainWindow):
         entry = gpus.get(self._current_gpu) if self._current_gpu else None
         holding = bool(entry.get("holding")) if isinstance(entry, dict) else None
         self.telemetry_hud.set_guard_holding(holding)
+
+    def _on_pm_diagnosed(self, diagnosis: object) -> None:
+        """Forward the Sleep card's suspended share to the Dashboard.
+
+        The Dashboard cannot measure this and must not try: reading the card's
+        power state is exactly what wakes it. The Sleep card measured it on an
+        explicit Refresh, and the value travels from there to the header's
+        Runtime PM row together with the moment it was measured
+        (`PmDiagnosis.measured_at`, stamped by the reader), so this process's
+        own measurement cannot sit on the Dashboard with no age: the row names
+        this client as the measurer and shows how long ago the read was. A
+        diagnosis with no fraction forwards None, and the Dashboard then shows
+        the dash placeholder rather than a number nobody measured.
+        """
+        fraction = getattr(diagnosis, "suspended_fraction", None)
+        measured_at = getattr(diagnosis, "measured_at", None)
+        self.telemetry_hud.set_asleep_share(fraction, measured_at=measured_at)
 
     def _on_watchdog_event(self, event: dict) -> None:
         self.alert_bar.show_event(event)

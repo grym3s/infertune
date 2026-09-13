@@ -20,6 +20,7 @@ from PySide6.QtWidgets import QApplication
 from shared.protocol import resolve_endpoint
 
 from .ipc_client import IpcBridge
+from .ui import tokens as ui_tokens
 from .ui.main_window import MainWindow
 
 log = logging.getLogger("client.app")
@@ -49,15 +50,22 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def load_stylesheet(path: str = STYLES_PATH) -> str:
-    """Read the dark theme stylesheet. Returns "" (no styling, never a
-    crash) if the file is missing so the app still runs from odd install
-    layouts; the shipped package always includes it."""
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            return f.read()
-    except OSError:
+    """Read and render the dark theme stylesheet.
+
+    `client/ui/styles.qss` is a template whose `{{TOKEN}}` placeholders are
+    filled from `client/ui/tokens.py` (docs/UI-REDESIGN-SPEC-2026-09-09.md
+    sec 2), so there is one source of truth for the palette and the spacing
+    and no raw hex in a widget can drift away from it.
+
+    Returns "" (no styling, never a crash) if the file is missing so the app
+    still runs from odd install layouts; the shipped package always includes
+    it. An unreadable file is also the only case that yields "".
+    """
+    template = ui_tokens.load_template(path)
+    if not template:
         log.warning("could not read stylesheet %s; running unstyled", path)
         return ""
+    return ui_tokens.render(template)
 
 
 def _frozen_tunerd_path() -> str | None:

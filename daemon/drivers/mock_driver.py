@@ -32,6 +32,7 @@ from shared.protocol import (
     TelemetrySample,
     TempLimits,
     TempSample,
+    verification_stamp,
 )
 from shared import safety
 
@@ -339,6 +340,15 @@ class MockDriver(BaseDriver):
             runtime_pm=RuntimePmState(status="active" if model.awake else "suspended", control="on" if model.pm_hold else "auto"),
             stock=self._is_stock(model),
             ts=self._now(),
+            #: The mock reads its own model at this instant, so this is a
+            #: genuine read-back moment for the simulated card, exactly as the
+            #: real driver stamps a hwmon/pp_od read.
+            #:
+            #: Wall clock, not the simulator's clock: `self._now()` is a
+            #: monotonic timeline (so telemetry ages are stable under a
+            #: test-injected clock), and a view computes a read-back's age
+            #: against real time, so a monotonic stamp would read as 1970.
+            verified_at=verification_stamp(time.time()),
         )
 
     # -- public test seam (never exercised by the daemon itself) ------
