@@ -26,11 +26,16 @@ from shared.protocol import JsonRpcError
 VOLTAGE_OFFSET_HARD_MIN_MV = -300
 VOLTAGE_OFFSET_HARD_MAX_MV = 0
 
-#: Fan pwm hard bounds, percent.
+#: Fan pwm hard bounds, percent. 0 is in range and is a real value rather than
+#: an "unset": a curve point of 0 commands no airflow and stops the fan on
+#: this hardware, so nothing here or downstream raises it.
 FAN_PWM_MIN_PCT = 0
 FAN_PWM_MAX_PCT = 100
 
 #: Junction temperature above which the fan pwm floor is enforced, °C.
+#: Separate mechanism from a curve value: this floor applies to a requested
+#: manual pwm at a hot junction (validate_fan_pwm_pct/clamp_fan_pwm_pct), not
+#: to a curve point, which validate_fan_curve accepts at 0 unconditionally.
 FAN_FLOOR_JUNCTION_TEMP_C = 60
 #: The pwm floor itself once junction temp exceeds FAN_FLOOR_JUNCTION_TEMP_C.
 FAN_FLOOR_PWM_PCT = 20
@@ -176,7 +181,11 @@ def validate_fan_curve(points: list[list[float]]) -> list[list[float]]:
       - at least FAN_CURVE_MIN_POINTS (2) points
       - each point is [temp_c, pwm_pct]
       - temps strictly increasing, within [0, 110] °C
-      - pwm non-decreasing, within [0, 100] %
+      - pwm non-decreasing, within [0, 100] %; a pwm of 0 is valid and
+        deliberate, because a 0 in a curve commands the fan to stop (the
+        temp-triggered FAN_FLOOR_PWM_PCT floor is a separate rule for a
+        requested manual pwm at a hot junction and never applies to a curve
+        point)
       - the last point at temp >= 90 °C must have pwm >= 80 %; if no point
         reaches 90 °C the curve itself is invalid (it would leave the card
         under-cooled near the emergency threshold), so a synthetic check is

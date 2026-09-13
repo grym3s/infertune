@@ -194,6 +194,34 @@ def test_validate_fan_curve_pwm_must_be_non_decreasing():
     safety.validate_fan_curve([[30, 50], [60, 50], [95, 85]])
 
 
+def test_validate_fan_curve_accepts_a_zero_pwm_point():
+    """A 0 in a curve is a real, deliberate value: it commands a stopped fan.
+
+    The ruling this pins: a curve may contain 0, so the project validator
+    accepts it and hands it back unchanged rather than raising it to a floor.
+    """
+    out = safety.validate_fan_curve([[30, 0], [50, 35], [95, 85]])
+    assert out == [[30.0, 0.0], [50.0, 35.0], [95.0, 85.0]]
+    assert out[0][1] == 0.0
+
+    # several 0 points in a row are fine (pwm must be non-decreasing)
+    assert safety.validate_fan_curve([[30, 0], [60, 0], [95, 90]]) == [
+        [30.0, 0.0],
+        [60.0, 0.0],
+        [95.0, 90.0],
+    ]
+
+
+def test_the_junction_floor_is_a_manual_pwm_rule_and_never_a_curve_rule():
+    """A different mechanism, kept: the temp-triggered floor applies to a
+    requested manual pwm at a hot junction, and to nothing in a curve."""
+    with pytest.raises(JsonRpcError):
+        safety.validate_fan_pwm_pct(0, junction_temp_c=70)
+    assert safety.clamp_fan_pwm_pct(0, junction_temp_c=70) == 20
+    # the same 0 written as a curve point is still valid
+    assert safety.validate_fan_curve([[70, 0], [95, 90]]) == [[70.0, 0.0], [95.0, 90.0]]
+
+
 def test_validate_fan_curve_temp_bounds():
     with pytest.raises(JsonRpcError):
         safety.validate_fan_curve([[-1, 20], [90, 85]])

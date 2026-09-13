@@ -1063,6 +1063,58 @@ def test_od_fan_card_set_fan_curve_clamps_and_resamples_out_of_range(od_fan_driv
     assert temps[-1] == 95.0
 
 
+def test_od_fan_card_never_raises_a_zero_curve_point_to_the_reported_floor(od_fan_driver):
+    """A 0 pwm in a curve is a stop command, not an out-of-range value.
+
+    The reported `FAN_CURVE(fan speed)` minimum is the firmware's floor for
+    its own automatic mode. Applying it to a committed curve is what used to
+    silently raise a user's 0, so a 0 is passed through untouched while a
+    non-zero value below the reported minimum is still clamped.
+    """
+    od_fan_driver.list_gpus()
+    handle = od_fan_driver._handles[OD_FAN_PCI_ID]
+    handle.fan_curve_pwm_range = (30.0, 100.0)
+
+    out = od_fan_driver._resample_curve_for_od(
+        handle, [[30.0, 0.0], [50.0, 35.0], [90.0, 90.0]]
+    )
+    assert out == [[30.0, 0.0], [50.0, 35.0], [90.0, 90.0]]
+    assert out[0][1] == 0.0
+
+    # unchanged for a non-zero value: the reported range still clamps those
+    assert od_fan_driver._resample_curve_for_od(handle, [[30.0, 5.0], [90.0, 90.0]]) == [
+        [30.0, 30.0],
+        [90.0, 90.0],
+    ]
+
+
+def test_od_fan_card_commits_and_reads_back_a_zero_curve_point(od_fan_driver):
+    """End to end through the OD interface: a curve containing 0 is written
+    with that 0 (not floored) and the read-back reports the 0."""
+    od_fan_driver.list_gpus()
+    fan_curve_path = od_fan_driver._handles[OD_FAN_PCI_ID].fan_curve_path
+    real_write_sysfs = od_fan_driver.write_sysfs
+    writes: list[str] = []
+
+    def tracking_write(path, value):
+        if path == fan_curve_path:
+            writes.append(value.strip())
+        return real_write_sysfs(path, value)
+
+    od_fan_driver.write_sysfs = tracking_write
+    curve = [[30, 0], [50, 35], [90, 90]]
+    try:
+        state = od_fan_driver.set_fan_curve(OD_FAN_PCI_ID, curve)
+    finally:
+        od_fan_driver.write_sysfs = real_write_sysfs
+
+    assert "0 30 0" in writes
+    assert writes[-1] == "c"
+    assert state.fan.mode == "curve"
+    assert state.fan.curve == [[30, 0], [50, 35], [90, 90]]
+    assert state.fan.curve[0][1] == 0.0
+
+
 def test_od_fan_card_manual_pwm_unsupported_without_pwm1_enable(od_fan_driver):
     """Item 2: fan_minimum_pwm is NOT manual control; without a sibling
     pwm1_enable, manual mode must raise Unsupported."""

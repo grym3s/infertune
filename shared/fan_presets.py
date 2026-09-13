@@ -11,18 +11,22 @@ get backwards:
 - There is no hwmon pwm1_enable. Curves go through gpu_od/fan_ctrl/fan_curve,
   writing an anchor selects manual mode, and resetting the table hands control
   back to the firmware.
-- The manual floor is gpu_od/fan_ctrl/fan_minimum_pwm, measured at 30 percent,
-  and the table's own OD_RANGE for fan speed is 30 to 100 percent. Anything
-  below the floor in a curve is clamped by the hardware, so a curve cannot
-  stop the fan.
-- gpu_od/fan_ctrl/fan_zero_rpm_enable exists but writes to it return ENOTSUPP,
-  so zero RPM cannot be switched on through it either.
-- A stopped fan is a property of the POWER STATE, not of the fan: the firmware
-  reaches true 0 RPM when the card suspends into D3cold. No curve, and no
-  preset, has any influence on that.
+- A 0 in a curve is a real, deliberate value: it commands no airflow, the
+  hardware honours it, and it stops the fan. The owner does this on this card
+  routinely. Nothing in this project raises a curve's 0 to a floor: the curve's
+  pwm floor is 0, and gpu_od/fan_ctrl/fan_minimum_pwm is a knob for the
+  firmware's own automatic mode, not a floor under a committed curve.
+- gpu_od/fan_ctrl/fan_zero_rpm_enable exists but writes to it return ENOTSUPP.
+  That is a statement about that attribute, not about curves: zero RPM cannot
+  be switched on through that knob, and a curve does not need it.
+- The card also reaches 0 RPM when it suspends into D3cold, because a suspended
+  card is not driving its fan. That is a property of the POWER STATE and a
+  separate mechanism; it is not a precondition for a stopped fan, and it is
+  not the only way to stop one.
 
-So a preset is a cooling policy for the band where the card is awake and
-working. None of them can make the fan stop, and none of them claim to.
+So a preset is a cooling policy, and a preset whose curve contains a 0 asks the
+fan to stop. Whether it has stopped is a READING, never an intent: the RPM the
+device reports back is the answer, and this module never prints one.
 
 Nothing here has been measured against a specific card. A preset is a
 defensible place to start, so a user does not have to design a cooling curve
@@ -88,19 +92,23 @@ WORKING_CURVE: tuple[tuple[float, float], ...] = (
     (99.0, 89.0),
 )
 
-#: The card's own manual PWM floor. Measured on this hardware:
-#: gpu_od/fan_ctrl/fan_minimum_pwm reads 30, and the OD table's OD_RANGE for
-#: fan speed is 30 to 100 percent. The hardware clamps any curve value below
-#: this, which is why no curve can stop the fan.
-FAN_MANUAL_FLOOR_PCT = 30.0
+#: The pwm floor a preset's curve may reach, in percent: 0. A curve point of 0
+#: is valid, deliberate, and honoured by this hardware, so this is the floor
+#: every preset is written against. There is no higher one, and a
+#: driver-reported manual minimum does not raise a curve point either.
+CURVE_PWM_MIN_PCT = 0.0
 
-#: False, permanently, on this class of card. Stated as a named fact so callers
-#: and tests read it here instead of each re-deriving it from a curve.
-CURVE_CAN_STOP_FAN = False
+#: True: a 0 in a curve stops the fan on this card. The owner does it
+#: routinely. An earlier revision of this module asserted the opposite (that
+#: the card clamped every curve to a 30 percent manual floor); that assertion
+#: was wrong, and this named fact is here so callers and tests read it rather
+#: than re-deriving it from a curve.
+CURVE_CAN_STOP_FAN = True
 
-#: True: a stopped fan follows from the card reaching D3cold, not from any fan
-#: setting. This is the whole reason no preset can deliver a silent idle.
-FAN_STOP_REQUIRES_D3COLD = True
+#: True, and a DIFFERENT mechanism from a stopped-by-curve fan: a suspended
+#: card is not driving its fan, so suspending into D3cold also reaches 0 RPM.
+#: It is not required for a stopped fan and a curve does not depend on it.
+FAN_STOPS_ON_D3COLD = True
 
 
 @dataclasses.dataclass(frozen=True)
@@ -112,10 +120,11 @@ class FanPreset:
     (temp_c, pwm_pct) pairs, low temperature first. `engage_c` is the
     junction temperature above which the daemon's curve controller engages;
     below it the curve is not applied at all and the firmware's own automatic
-    behaviour runs, which is a 30 percent floor while the card is awake. A
-    stopped fan comes only from the card suspending into D3cold.
-    `hysteresis_c` is the band the controller holds before it disengages
-    again.
+    behaviour runs. A point of 0 in `points` is a deliberate stop command, not
+    a missing value: it is written with the curve intact, and whether the fan
+    has actually stopped is read back as RPM rather than assumed from the
+    curve. `hysteresis_c` is the band the controller holds before it
+    disengages again.
     """
 
     workload: str
@@ -186,13 +195,12 @@ PRESETS: dict[str, FanPreset] = {
             " controller does not engage until 55 C, and above it the curve"
             " stays under the working curve at low temperatures, trading a"
             " slower temperature rise for less noise, then still meets the 80"
-            " percent floor above 90 C so a sudden load is cooled. It does NOT"
-            " deliver a silent, stopped fan and cannot: this card clamps every"
-            " curve value to its 30 percent manual floor and rejects zero-RPM"
-            " writes, so a stopped fan happens only when the card suspends into"
-            " D3cold. The 0 percent points below the threshold state the intent"
-            " of no extra airflow at idle; the hardware clamps them to 30"
-            " percent like any other value under the floor."
+            " percent floor above 90 C so a sudden load is cooled. The 0"
+            " percent points below the threshold are real values, not place"
+            " holders: a 0 in a curve commands no airflow and stops the fan on"
+            " this card, which is exactly what this preset asks for at a light"
+            " idle. Whether the fan has stopped is a reading, so the reported"
+            " RPM says what the device did; this text claims nothing about it."
         ),
     ),
 }

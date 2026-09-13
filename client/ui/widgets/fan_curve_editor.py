@@ -21,6 +21,12 @@ Curve validation reuses `shared.safety.validate_fan_curve` directly so the
 exact SAFETY.md S1 rules (>= 2 points, strictly increasing temps in
 0..110C, non-decreasing pwm, >=90C points >= 80% pwm) are enforced
 identically to the daemon.
+
+A 0 in a curve is a real value in this editor: it is accepted, kept through
+every clamp, and sent as-is, because a 0 commands the fan to stop and this
+hardware honours it. Nothing here raises it to a floor, and the editor never
+claims the fan has stopped: the RPM read-back says what the device did, and
+that read-out is the only place a stopped fan is ever stated.
 """
 
 from __future__ import annotations
@@ -66,6 +72,14 @@ TEMP_AXIS_MIN_C = float(safety.FAN_CURVE_TEMP_MIN_C)
 TEMP_AXIS_MAX_C = float(safety.FAN_CURVE_TEMP_MAX_C)
 PWM_AXIS_MIN_PCT = float(safety.FAN_PWM_MIN_PCT)
 PWM_AXIS_MAX_PCT = float(safety.FAN_PWM_MAX_PCT)
+
+#: The pwm floor this editor enforces on a curve point and on the manual
+#: control: 0. A 0 is a deliberate stop command, not a missing or unset value,
+#: and this hardware honours it, so nothing here raises it. This is
+#: deliberately NOT `Limits.fan_pwm_pct.min`: that reports a driver range for
+#: manual pwm, and adopting it as a curve floor is exactly how a 0 gets
+#: silently raised back to a floor. See `_on_limits_loaded`.
+CURVE_PWM_MIN_PCT = float(safety.FAN_PWM_MIN_PCT)
 
 #: A curve to seed a fresh editor when the daemon has no curve on file yet
 #: (fan.mode != "curve" or fan.curve is None). Mirrors shared.profiles'
@@ -162,7 +176,6 @@ class FanCurveEditor(QWidget):
         self._baseline_pwm = self.manual_pwm
         self._baseline_points = [list(p) for p in self._points]
 
-        self._fan_pwm_min = PWM_AXIS_MIN_PCT
         self._fan_pwm_max = PWM_AXIS_MAX_PCT
 
         #: The curve's own sec 4 state. Starts unverified: nothing has been
@@ -263,7 +276,7 @@ class FanCurveEditor(QWidget):
 
         controls.addWidget(QLabel("Manual PWM:"), 1, 0)
         self.manual_slider = QSlider(Qt.Horizontal)
-        self.manual_slider.setRange(int(PWM_AXIS_MIN_PCT), int(PWM_AXIS_MAX_PCT))
+        self.manual_slider.setRange(int(CURVE_PWM_MIN_PCT), int(PWM_AXIS_MAX_PCT))
         self.manual_slider.setValue(self.manual_pwm)
         self.manual_slider.valueChanged.connect(self._on_manual_slider_changed)
         self.manual_slider.setEnabled(self.mode == "manual")
@@ -370,7 +383,11 @@ class FanCurveEditor(QWidget):
 
     def _on_limits_loaded(self, limits: dict) -> None:
         fan_range = limits.get("fan_pwm_pct") or {}
-        self._fan_pwm_min = float(fan_range.get("min", PWM_AXIS_MIN_PCT))
+        # Only the ceiling follows the driver. The floor does NOT: a
+        # driver-reported manual-pwm minimum must never become a curve floor,
+        # because a 0 in a curve is a deliberate stop this hardware honours
+        # (see CURVE_PWM_MIN_PCT). Taking that minimum as the floor is exactly
+        # how a dragged or set 0 used to be silently raised.
         self._fan_pwm_max = float(fan_range.get("max", PWM_AXIS_MAX_PCT))
 
     def _on_state_loaded(self, state: dict) -> None:
@@ -452,6 +469,10 @@ class FanCurveEditor(QWidget):
         pwm = sample.fan_pwm_pct
         rpm = sample.fan_rpm
         junction = sample.temp_c.junction
+        # These are read-outs, not claims. A curve containing a 0 asks the fan
+        # to stop, and the RPM below is the only thing that says whether it
+        # did: 0 renders as a measured 0, anything else renders as the speed
+        # the device reported. Nothing on this page asserts a stopped fan.
         self.pwm_hero.set_value(pwm, decimals=0)
         self.rpm_hero.set_value(rpm, decimals=0)
         self.junction_hero.set_value(junction, decimals=0)
@@ -504,7 +525,7 @@ class FanCurveEditor(QWidget):
     def _on_node_moved(self, node: _NodeMarker) -> None:
         pos = node.pos()
         temp = safety.clamp(float(pos[0]), TEMP_AXIS_MIN_C, TEMP_AXIS_MAX_C)
-        pwm = safety.clamp(float(pos[1]), self._fan_pwm_min, self._fan_pwm_max)
+        pwm = safety.clamp(float(pos[1]), CURVE_PWM_MIN_PCT, self._fan_pwm_max)
         if (temp, pwm) != (pos[0], pos[1]):
             node.setPos(temp, pwm)  # no-op if already equal; avoids recursion
         self._points[node.index] = [temp, pwm]
@@ -526,7 +547,7 @@ class FanCurveEditor(QWidget):
 
     def _add_node(self, temp: float, pwm: float) -> None:
         temp = safety.clamp(temp, TEMP_AXIS_MIN_C, TEMP_AXIS_MAX_C)
-        pwm = safety.clamp(pwm, self._fan_pwm_min, self._fan_pwm_max)
+        pwm = safety.clamp(pwm, CURVE_PWM_MIN_PCT, self._fan_pwm_max)
         self._points.append([temp, pwm])
         self._rebuild_nodes()
         self._selected_index = len(self._points) - 1
@@ -566,7 +587,7 @@ class FanCurveEditor(QWidget):
             super().keyPressEvent(event)
             return
         temp = safety.clamp(temp, TEMP_AXIS_MIN_C, TEMP_AXIS_MAX_C)
-        pwm = safety.clamp(pwm, self._fan_pwm_min, self._fan_pwm_max)
+        pwm = safety.clamp(pwm, CURVE_PWM_MIN_PCT, self._fan_pwm_max)
         self._points[self._selected_index] = [temp, pwm]
         self._nodes[self._selected_index].setPos(temp, pwm)
         self._redraw()
@@ -615,7 +636,10 @@ class FanCurveEditor(QWidget):
         self._update_validity()
 
     def _on_manual_slider_changed(self, value: int) -> None:
-        self.manual_pwm = int(safety.clamp_fan_pwm_pct(value))
+        # The manual control reaches 0 for the same reason a curve point does:
+        # 0 is a deliberate stop, so the floor here is 0 rather than any
+        # driver-reported or temperature-based minimum.
+        self.manual_pwm = int(safety.clamp(value, CURVE_PWM_MIN_PCT, PWM_AXIS_MAX_PCT))
         self.manual_value_label.setText(f"{self.manual_pwm}%")
 
     # -- Apply / Revert / Reset ---------------------------------------------

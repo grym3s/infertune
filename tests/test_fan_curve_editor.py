@@ -3,6 +3,11 @@
 events and asserts the model changed and stayed clamped, an invalid curve
 disables Apply, and Apply results in a read-back state whose curve equals
 the edited one.
+
+It also pins the 0 pwm ruling end to end: a dragged, set or nudged point of 0
+stays 0 through every clamp and comes back as 0 from the daemon's read-back,
+the manual control reaches 0, and the RPM read-out reports what the device
+says (0 or otherwise) instead of claiming the fan has stopped.
 """
 
 from __future__ import annotations
@@ -15,6 +20,7 @@ import pytest
 pytest.importorskip("pytestqt")
 
 from PySide6.QtCore import QPoint, Qt
+from PySide6.QtWidgets import QLabel
 
 from client.ipc_client import IpcBridge
 from client.ui.widgets.fan_curve_editor import FanCurveEditor
@@ -23,6 +29,7 @@ from daemon.ipc_server import IpcServer
 from daemon.state import DaemonState
 from daemon.watchdog import Watchdog
 from shared import safety
+from shared.protocol import ClockSample, TelemetrySample, TempSample
 
 
 class _DaemonThread:
@@ -296,3 +303,139 @@ def test_keyboard_nudge_moves_selected_node(qtbot, connected_bridge, daemon_thre
     after = editor.points[1]
     assert after[1] == before[1] + 1.0
     assert after[0] == before[0]
+
+
+# ---------------------------------------------------------------------------
+# The 0 pwm ruling: 0 is a real value, and the read-back is what speaks
+# ---------------------------------------------------------------------------
+
+
+def _sample(gpu: str, *, rpm: float | None, pwm: float | None, junction: float = 42.0):
+    """One synthetic telemetry sample, shaped exactly like the daemon's."""
+    return TelemetrySample(
+        gpu=gpu,
+        ts=100.0,
+        awake=True,
+        temp_c=TempSample(junction=junction, edge=junction - 7.0, memory=junction - 2.0),
+        power_w=180.0,
+        fan_rpm=rpm,
+        fan_pwm_pct=pwm,
+        clock_mhz=ClockSample(gfx=2100.0, mem=1200.0),
+        busy_pct=85.0,
+        vram_used_mb=4096.0,
+        voltage_mv=812.0,
+    )
+
+
+def test_drag_to_the_bottom_keeps_a_zero_and_the_daemon_reads_it_back(
+    qtbot, connected_bridge, daemon_thread
+):
+    """End to end: the editor keeps a dragged 0, the daemon commits it, and
+    the read-back returns the 0 instead of a floor."""
+    gpu = daemon_thread.gpu_ids[0]
+    editor = FanCurveEditor(connected_bridge, gpu)
+    qtbot.addWidget(editor)
+    editor.resize(600, 400)
+    editor.show()
+    qtbot.waitExposed(editor)
+
+    _drag_node(qtbot, editor, 0, dx_data=-500.0, dy_data=-500.0)
+
+    assert editor._points[0][1] == 0.0
+    assert editor.is_valid
+
+    expected = editor.points
+    with qtbot.waitSignal(editor.applied, timeout=5000) as blocker:
+        editor.apply()
+
+    state = blocker.args[0]
+    assert state.fan.mode == "curve"
+    got = [list(p) for p in state.fan.curve]
+    assert got == expected
+    assert got[0][1] == 0.0
+    # The receipt describes the read-back; it never asserts a stopped fan.
+    assert "fan curve" in editor.acknowledgement_text()
+    assert "stopped" not in editor.acknowledgement_text().lower()
+
+
+def test_a_reported_manual_minimum_does_not_floor_a_curve_point(
+    qtbot, connected_bridge, daemon_thread
+):
+    """`Limits.fan_pwm_pct.min` is a manual-pwm range, not a curve floor: a
+    dragged, added or nudged 0 stays 0 even when a daemon reports min=30."""
+    gpu = daemon_thread.gpu_ids[0]
+    editor = FanCurveEditor(connected_bridge, gpu)
+    qtbot.addWidget(editor)
+
+    editor._on_limits_loaded({"fan_pwm_pct": {"min": 30.0, "max": 100.0}})
+    assert editor._fan_pwm_max == 100.0
+    # the floor attribute that used to hold the reported minimum is gone
+    assert not hasattr(editor, "_fan_pwm_min")
+
+    editor._add_node(20.0, 0.0)
+    assert [20.0, 0.0] in editor.points
+    index = editor._points.index([20.0, 0.0])
+
+    # dragging below the reported minimum keeps 0, not 30
+    editor._nodes[index].setPos(20.0, -12.0)
+    assert editor._points[index] == [20.0, 0.0]
+
+    # nudging down through 0 stays at 0
+    editor._select_node(index)
+    qtbot.keyClick(editor, Qt.Key_Down)
+    qtbot.keyClick(editor, Qt.Key_Down)
+    assert editor._points[index] == [20.0, 0.0]
+
+
+def test_manual_control_reaches_zero_and_reads_back_zero(
+    qtbot, connected_bridge, daemon_thread
+):
+    """The manual path reaches 0 for the same reason a curve point does."""
+    gpu = daemon_thread.gpu_ids[0]
+    editor = FanCurveEditor(connected_bridge, gpu)
+    qtbot.addWidget(editor)
+
+    assert editor.manual_slider.minimum() == 0
+    editor.mode_combo.setCurrentText("manual")
+    editor.manual_slider.setValue(0)
+    assert editor.manual_pwm == 0
+
+    with qtbot.waitSignal(editor.applied, timeout=5000) as blocker:
+        editor.apply()
+
+    state = blocker.args[0]
+    assert state.fan.mode == "manual"
+    assert state.fan.pwm_pct == 0
+
+
+@pytest.mark.parametrize("rpm", [0.0, 1900.0])
+def test_the_rpm_readout_reports_the_device_not_the_curve(
+    qtbot, connected_bridge, daemon_thread, rpm
+):
+    """The page never claims the fan has stopped. A curve that asks for 0 is
+    followed by whatever RPM the device reports: 0 as a reading, or the speed
+    the fan is still turning at."""
+    gpu = daemon_thread.gpu_ids[0]
+    editor = FanCurveEditor(connected_bridge, gpu)
+    qtbot.addWidget(editor)
+
+    editor._points = [
+        [30.0, 0.0],
+        [50.0, 35.0],
+        [65.0, 50.0],
+        [80.0, 70.0],
+        [90.0, 85.0],
+    ]
+    editor._rebuild_nodes()
+    editor._update_validity()
+    assert editor.is_valid
+
+    editor.update_telemetry(_sample(gpu, rpm=rpm, pwm=0.0))
+
+    assert editor.pwm_hero.text() == "0"
+    assert editor.rpm_hero.text() == ("0" if rpm == 0.0 else "1900")
+
+    # and no label anywhere on the page asserts a stopped fan
+    blob = " ".join(label.text() for label in editor.findChildren(QLabel)).lower()
+    assert blob.strip()
+    assert "stopped" not in blob

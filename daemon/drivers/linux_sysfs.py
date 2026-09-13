@@ -97,10 +97,17 @@ Writing a curve is "N temp pwm" per point (plain integers, no C/% suffix)
 followed by "c" to commit; "r" resets to the firmware default curve. This
 driver treats `fan_curve`'s existence as `supports.fan_control = True` and
 prefers it over the legacy `pwm1_enable` path for curve/auto mode whenever
-present; `gpu_od/fan_ctrl/fan_minimum_pwm` is a firmware floor knob, not a
-manual-pwm control, so manual mode is Unsupported on a card that only has
+present; `gpu_od/fan_ctrl/fan_minimum_pwm` is a firmware floor knob for the
+firmware's own automatic mode, not a manual-pwm control, so manual mode is
+Unsupported on a card that only has
 this interface (curve and auto still work) -- manual pwm requires a
 `pwm1_enable` sibling.
+
+A curve point's pwm of 0 is passed through to the write untouched (see
+`_resample_curve_for_od`): a 0 stops the fan on this hardware, so it is a
+deliberate command and not a value to be raised. The committed curve is read
+back from the file afterwards, so what the firmware did with it is reported
+rather than assumed.
 """
 
 from __future__ import annotations
@@ -1732,16 +1739,27 @@ class LinuxSysfsDriver(BaseDriver):
         `handle.fan_curve_max_points` points (docs card body item 2). The
         result stays monotonic in both temp and pwm because the input is
         already monotonic and clamping/resampling both preserve order.
+
+        A pwm of 0 is never clamped upward. A 0 in a curve is a deliberate
+        stop command rather than an out-of-range value, and this hardware
+        honours it; the reported `FAN_CURVE(fan speed)` minimum is the
+        firmware's floor for its own automatic mode, so applying it here would
+        raise every 0 in a caller's curve back to that floor. The read-back
+        after the commit is what reports what the firmware actually did.
         """
         clamped: list[list[float]] = []
         temp_lo, temp_hi = handle.fan_curve_temp_range or (0.0, 110.0)
         pwm_lo, pwm_hi = handle.fan_curve_pwm_range or (0.0, 100.0)
         for temp, pwm in curve:
-            clamped.append([safety.clamp(temp, temp_lo, temp_hi), safety.clamp(pwm, pwm_lo, pwm_hi)])
+            out_pwm = pwm if pwm <= 0.0 else safety.clamp(pwm, pwm_lo, pwm_hi)
+            clamped.append([safety.clamp(temp, temp_lo, temp_hi), out_pwm])
 
         # Clamping can collapse distinct temps to the same clamped value
         # (e.g. two low-temp points both floored to temp_lo); merge those,
-        # keeping the higher pwm so the non-decreasing rule still holds.
+        # keeping the higher pwm so the non-decreasing rule still holds. This
+        # is a slot merge, not a floor: it only triggers when two points end
+        # up at the same clamped temperature (a curve reaching past the card's
+        # reported temp maximum), and it cools rather than stalls.
         deduped: list[list[float]] = []
         for temp, pwm in clamped:
             if deduped and deduped[-1][0] == temp:
