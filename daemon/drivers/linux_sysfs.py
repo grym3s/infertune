@@ -960,11 +960,13 @@ class LinuxSysfsDriver(BaseDriver):
         can read far below the truth.
 
         It is called only when the fdinfo scan came back incomplete for this
-        device, at most once per `Watchdog.GUARD_CONFIRM_INTERVAL_S`, and
-        only on a card the watchdog has already confirmed awake:
-        `_mem_info_bytes` re-checks that and returns None on a suspended
-        card, so this can never wake one (docs/SAFETY.md S2/S7). On a
-        complete scan, which is every scan on a machine with no
+        device, at most one ATTEMPT per `Watchdog.GUARD_CONFIRM_INTERVAL_S`
+        (the interval bounds how often this PM-referencing attribute may be
+        touched, so it holds for a call that returns None exactly as it does
+        for one that answers), and only on a card the watchdog has already
+        confirmed awake: `_mem_info_bytes` re-checks that and returns None on
+        a suspended card, so this can never wake one (docs/SAFETY.md S2/S7).
+        On a complete scan, which is every scan on a machine with no
         unattributable client of this card, it is never called at all and the
         card's measured D3cold behaviour is untouched.
         """

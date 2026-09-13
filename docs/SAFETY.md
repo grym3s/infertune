@@ -114,11 +114,18 @@ VRAM than GTT could absorb inside the resume path.
   flapping around a single line.
 - VRAM in use is measured from a **PM-safe** source: on Linux the DRM fdinfo
   blocks under `/proc/<pid>/fdinfo/<fd>` (`daemon/drivers/procfs_vram.py`),
-  which open no device and take no runtime-PM reference. The guard must never
-  read `mem_info_vram_used` on its poll path: that attribute re-arms the 5 s
-  autosuspend timer, and measured on this machine a once-a-second read pinned
-  the card in D0 for a whole 90 s window (0 ms asleep, fan 2044 RPM) where the
-  same window with the daemon stopped was ~100% asleep.
+  which open no device and take no runtime-PM reference. That source is the
+  guard's poll path, and it never reads `mem_info_vram_used`: the attribute
+  re-arms the 5 s autosuspend timer, and measured on this machine a
+  once-a-second read pinned the card in D0 for a whole 90 s window (0 ms
+  asleep, fan 2044 RPM) where the same window with the daemon stopped was
+  ~100% asleep. The one read of that attribute on the poll path is the
+  conditional coverage confirm below, and it is not at poll rate: it happens
+  only when the PM-safe scan came back incomplete **for this device**, at
+  most one attempt per `GUARD_CONFIRM_INTERVAL_S` (60 s), and never on a
+  suspended card. The pattern that pinned the card was the 1 Hz read; one
+  bounded attempt, in the single state where the scan is blind and being
+  wrong freezes the machine, is not that.
 - Total GTT (`mem_info_gtt_total`) is PM-referencing but static, so it is read
   at most once per device, while awake, and cached from then on. A suspended
   card is never measured at all: an existing hold is kept using the last value
@@ -150,11 +157,14 @@ VRAM than GTT could absorb inside the resume path.
     card's gap. Without this, one unrelated process's fd holds this card awake
     forever.
   - An **incomplete measurement is not a number the guard acts on**, in either
-    direction, with one exception: a lower bound that already meets the engage
-    threshold **engages** (the truth is at least that large, so it cannot be
-    wrong). Anything else incomplete is a cannot-evaluate: it never releases a
-    hold, and it is never read as an idle card either. An 831 KB scan against
-    a 14.9 GB threshold is reported, not quietly passed over.
+    direction, with one exception: a measurement that does not cover the
+    device but already meets the engage threshold **engages** the hold.
+    Holding cannot be wrong there: for a lower bound the truth is at least
+    that large, and the confirm-disagreement case below publishes the larger
+    of two disagreeing sources, which is above the truth as well. Anything
+    else incomplete is a cannot-evaluate: it never releases a hold, and it is
+    never read as an idle card either. An 831 KB scan against a 14.9 GB
+    threshold is reported, not quietly passed over.
   - An incomplete measurement **obliges the guard to obtain a complete one**,
     which is the confirm below. That is the terminating path out of every
     hold: the invariant is that no hold depends on another process's
@@ -171,8 +181,8 @@ VRAM than GTT could absorb inside the resume path.
     awake more often and buy nothing.
 - **The coverage confirm is conditional, not scheduled, and not
   configurable.** The device-wide `mem_info_vram_used` is read when, and only
-  when, the PM-safe scan came back incomplete **for this device**, at most
-  once per `Watchdog.GUARD_CONFIRM_INTERVAL_S` (60 s), and only on a card
+  when, the PM-safe scan came back incomplete **for this device**, at most one
+  attempt per `Watchdog.GUARD_CONFIRM_INTERVAL_S` (60 s), and only on a card
   already confirmed awake. It never wakes a sleeping card. There is no
   tradeoff to configure, because the read costs no sleep in the states that
   need it: while a hold is in force `power/control` is already `on`, so there
@@ -182,8 +192,18 @@ VRAM than GTT could absorb inside the resume path.
   cycle is an unattributable client on an awake, unheld card, which is exactly
   the state where being wrong freezes the machine. A confirmed measurement
   says in its own reason which source its number came from, and reports a
-  disagreement between the two rather than hiding it behind a `max()`; a
-  failed confirm changes nothing and does not consume the interval.
+  disagreement between the two rather than hiding it behind a `max()`; the
+  interval bounds **attempts**, not answers, so a confirm that fails or
+  returns nothing changes no measurement, is not published as a confirmation,
+  and still consumes the interval: an attempt that took no PM reference may
+  not license another attempt on the next poll, or a driver whose
+  `mem_info_vram_used` exists but errors would be read at 1 Hz, which is the
+  read this whole section exists to prevent. When the two sources disagree
+  with the per-client sum larger, the larger is what the guard acts on but the
+  published measurement does **not** claim to be device-wide: it stays
+  incomplete and keeps the scan's gap kinds, so it can engage a hold and
+  cannot release one. Withholding that release is the conservative direction,
+  and it keeps the single release rule in the bullet above intact.
 - A missing measurement is `None`, never a fabricated 0, and a cannot-evaluate
   result never drops an existing hold.
 - The guard only ever writes `power/control`; it never touches fan, voltage or
