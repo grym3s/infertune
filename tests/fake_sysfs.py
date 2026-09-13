@@ -125,6 +125,18 @@ def _symlink_driver(device_dir: pathlib.Path, driver_name: str, sysfs_root: path
     driver_link.symlink_to(drivers_dir)
 
 
+def _symlink_drm_node(node: str, device_dir: pathlib.Path, sysfs_root: pathlib.Path) -> None:
+    """Add `/sys/class/drm/<node>/device -> <device_dir>`, the link the
+    PM-safe VRAM scan `readlink()`s to find out which card a `/dev/dri/<node>`
+    fd belongs to (`daemon/drivers/procfs_vram.py`)."""
+    node_dir = sysfs_root / "class" / "drm" / node
+    node_dir.mkdir(parents=True, exist_ok=True)
+    link = node_dir / "device"
+    if link.exists() or link.is_symlink():
+        link.unlink()
+    link.symlink_to(device_dir)
+
+
 def build_fake_sysfs(
     tmp_path: pathlib.Path,
     discrete_suspended: bool = False,
@@ -139,10 +151,16 @@ def build_fake_sysfs(
 
     discrete_dir = pci_devices / DISCRETE_PCI_ID
     _build_discrete_card(discrete_dir, sysfs_root, suspended=discrete_suspended)
+    # The DRM nodes, as the real machine numbers them: the discrete card is
+    # card0/renderD128, the iGPU card1/renderD129.
+    _symlink_drm_node("card0", discrete_dir, sysfs_root)
+    _symlink_drm_node("renderD128", discrete_dir, sysfs_root)
 
     if include_igpu:
         igpu_dir = pci_devices / IGPU_PCI_ID
         _build_igpu(igpu_dir, sysfs_root)
+        _symlink_drm_node("card1", igpu_dir, sysfs_root)
+        _symlink_drm_node("renderD129", igpu_dir, sysfs_root)
 
     if include_od_fan_card:
         od_fan_dir = pci_devices / OD_FAN_PCI_ID

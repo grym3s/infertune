@@ -42,25 +42,25 @@ class VramInUseMeasurement:
     always safe to log, so an unknown measurement can be reported honestly
     instead of being turned into a fabricated 0.
 
-    `sources` names the source(s) that actually contributed (for example
-    `("procfs-drm-fdinfo",)`), so a caller and the UI can see what the number
-    was built from rather than trusting an anonymous integer.
-
     `complete` says whether that measurement covers the whole device. False
     means the value is a LOWER BOUND: the scan is known to have missed
-    something (an unreadable process, a client with no VRAM field), so the
-    true figure is at least `bytes` and may be higher. The eviction guard
-    treats a lower bound accordingly: it may engage a hold on one (the true
-    value is at least as large, so engaging stays on the safe side) but it
-    must never release a hold on one, because releasing on an
-    under-measurement is exactly the direction that recreates the freeze.
-    A measurement with `bytes is None` is never complete.
+    something on THIS device (an unreadable process, a client with no VRAM
+    field), so the true figure is at least `bytes` and may be higher. A
+    measurement with `bytes is None` is never complete.
+
+    `gaps` names the KINDS of coverage hole the scan hit, as stable slugs
+    (`"unattributable-fd"`, `"fieldless-client"`, ...), never counts or byte
+    totals. It is what the caller keys its log de-duplication on: the reason
+    string carries live numbers and so changes on nearly every poll, while
+    the set of gap kinds is stable for as long as the situation is. A
+    complete measurement has no gaps, and a measurement with gaps is not
+    complete; both directions are enforced below.
     """
 
     bytes: int | None
     reason: str
-    sources: tuple[str, ...] = ()
     complete: bool = False
+    gaps: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.reason, str) or not self.reason.strip():
@@ -69,6 +69,8 @@ class VramInUseMeasurement:
             raise ValueError(f"VRAM in use cannot be negative ({self.bytes})")
         if self.bytes is None and self.complete:
             raise ValueError("an unknown VRAM-in-use measurement cannot be complete")
+        if self.complete and self.gaps:
+            raise ValueError(f"a complete VRAM-in-use measurement cannot have gaps ({self.gaps})")
 
 
 class BaseDriver(ABC):
@@ -230,8 +232,9 @@ class BaseDriver(ABC):
         The result is a `VramInUseMeasurement`: `.bytes` is the measurement,
         or None when it cannot be taken, with `.reason` always explaining
         which. None never means zero; a caller must not substitute one.
-        `.sources` and `.complete` say what the number was built from and
-        whether it covers the whole device (see `VramInUseMeasurement`).
+        `.complete` and `.gaps` say whether the number covers the whole
+        device and, if not, what kind of hole it has (see
+        `VramInUseMeasurement`).
         """
         return VramInUseMeasurement(
             None,
@@ -242,18 +245,23 @@ class BaseDriver(ABC):
         """Device-wide VRAM in use on `gpu` in bytes, from a PM-REFERENCING
         source, or None when it is unavailable.
 
-        This is the opt-in coverage confirm for the eviction guard, and it is
-        deliberately NOT PM-safe: on Linux it reads amdgpu's
-        `mem_info_vram_used`, which takes a runtime-PM reference and re-arms
-        the card's 5 s autosuspend timer. It exists because the PM-safe
-        fdinfo aggregate cannot see clients that allocate through ROCm/KFD,
-        so on an AI box the safe source can read far below the truth.
+        This is the eviction guard's coverage confirm, and it is deliberately
+        NOT PM-safe: on Linux it reads amdgpu's `mem_info_vram_used`, which
+        takes a runtime-PM reference and re-arms the card's 5 s autosuspend
+        timer. It exists because the PM-safe fdinfo aggregate cannot see
+        clients that allocate through ROCm/KFD, so on an AI box the safe
+        source can read far below the truth.
 
-        Contract for callers (docs/SAFETY.md S7): call this at most once per
-        configured confirm interval (>= 60 s), only after `is_awake()` has
-        confirmed the card is already active, and never as a way to wake a
-        sleeping card. It is off by default; a driver that has no such source
-        returns None.
+        Contract for callers (docs/SAFETY.md S7): call this only when the
+        PM-safe measurement came back incomplete for this device, at most
+        once per `Watchdog.GUARD_CONFIRM_INTERVAL_S`, only after `is_awake()`
+        has confirmed the card is already active, and never as a way to wake
+        a sleeping card. A driver that has no such source returns None, and
+        its PM-safe measurement had then better never be incomplete.
+
+        A driver implementing this MUST be able to answer for a device whose
+        VRAM its PM-safe source cannot fully see: it is the only terminating
+        path out of a hold taken over an unattributable client.
         """
         return None
 

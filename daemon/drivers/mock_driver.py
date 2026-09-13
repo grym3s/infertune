@@ -380,7 +380,6 @@ class MockDriver(BaseDriver):
         return VramInUseMeasurement(
             measured,
             f"simulated VRAM in use on {gpu}",
-            sources=("mock-simulated",),
             complete=True,
         )
 
@@ -388,10 +387,10 @@ class MockDriver(BaseDriver):
         """Device-wide VRAM in use, standing in for `mem_info_vram_used`.
 
         The mock's PM-safe measurement already covers the whole simulated
-        device, so this returns the same number; it exists so the opt-in
-        confirm path can be exercised without real hardware. Like the real
-        one it is only ever called on an awake card, at most once per
-        confirm interval.
+        device, so this returns the same number; it exists so the confirm
+        path can be exercised without real hardware. Like the real one it is
+        only ever called on an awake card, and only when a PM-safe
+        measurement came back incomplete, which the mock's own never is.
         """
         model = self._model(gpu)
         self._step(model)

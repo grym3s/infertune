@@ -7,9 +7,6 @@ lines ignored), matching the format the sibling r9700-tunerd daemon uses:
     EVICT_GUARD=1
     # hold the card awake once VRAM in use reaches this fraction of GTT
     EVICT_GUARD_MARGIN=0.90
-    # optional: confirm the PM-safe measurement against the device-wide
-    # mem_info_vram_used this often, in seconds (0 = off, minimum 60)
-    EVICT_GUARD_CONFIRM_S=0
 
 The path defaults to `/etc/tunerd/tunerd.conf` and can be overridden with
 the `TUNERD_CONFIG` environment variable. A missing file, a missing key, or
@@ -39,22 +36,9 @@ CONFIG_PATH_ENV = "TUNERD_CONFIG"
 EVICT_GUARD_KEY = "EVICT_GUARD"
 #: Key setting the eviction guard's engage margin (fraction of total GTT).
 EVICT_GUARD_MARGIN_KEY = "EVICT_GUARD_MARGIN"
-#: Key enabling the opt-in, low-rate coverage confirm, in seconds (0 = off).
-EVICT_GUARD_CONFIRM_KEY = "EVICT_GUARD_CONFIRM_S"
 
 #: Documented default for EVICT_GUARD: enabled.
 EVICT_GUARD_DEFAULT_ENABLED = True
-
-#: Documented default for EVICT_GUARD_CONFIRM_S: 0, the confirm is OFF.
-#: With it off the guard's poll path touches no PM-referencing file at all
-#: and the card can reach D3cold, which is the whole point of the procfs
-#: measurement (docs/SAFETY.md S7).
-EVICT_GUARD_CONFIRM_DEFAULT_S = 0
-#: Smallest confirm interval the config will accept. The confirm reads
-#: `mem_info_vram_used`, which re-arms the card's 5 s autosuspend timer, so
-#: anything faster than a minute starts eating measurable sleep. At 60 s the
-#: card can still sleep about 55 s out of every 60.
-EVICT_GUARD_CONFIRM_MIN_S = 60
 
 #: The tokens EVICT_GUARD accepts, per the sibling daemon's format.
 _TRUE_TOKENS = ("1",)
@@ -73,9 +57,6 @@ class DaemonConfig:
 
     evict_guard: bool = EVICT_GUARD_DEFAULT_ENABLED
     evict_guard_margin: float = safety.EVICT_GUARD_MARGIN_DEFAULT
-    #: Seconds between opt-in `mem_info_vram_used` coverage confirms; 0 (the
-    #: default) means no confirm at all. See `EVICT_GUARD_CONFIRM_DEFAULT_S`.
-    evict_guard_confirm_s: int = EVICT_GUARD_CONFIRM_DEFAULT_S
     problems: tuple[str, ...] = ()
 
 
@@ -119,11 +100,10 @@ def load_config_dict(path: str | None = None) -> dict[str, str]:
 def validate_daemon_config(raw: dict[str, str]) -> DaemonConfig:
     """Validate a parsed config dict, collecting problems.
 
-    EVICT_GUARD accepts exactly "0" or "1" (default 1, enabled),
-    EVICT_GUARD_MARGIN must satisfy `shared.safety.validate_evict_guard_margin`,
-    and EVICT_GUARD_CONFIRM_S must be 0 (off, the default) or at least
-    `EVICT_GUARD_CONFIRM_MIN_S` seconds. Any rejected value falls back to its
-    default and contributes one line to `DaemonConfig.problems`.
+    EVICT_GUARD accepts exactly "0" or "1" (default 1, enabled) and
+    EVICT_GUARD_MARGIN must satisfy `shared.safety.validate_evict_guard_margin`.
+    Any rejected value falls back to its default and contributes one line to
+    `DaemonConfig.problems`.
     """
     problems: list[str] = []
 
@@ -161,31 +141,9 @@ def validate_daemon_config(raw: dict[str, str]) -> DaemonConfig:
                     f"using default {safety.EVICT_GUARD_MARGIN_DEFAULT}"
                 )
 
-    confirm_s = EVICT_GUARD_CONFIRM_DEFAULT_S
-    if EVICT_GUARD_CONFIRM_KEY in raw:
-        token = raw[EVICT_GUARD_CONFIRM_KEY]
-        try:
-            candidate = int(token)
-        except ValueError:
-            problems.append(
-                f"{EVICT_GUARD_CONFIRM_KEY}={token!r} is not a whole number of seconds; "
-                f"using default {EVICT_GUARD_CONFIRM_DEFAULT_S} (no confirm)"
-            )
-        else:
-            if candidate == 0 or candidate >= EVICT_GUARD_CONFIRM_MIN_S:
-                confirm_s = candidate
-            else:
-                problems.append(
-                    f"{EVICT_GUARD_CONFIRM_KEY}={token!r} is below the minimum "
-                    f"{EVICT_GUARD_CONFIRM_MIN_S}s (a faster confirm would re-arm the "
-                    f"card's autosuspend timer and stop it sleeping); "
-                    f"using default {EVICT_GUARD_CONFIRM_DEFAULT_S} (no confirm)"
-                )
-
     return DaemonConfig(
         evict_guard=enabled,
         evict_guard_margin=margin,
-        evict_guard_confirm_s=confirm_s,
         problems=tuple(problems),
     )
 
