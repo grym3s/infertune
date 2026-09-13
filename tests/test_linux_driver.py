@@ -21,6 +21,8 @@ from shared.protocol import (
     LIMITS_SOURCE_UNKNOWN,
     JsonRpcError,
 )
+
+from shared import safety
 from tests.fake_sysfs import (
     DISCRETE_PCI_ID,
     IGPU_PCI_ID,
@@ -1113,6 +1115,28 @@ def test_od_fan_card_commits_and_reads_back_a_zero_curve_point(od_fan_driver):
     assert state.fan.mode == "curve"
     assert state.fan.curve == [[30, 0], [50, 35], [90, 90]]
     assert state.fan.curve[0][1] == 0.0
+
+
+def test_a_zero_curve_point_survives_every_clamp_to_the_committed_curve(od_fan_driver):
+    """One curve, every clamp on the way to the card: the project validator,
+    the card-reported range clamp, the resample to the five hardware slots, the
+    write, the commit and the read-back all hand the 0 back unchanged, even when
+    the card reports a higher floor for its own automatic mode."""
+    od_fan_driver.list_gpus()
+    handle = od_fan_driver._handles[OD_FAN_PCI_ID]
+    handle.fan_curve_pwm_range = (30.0, 100.0)
+
+    curve = safety.validate_fan_curve([[30, 0], [50, 35], [70, 60], [95, 92]])
+    assert curve[0] == [30.0, 0.0]
+
+    state = od_fan_driver.set_fan_curve(OD_FAN_PCI_ID, curve)
+
+    assert state.fan.curve is not None
+    assert state.fan.curve[0] == [30.0, 0.0]
+    assert [p[1] for p in state.fan.curve] == [p[1] for p in curve]
+
+    on_disk = od_fan_driver._read(handle.fan_curve_path)
+    assert "0: 30C 0%" in on_disk
 
 
 def test_od_fan_card_manual_pwm_unsupported_without_pwm1_enable(od_fan_driver):
