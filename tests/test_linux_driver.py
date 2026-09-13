@@ -6,11 +6,13 @@ from __future__ import annotations
 
 import pathlib
 import time
+import typing
 
 import pytest
 
 import daemon.drivers.linux_sysfs as linux_sysfs_module
 from daemon.drivers.linux_sysfs import LinuxSysfsDriver
+from daemon.ipc_server import IpcServer
 from daemon.state import DaemonState
 from shared.protocol import (
     ERROR_DRIVER_ERROR,
@@ -1090,6 +1092,29 @@ def test_od_fan_card_never_raises_a_zero_curve_point_to_the_reported_floor(od_fa
     ]
 
 
+def test_od_fan_card_clamps_a_negative_curve_point_into_the_reported_range(od_fan_driver):
+    """Only an exact 0 is a stop command. A negative pwm is an invalid,
+    out-of-range value, so it is clamped up to the card-reported floor like
+    any other value below that floor: it is neither passed through verbatim
+    nor turned into a 0 (which would be a command to stop the fan)."""
+    od_fan_driver.list_gpus()
+    handle = od_fan_driver._handles[OD_FAN_PCI_ID]
+    handle.fan_curve_pwm_range = (30.0, 100.0)
+
+    out = od_fan_driver._resample_curve_for_od(handle, [[30.0, -5.0], [90.0, 90.0]])
+
+    assert out == [[30.0, 30.0], [90.0, 90.0]]
+    assert out[0][1] == 30.0
+    assert out[0][1] != -5.0
+    assert out[0][1] != 0.0
+
+    # Unchanged for the ruling's value: a 0 is still never clamped upward.
+    assert od_fan_driver._resample_curve_for_od(handle, [[30.0, 0.0], [90.0, 90.0]]) == [
+        [30.0, 0.0],
+        [90.0, 90.0],
+    ]
+
+
 def test_od_fan_card_commits_and_reads_back_a_zero_curve_point(od_fan_driver):
     """End to end through the OD interface: a curve containing 0 is written
     with that 0 (not floored) and the read-back reports the 0."""
@@ -1137,6 +1162,52 @@ def test_a_zero_curve_point_survives_every_clamp_to_the_committed_curve(od_fan_d
 
     on_disk = od_fan_driver._read(handle.fan_curve_path)
     assert "0: 30C 0%" in on_disk
+
+
+@pytest.mark.asyncio
+async def test_ipc_set_fan_curve_clamps_a_negative_point_before_the_write(od_fan_driver, tmp_path):
+    """The reachable path, not just the driver function: client/cli.py parses
+    arbitrary floats into a curve, daemon/ipc_server.py type-checks the shape
+    only, and LinuxSysfsDriver.set_fan_curve does no range validation, so the
+    card-reported clamp inside _resample_curve_for_od is the only range guard
+    on this path. The real IpcServer handler is driven directly with the exact
+    params the daemon receives (points [[30.0,-5.0],[90.0,90.0]]), over the
+    fake OD card, with the card reporting a (30, 100) pwm range.
+
+    A negative is clamped to the reported floor and reaches neither the device
+    verbatim nor as a 0; an exact 0 still survives untouched.
+    """
+    od_fan_driver.list_gpus()
+    handle = od_fan_driver._handles[OD_FAN_PCI_ID]
+    handle.fan_curve_pwm_range = (30.0, 100.0)
+
+    server = IpcServer(
+        od_fan_driver,
+        DaemonState(str(tmp_path / "state")),
+        str(tmp_path / "tunerd.sock"),
+        mock=False,
+        platform="linux",
+    )
+    # _h_set_fan_curve never touches its connection, so any object will do;
+    # the cast is only to satisfy the handler's annotation.
+    conn = typing.cast(typing.Any, object())
+
+    result = await server._h_set_fan_curve(
+        conn, {"gpu": OD_FAN_PCI_ID, "points": [[30.0, -5.0], [90.0, 90.0]]}
+    )
+    assert result["fan"]["curve"] == [[30.0, 30.0], [90.0, 90.0]]
+
+    on_disk = od_fan_driver._read(handle.fan_curve_path)
+    assert "0: 30C 30%" in on_disk
+    assert "-5" not in on_disk
+    assert "0: 30C 0%" not in on_disk
+
+    # Same handler, the ruling's value: a 0 is still committed and read back.
+    result = await server._h_set_fan_curve(
+        conn, {"gpu": OD_FAN_PCI_ID, "points": [[30.0, 0.0], [90.0, 90.0]]}
+    )
+    assert result["fan"]["curve"] == [[30.0, 0.0], [90.0, 90.0]]
+    assert "0: 30C 0%" in od_fan_driver._read(handle.fan_curve_path)
 
 
 def test_od_fan_card_manual_pwm_unsupported_without_pwm1_enable(od_fan_driver):

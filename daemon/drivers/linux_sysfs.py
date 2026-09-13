@@ -1746,12 +1746,17 @@ class LinuxSysfsDriver(BaseDriver):
         firmware's floor for its own automatic mode, so applying it here would
         raise every 0 in a caller's curve back to that floor. The read-back
         after the commit is what reports what the firmware actually did.
+
+        Only an exact 0 is exempt: every other value, negative included, is an
+        out-of-range pwm and is clamped into the reported range like any other.
+        A negative is deliberately not floored to 0, because an invalid value
+        must not become a command to stop the fan.
         """
         clamped: list[list[float]] = []
         temp_lo, temp_hi = handle.fan_curve_temp_range or (0.0, 110.0)
         pwm_lo, pwm_hi = handle.fan_curve_pwm_range or (0.0, 100.0)
         for temp, pwm in curve:
-            out_pwm = pwm if pwm <= 0.0 else safety.clamp(pwm, pwm_lo, pwm_hi)
+            out_pwm = pwm if pwm == 0.0 else safety.clamp(pwm, pwm_lo, pwm_hi)
             clamped.append([safety.clamp(temp, temp_lo, temp_hi), out_pwm])
 
         # Clamping can collapse distinct temps to the same clamped value
