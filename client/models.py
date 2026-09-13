@@ -308,13 +308,25 @@ def short_url(url: str) -> str:
     return text
 
 
-def _loopback_port(url: str) -> int | None:
-    """The port when ``url`` names a loopback literal, else None.
+#: The one loopback address a v4 listener is reachable on, and the v6 address
+#: that is the same socket. ``::ffff:127.0.0.1`` is the v4-mapped spelling of
+#: that address, which is what a dual-stack socket reports for a v4 connection.
+_IPV4_LOOPBACK = ipaddress.IPv4Address("127.0.0.1")
+_IPV6_LOOPBACK = ipaddress.IPv6Address("::1")
 
-    ``http://127.0.0.1:1248`` and ``http://[::1]:1248`` both give ``1248``,
-    which is what lets a v4/v6 pair of the same server be recognised. A name
-    (``http://localhost:1248``) or another host gives None, because this
-    module must not resolve anything to find out.
+
+def _dual_stack_pair_port(url: str) -> int | None:
+    """The port when ``url`` is one half of the v4/v6 pair this module collapses.
+
+    A server bound via ``getaddrinfo("localhost")`` is listening on both
+    ``127.0.0.1:P`` and ``[::1]:P`` (a dual-stack socket may report the
+    v4-mapped ``[::ffff:127.0.0.1]:P``), which is what lets those spellings of
+    one listener be recognised as one. Only those addresses pair. Any other
+    loopback literal is a different socket: ``127.0.0.53:53`` and
+    ``127.0.0.54:53`` are two listeners, and calling them a pair on the port
+    alone drops one of them from the report. A name
+    (``http://localhost:1248``) or another host gives None, because this module
+    must not resolve anything to find out.
     """
     try:
         parts = urlsplit(url)
@@ -327,10 +339,11 @@ def _loopback_port(url: str) -> int | None:
         address = ipaddress.ip_address(host)
     except ValueError:
         return None
-    mapped = getattr(address, "ipv4_mapped", None)
-    if address.is_loopback or (mapped is not None and mapped.is_loopback):
-        return port
-    return None
+    if isinstance(address, ipaddress.IPv6Address):
+        if address == _IPV6_LOOPBACK or address.ipv4_mapped == _IPV4_LOOPBACK:
+            return port
+        return None
+    return port if address == _IPV4_LOOPBACK else None
 
 
 def _identity_key(server: "DiscoveredServer") -> tuple:
@@ -343,11 +356,12 @@ def _identity_key(server: "DiscoveredServer") -> tuple:
 
     The key is everything the classification learned EXCEPT the URL and the
     live slot occupancy (which can legitimately differ between two reads a
-    moment apart). Anything that answers differently on the two families is a
-    genuinely distinct server and keeps its own row.
+    moment apart), plus the loopback pair port, which is non-None only for a URL
+    that could be one half of such a pair. Anything that answers differently on
+    the two families is a genuinely distinct server and keeps its own row.
     """
     return (
-        _loopback_port(server.base_url),
+        _dual_stack_pair_port(server.base_url),
         server.kind,
         server.reachable,
         server.role,
@@ -360,23 +374,30 @@ def _identity_key(server: "DiscoveredServer") -> tuple:
 
 def _collapse_dual_stack(
     found: Sequence["DiscoveredServer"],
-) -> tuple[tuple["DiscoveredServer", ...], int]:
-    """Collapse v4/v6 pairs of one server. Returns the kept list and the count
-    collapsed, so the caller can say what it did rather than quietly halving."""
+) -> tuple[tuple["DiscoveredServer", ...], tuple[tuple[str, str], ...]]:
+    """Collapse the v4/v6 pair of one server.
+
+    Returns the kept list and the ``(kept_url, dropped_url)`` pairs that were
+    collapsed, so the caller can name what it paired instead of describing a
+    pairing that did not happen. Only a URL that could be one half of the pair
+    is ever considered (``_dual_stack_pair_port``); every other loopback literal
+    is kept, because two distinct sockets on one port are two servers.
+    """
     kept: list[DiscoveredServer] = []
-    seen: set[tuple] = set()
-    collapsed = 0
+    seen: dict[tuple, DiscoveredServer] = {}
+    paired: list[tuple[str, str]] = []
     for server in found:
-        if _loopback_port(server.base_url) is None:
+        if _dual_stack_pair_port(server.base_url) is None:
             kept.append(server)
             continue
         key = _identity_key(server)
-        if key in seen:
-            collapsed += 1
+        twin = seen.get(key)
+        if twin is not None:
+            paired.append((twin.base_url, server.base_url))
             continue
-        seen.add(key)
+        seen[key] = server
         kept.append(server)
-    return tuple(kept), collapsed
+    return tuple(kept), tuple(paired)
 
 
 def _short_reason(exc: BaseException) -> str:
@@ -900,11 +921,15 @@ class ModelServerScanner:
                 + ", ".join(short_url(url) for url in unprobed)
             )
 
-        kept, collapsed = _collapse_dual_stack(classified)
-        if collapsed:
+        kept, paired = _collapse_dual_stack(classified)
+        if paired:
+            named = ", ".join(
+                f"{short_url(kept_url)} and {short_url(dropped_url)}"
+                for kept_url, dropped_url in paired
+            )
             notes.append(
-                f"{collapsed} candidate(s) were the same endpoint on both"
-                " 127.0.0.1 and ::1, and are listed once"
+                f"{len(paired)} candidate(s) were the same endpoint on two"
+                f" loopback addresses and are listed once: {named}"
             )
 
         servers: list[DiscoveredServer] = []

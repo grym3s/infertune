@@ -64,8 +64,16 @@ _HEADER6 = (
 #: 127.0.0.1 and 0.0.0.0 in the byte order procfs prints a v4 sockaddr in.
 _ADDR_ANY_V4 = "00000000"
 _ADDR_LOOPBACK_V4 = "0100007F"
+#: 127.0.0.53 and 127.0.0.54, the two systemd-resolved stub listeners this
+#: machine really has on port 53. Two sockets, two addresses, not a pair.
+_ADDR_DNS_STUB_V4 = "3500007F"
+_ADDR_DNS_STUB_ALT_V4 = "3600007F"
 #: ::1 as the four 32-bit words procfs prints for a v6 sockaddr.
 _ADDR_LOOPBACK_V6 = "00000000000000000000000001000000"
+#: ::ffff:127.0.0.1 and ::ffff:127.0.0.53, the v4-mapped spellings of two
+#: different v4 addresses. Only the first is the same socket as 127.0.0.1.
+_ADDR_V4_MAPPED_LOOPBACK_V6 = "0000000000000000FFFF00000100007F"
+_ADDR_V4_MAPPED_STUB_V6 = "0000000000000000FFFF00003500007F"
 #: fe80::1, a link-local address that is not loopback.
 _ADDR_LINK_LOCAL_V6 = "0080FE00000000000000000001000000"
 
@@ -378,6 +386,112 @@ def test_a_non_model_listener_on_both_families_is_counted_once(tmp_path):
     assert result.model_servers == ()
     assert result.not_model_labels == ("127.0.0.1:631",)
     assert result.answered_not_model_labels == ("127.0.0.1:631",)
+
+
+def _silent_routes(*base_urls: str) -> dict:
+    """Every probe against each URL times out, as a silent listener does."""
+    return {
+        f"{base_url}/{path}": urllib.error.URLError("timed out")
+        for base_url in base_urls
+        for path in ("props", "v1/models")
+    }
+
+
+def test_two_distinct_loopback_addresses_on_one_port_are_not_one_endpoint(tmp_path):
+    """127.0.0.53:53 and 127.0.0.54:53 are two listening sockets, on two
+    addresses, and both belong in the report. Collapsing on the port alone
+    struck one out of the ruled-out list, then said it had paired a
+    "127.0.0.1 and ::1" that this machine does not have.
+    """
+    _write_tables(
+        tmp_path,
+        tcp=[_row(_ADDR_DNS_STUB_V4, 53), _row(_ADDR_DNS_STUB_ALT_V4, 53)],
+    )
+    transport = FakeTransport(
+        _silent_routes("http://127.0.0.53:53", "http://127.0.0.54:53")
+    )
+    result = _discovery_scanner(tmp_path, transport).scan()
+
+    assert result.listening_endpoints == 2
+    assert result.candidate_count == 2
+    assert result.model_servers == ()
+    assert sorted(result.not_model_labels) == ["127.0.0.53:53", "127.0.0.54:53"]
+    # Neither was paired with anything, so no pairing may be reported.
+    assert not result.note or "same endpoint" not in result.note
+
+
+def test_a_v4_mapped_spelling_of_a_non_127001_loopback_address_is_not_a_pair(tmp_path):
+    """The pair is 127.0.0.1 with ::1 (or its v4-mapped spelling), not any two
+    loopback literals on one port. ::ffff:127.0.0.53 differs from 127.0.0.53 in
+    spelling only, and neither of them is 127.0.0.1.
+    """
+    _write_tables(
+        tmp_path,
+        tcp=[_row(_ADDR_DNS_STUB_V4, 53)],
+        tcp6=[_row(_ADDR_V4_MAPPED_STUB_V6, 53)],
+    )
+    transport = FakeTransport(
+        _silent_routes("http://127.0.0.53:53", "http://[::ffff:127.0.0.53]:53")
+    )
+    result = _discovery_scanner(tmp_path, transport).scan()
+
+    assert sorted(result.not_model_urls) == [
+        "http://127.0.0.53:53",
+        "http://[::ffff:127.0.0.53]:53",
+    ]
+    assert not result.note or "same endpoint" not in result.note
+
+
+def test_the_pair_note_names_the_two_addresses_that_were_actually_paired(tmp_path):
+    """The disclosure describes the pairing that happened. A note that says
+    "127.0.0.1 and ::1" for a collapse of two other addresses is a false
+    statement about the machine, which is the defect the collapse exists to fix,
+    not to reproduce.
+    """
+    _write_tables(
+        tmp_path,
+        tcp=[_row(_ADDR_LOOPBACK_V4, 8080)],
+        tcp6=[_row(_ADDR_LOOPBACK_V6, 8080)],
+    )
+    transport = FakeTransport(
+        {
+            **_llama_routes("http://127.0.0.1:8080", ["qwen3"], [False], role="router", n_ctx=262144),
+            **_llama_routes("http://[::1]:8080", ["qwen3"], [False], role="router", n_ctx=262144),
+        }
+    )
+    result = _discovery_scanner(tmp_path, transport).scan()
+
+    assert [server.base_url for server in result.model_servers] == ["http://127.0.0.1:8080"]
+    assert result.reachable_count == 1
+    assert result.note is not None
+    assert "same endpoint" in result.note
+    assert "127.0.0.1:8080 and [::1]:8080" in result.note
+
+
+def test_a_v4_mapped_loopback_address_is_the_same_endpoint_as_127001(tmp_path):
+    """A dual-stack socket reports a v4 connection as ::ffff:127.0.0.1, so that
+    spelling of the listener is the same endpoint as 127.0.0.1 and must still
+    collapse to one row.
+    """
+    _write_tables(
+        tmp_path,
+        tcp=[_row(_ADDR_LOOPBACK_V4, 8080)],
+        tcp6=[_row(_ADDR_V4_MAPPED_LOOPBACK_V6, 8080)],
+    )
+    transport = FakeTransport(
+        {
+            **_llama_routes("http://127.0.0.1:8080", ["qwen3"], [False], role="router", n_ctx=262144),
+            **_llama_routes(
+                "http://[::ffff:127.0.0.1]:8080", ["qwen3"], [False], role="router", n_ctx=262144
+            ),
+        }
+    )
+    result = _discovery_scanner(tmp_path, transport).scan()
+
+    assert result.candidate_count == 2
+    assert [server.base_url for server in result.model_servers] == ["http://127.0.0.1:8080"]
+    assert result.reachable_count == 1
+    assert result.note is not None and "[::ffff:127.0.0.1]:8080" in result.note
 
 
 def test_an_openai_compatible_server_is_identified_by_its_model_list(tmp_path):
