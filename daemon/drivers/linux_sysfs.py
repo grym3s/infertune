@@ -38,6 +38,16 @@ card is provably active; existence *checks* (`Path.exists()`/`stat()`, never
 `read_text()`) on those same files are PM-safe and used for best-effort
 capability detection on a card seen asleep before its first full probe.
 
+One exception is deliberate and documented (docs/SAFETY.md S7): the eviction
+guard's VRAM-in-use measurement does not come from `mem_info_vram_used` at
+all, because reading that attribute takes a runtime-PM reference and re-arms
+the card's autosuspend timer, which pins the card awake when a poll loop
+reads it. It is aggregated from the DRM fdinfo blocks under `/proc` instead
+(`daemon/drivers/procfs_vram.py`), which opens no device. The guard's other
+input, the static `mem_info_gtt_total`, is read at most once per device and
+cached (`_gtt_total_cache`), so no `mem_info_*` attribute is read on the poll
+tick at all.
+
 This matters at daemon startup: on the hardware this project targets the card
 spends most of its time in D3cold, so discovering it while it is powered down
 is the normal case, not an edge case. A card that is not provably active is
@@ -103,7 +113,8 @@ import time
 from dataclasses import dataclass, field, replace as dataclasses_replace
 from typing import TYPE_CHECKING
 
-from daemon.drivers.base import BaseDriver
+from daemon.drivers.base import BaseDriver, VramInUseMeasurement
+from daemon.drivers.procfs_vram import measure_vram_in_use_bytes
 from shared import safety
 from shared.protocol import (
     ERROR_DRIVER_ERROR,
@@ -256,12 +267,23 @@ class LinuxSysfsDriver(BaseDriver):
         sysfs_root: str | os.PathLike = "/sys",
         require_root: bool = True,
         state: "DaemonState | None" = None,
+        proc_root: str | os.PathLike = "/proc",
     ):
         self._root = sysfs_root if isinstance(sysfs_root, pathlib.PurePath) else pathlib.Path(sysfs_root)
         self._pci_devices_dir = self._root / "bus" / "pci" / "devices"
         self._require_root_check = require_root
         self._handles: dict[str, _GpuHandle] = {}
         self._fan_curves: dict[str, list[list[float]]] = {}
+        #: docs/SAFETY.md S2/S7: where the process table lives, for the
+        #: PM-safe VRAM-in-use measurement (DRM fdinfo). Injectable so tests
+        #: can point the driver at a synthetic tree. The default is the real
+        #: `/proc`, which this driver only ever reads (never writes).
+        self._proc_root = proc_root if isinstance(proc_root, pathlib.PurePath) else pathlib.Path(proc_root)
+        #: Per-device cache for the static total GTT size (docs/SAFETY.md
+        #: S7): `mem_info_gtt_total` does not change while the machine is up,
+        #: but reading it takes a runtime-PM reference, so it is read at most
+        #: once per device and never re-read on the guard's poll tick.
+        self._gtt_total_cache: dict[str, int] = {}
         #: docs/SAFETY.md S2 / W3b: the daemon's persisted state, used for
         #: (a) the per-GPU-identity `Limits` cache so a card that has never
         #: been probed while awake can still answer get_limits with real
@@ -869,24 +891,34 @@ class LinuxSysfsDriver(BaseDriver):
             return None
 
     # -----------------------------------------------------------------
-    # VRAM eviction guard (docs/SAFETY.md S2, project KB
+    # VRAM eviction guard (docs/SAFETY.md S2/S7, project KB
     # [[dgpu-vram-eviction-hazard]]).
     #
-    # Both measurements live in `mem_info_*`, which S2 lists among the
-    # attributes that must never be read while the card is suspended, so
-    # both reads are gated on the device being awake and re-check existence
-    # with an attribute `stat` first. None is returned rather than a
-    # fabricated 0 whenever the data is not honestly available.
+    # VRAM in use is measured from procfs (DRM fdinfo blocks), never from
+    # `mem_info_vram_used`: that attribute takes a runtime-PM reference and
+    # re-arms the card's autosuspend timer, so a guard reading it once a
+    # second pinned the card awake for a whole 90 s window (measured) and
+    # the fan never stopped. Procfs takes no runtime-PM reference, so this
+    # measurement is safe at any rate, even while the card is suspended.
+    #
+    # Total GTT comes from `mem_info_gtt_total`, which is PM-referencing but
+    # static while the machine is up: it is read at most once per device and
+    # cached, so the guard's poll tick never touches sysfs at all after the
+    # first successful read. None is returned rather than a fabricated 0
+    # whenever a value is not honestly available.
     # -----------------------------------------------------------------
 
     def _mem_info_bytes(self, handle: _GpuHandle, attribute: str) -> int | None:
-        """Read one `mem_info_*` byte-count attribute, PM-safely.
+        """Read one `mem_info_*` byte-count attribute, once, PM-safely.
 
         Existence is checked with `Path.exists()` (a stat, which does not
         run the attribute's show() method and so does not wake the card),
         and the content is only ever read once the device is confirmed
         awake. Returns None on a suspended card, a missing file, or any
         unreadable/garbage value; never 0.
+
+        Only the static values cached above use this: it is exactly the read
+        that must never sit in a poll loop.
         """
         path = handle.device_dir / attribute
         if not path.exists():
@@ -899,15 +931,69 @@ class LinuxSysfsDriver(BaseDriver):
         except (JsonRpcError, ValueError):
             return None
 
-    def read_vram_in_use_bytes(self, gpu: str) -> int | None:
-        """VRAM in use on `gpu` in bytes, from `mem_info_vram_used`, or
-        None while the card is suspended or the attribute is absent."""
-        return self._mem_info_bytes(self._get_handle(gpu), "mem_info_vram_used")
+    def measure_vram_in_use(self, gpu: str) -> VramInUseMeasurement:
+        """VRAM in use on `gpu`, aggregated from the DRM fdinfo blocks under
+        the process table (`daemon/drivers/procfs_vram.py`).
+
+        This is the PM-safe source the eviction guard measures with: it
+        opens no device, reads no sysfs attribute and so never re-arms the
+        card's autosuspend timer. It is safe to call at any rate and while
+        the card is suspended. An honest unknown (`.bytes is None` plus a
+        reason) is returned whenever the aggregation cannot complete.
+        """
+        handle = self._get_handle(gpu)
+        return measure_vram_in_use_bytes(
+            handle.pci_id,
+            proc_root=self._proc_root,
+            drm_class_root=self._root / "class" / "drm",
+        )
+
+    def read_vram_in_use_confirm_bytes(self, gpu: str) -> int | None:
+        """Device-wide VRAM in use for `gpu` in bytes, from
+        `mem_info_vram_used`, or None when it cannot be read right now.
+
+        This is the eviction guard's coverage confirm, and it is the one
+        deliberately PM-referencing read left in the guard's vocabulary:
+        `mem_info_vram_used` takes a runtime-PM reference and re-arms the
+        card's 5 s autosuspend timer. It exists because the PM-safe fdinfo
+        aggregate cannot see a ROCm/KFD client at all, so on this machine it
+        can read far below the truth.
+
+        It is called only when the fdinfo scan came back incomplete for this
+        device, at most once per `Watchdog.GUARD_CONFIRM_INTERVAL_S`, and
+        only on a card the watchdog has already confirmed awake:
+        `_mem_info_bytes` re-checks that and returns None on a suspended
+        card, so this can never wake one (docs/SAFETY.md S2/S7). On a
+        complete scan, which is every scan on a machine with no
+        unattributable client of this card, it is never called at all and the
+        card's measured D3cold behaviour is untouched.
+        """
+        handle = self._get_handle(gpu)
+        value = self._mem_info_bytes(handle, "mem_info_vram_used")
+        if value is None or value < 0:
+            return None
+        return value
 
     def read_gtt_total_bytes(self, gpu: str) -> int | None:
-        """Total GTT for `gpu` in bytes, from `mem_info_gtt_total`, or None
-        while the card is suspended or the attribute is absent."""
-        return self._mem_info_bytes(self._get_handle(gpu), "mem_info_gtt_total")
+        """Total GTT for `gpu` in bytes, from `mem_info_gtt_total`, read at
+        most once per device and cached from then on (docs/SAFETY.md S7).
+
+        Total GTT cannot change while the machine is up, so the guard's poll
+        tick is served from the cache. The first read still happens only
+        while the card is awake, per S2; a non-positive value is treated as
+        invalid and is not cached, so it is retried later rather than
+        pinning a bad number.
+        """
+        handle = self._get_handle(gpu)
+        key = str(handle.device_dir)
+        cached = self._gtt_total_cache.get(key)
+        if cached is not None:
+            return cached
+        value = self._mem_info_bytes(handle, "mem_info_gtt_total")
+        if value is None or value <= 0:
+            return None
+        self._gtt_total_cache[key] = value
+        return value
 
     def set_pm_hold(self, gpu: str, hold: bool) -> None:
         """Hold `gpu` awake (`hold=True`) or restore runtime PM

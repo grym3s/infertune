@@ -141,7 +141,11 @@ def validate_daemon_config(raw: dict[str, str]) -> DaemonConfig:
                     f"using default {safety.EVICT_GUARD_MARGIN_DEFAULT}"
                 )
 
-    return DaemonConfig(evict_guard=enabled, evict_guard_margin=margin, problems=tuple(problems))
+    return DaemonConfig(
+        evict_guard=enabled,
+        evict_guard_margin=margin,
+        problems=tuple(problems),
+    )
 
 
 def load_daemon_config(path: str | None = None) -> DaemonConfig:
