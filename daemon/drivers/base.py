@@ -20,6 +20,7 @@ must implement all of them with real logic, never a stub.
 
 from __future__ import annotations
 
+import dataclasses
 from abc import ABC, abstractmethod
 
 from shared.protocol import (
@@ -30,6 +31,46 @@ from shared.protocol import (
     Limits,
     TelemetrySample,
 )
+
+
+@dataclasses.dataclass(frozen=True)
+class VramInUseMeasurement:
+    """One VRAM-in-use measurement from a PM-safe source (docs/SAFETY.md S7).
+
+    `bytes` is the measured total, or None when the measurement cannot be
+    taken, in which case `reason` says why. `reason` is never empty and is
+    always safe to log, so an unknown measurement can be reported honestly
+    instead of being turned into a fabricated 0.
+
+    `complete` says whether that measurement covers the whole device. False
+    means the value is a LOWER BOUND: the scan is known to have missed
+    something on THIS device (an unreadable process, a client with no VRAM
+    field), so the true figure is at least `bytes` and may be higher. A
+    measurement with `bytes is None` is never complete.
+
+    `gaps` names the KINDS of coverage hole the scan hit, as stable slugs
+    (`"unattributable-fd"`, `"fieldless-client"`, ...), never counts or byte
+    totals. It is what the caller keys its log de-duplication on: the reason
+    string carries live numbers and so changes on nearly every poll, while
+    the set of gap kinds is stable for as long as the situation is. A
+    complete measurement has no gaps, and a measurement with gaps is not
+    complete; both directions are enforced below.
+    """
+
+    bytes: int | None
+    reason: str
+    complete: bool = False
+    gaps: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.reason, str) or not self.reason.strip():
+            raise ValueError("a VRAM-in-use measurement must carry a reason")
+        if self.bytes is not None and self.bytes < 0:
+            raise ValueError(f"VRAM in use cannot be negative ({self.bytes})")
+        if self.bytes is None and self.complete:
+            raise ValueError("an unknown VRAM-in-use measurement cannot be complete")
+        if self.complete and self.gaps:
+            raise ValueError(f"a complete VRAM-in-use measurement cannot have gaps ({self.gaps})")
 
 
 class BaseDriver(ABC):
@@ -126,7 +167,7 @@ class BaseDriver(ABC):
         raise NotImplementedError
 
     # -----------------------------------------------------------------
-    # VRAM eviction guard capabilities (docs/SAFETY.md, project KB
+    # VRAM eviction guard capabilities (docs/SAFETY.md S7, project KB
     # [[dgpu-vram-eviction-hazard]]).
     #
     # These are deliberately concrete defaults rather than @abstractmethod:
@@ -140,6 +181,14 @@ class BaseDriver(ABC):
     # honest answer for that. A caller must never turn a None into a 0: a
     # fabricated zero VRAM reading looks like a safe, idle card and would
     # let the eviction guard drop a hold it should keep.
+    #
+    # The VRAM-in-use measurement must come from a PM-safe source: a read
+    # that takes a runtime-PM reference (the amdgpu `mem_info_*` attributes)
+    # re-arms the card's autosuspend timer, so a caller that reads one once
+    # a second keeps the card in D0 forever. Procfs fdinfo is the safe
+    # source on Linux (see `daemon/drivers/procfs_vram.py`); the total GTT
+    # size is a static property of the device and must be read once and
+    # cached rather than re-read every poll.
     # -----------------------------------------------------------------
 
     def read_runtime_suspended_time_s(self, gpu: str) -> float | None:
@@ -171,12 +220,48 @@ class BaseDriver(ABC):
         """
         return []
 
-    def read_vram_in_use_bytes(self, gpu: str) -> int | None:
-        """Total VRAM currently in use on `gpu`, in bytes, or None.
+    def measure_vram_in_use(self, gpu: str) -> "VramInUseMeasurement":
+        """Measure the VRAM in use on `gpu` from a PM-SAFE source.
 
-        None means the driver cannot report it right now (for example a
-        runtime-suspended card, whose mem_info attributes must not be read
-        per docs/SAFETY.md S2). It never means zero.
+        Safe to call at any rate and at any time, including while the card
+        is runtime-suspended: a source that takes a runtime-PM reference (the
+        amdgpu `mem_info_*` attributes) must never be read here or from any
+        poll loop (docs/SAFETY.md S2/S7). On Linux this is the aggregation of
+        the DRM fdinfo blocks under `/proc/<pid>/fdinfo/<fd>`.
+
+        The result is a `VramInUseMeasurement`: `.bytes` is the measurement,
+        or None when it cannot be taken, with `.reason` always explaining
+        which. None never means zero; a caller must not substitute one.
+        `.complete` and `.gaps` say whether the number covers the whole
+        device and, if not, what kind of hole it has (see
+        `VramInUseMeasurement`).
+        """
+        return VramInUseMeasurement(
+            None,
+            f"driver {self.name!r} has no PM-safe VRAM-in-use source for {gpu}",
+        )
+
+    def read_vram_in_use_confirm_bytes(self, gpu: str) -> int | None:
+        """Device-wide VRAM in use on `gpu` in bytes, from a PM-REFERENCING
+        source, or None when it is unavailable.
+
+        This is the eviction guard's coverage confirm, and it is deliberately
+        NOT PM-safe: on Linux it reads amdgpu's `mem_info_vram_used`, which
+        takes a runtime-PM reference and re-arms the card's 5 s autosuspend
+        timer. It exists because the PM-safe fdinfo aggregate cannot see
+        clients that allocate through ROCm/KFD, so on an AI box the safe
+        source can read far below the truth.
+
+        Contract for callers (docs/SAFETY.md S7): call this only when the
+        PM-safe measurement came back incomplete for this device, at most
+        once per `Watchdog.GUARD_CONFIRM_INTERVAL_S`, only after `is_awake()`
+        has confirmed the card is already active, and never as a way to wake
+        a sleeping card. A driver that has no such source returns None, and
+        its PM-safe measurement had then better never be incomplete.
+
+        A driver implementing this MUST be able to answer for a device whose
+        VRAM its PM-safe source cannot fully see: it is the only terminating
+        path out of a hold taken over an unattributable client.
         """
         return None
 
@@ -184,6 +269,11 @@ class BaseDriver(ABC):
         """Total GTT (Graphics Translation Table) size for `gpu`, in bytes,
         or None when the driver cannot report it right now. None never
         means zero.
+
+        A driver that has to read this from a PM-referencing attribute must
+        read it at most once and cache it: total GTT is a static property of
+        the device while the machine is up, so it is not re-read on every
+        eviction-guard poll (docs/SAFETY.md S7).
         """
         return None
 

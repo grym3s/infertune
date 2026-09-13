@@ -112,10 +112,78 @@ VRAM than GTT could absorb inside the resume path.
   and normal runtime PM (`power/control=auto`) resumes unchanged. The gap
   between the two thresholds is deliberate hysteresis: it stops the guard
   flapping around a single line.
-- Both measurements (`mem_info_vram_used` and `mem_info_gtt_total`) are read
-  only while the card is awake, per S2. A suspended card is never measured:
-  an existing hold is kept using the last value seen while awake, and no new
-  hold is engaged.
+- VRAM in use is measured from a **PM-safe** source: on Linux the DRM fdinfo
+  blocks under `/proc/<pid>/fdinfo/<fd>` (`daemon/drivers/procfs_vram.py`),
+  which open no device and take no runtime-PM reference. The guard must never
+  read `mem_info_vram_used` on its poll path: that attribute re-arms the 5 s
+  autosuspend timer, and measured on this machine a once-a-second read pinned
+  the card in D0 for a whole 90 s window (0 ms asleep, fan 2044 RPM) where the
+  same window with the daemon stopped was ~100% asleep.
+- Total GTT (`mem_info_gtt_total`) is PM-referencing but static, so it is read
+  at most once per device, while awake, and cached from then on. A suspended
+  card is never measured at all: an existing hold is kept using the last value
+  seen while awake, and no new hold is engaged.
+- **The measurement is a lower bound, and the guard treats it as one.** The
+  fdinfo aggregate sums per-client `drm-total-vram`; `mem_info_vram_used` is
+  the device-wide allocation. The fdinfo one is the smaller, and the
+  difference is **two separate gaps** with different causes, magnitudes and
+  consequences:
+  - A **device-wide baseline** that belongs to no live DRM client: scanout and
+    display buffers, kernel allocations, buffers whose owning client has no
+    live fd. Order tens of MB and roughly constant. Measured on the R9700 at
+    idle, with no KFD client resident: fdinfo 831,488 bytes against
+    `mem_info_vram_used` 59,912,192, so a baseline of about 59 MB. Against a
+    14.9 GB engage threshold that is noise, and it changes no decision. (The
+    1.4% ratio those two numbers make is one sample of a quantity with no
+    stable value, not a property of the source: with a 17.7 GiB model loaded
+    through ROCm the same ratio is ~0.005%, under a Vulkan workload ~95%. It
+    bounds the baseline and says nothing about the gap below.)
+  - A **per-client KFD blind spot** that is unbounded and fatal. Verified on
+    this machine: a client allocating through ROCm/KFD publishes no `drm-`
+    fields at all, so an entire client is invisible and a 17.7 GiB model can
+    read as zero. This gap alone is what the design has to answer.
+  So:
+  - Every gap is **scoped to the device**. An fd whose block carries no
+    attribution is resolved through `/sys/class/drm/<node>/device` (a symlink
+    read, PM-safe); if it belongs to another card, as a compositor's iGPU fd
+    does for the life of a session, it is discarded rather than made into this
+    card's gap. Without this, one unrelated process's fd holds this card awake
+    forever.
+  - An **incomplete measurement is not a number the guard acts on**, in either
+    direction, with one exception: a lower bound that already meets the engage
+    threshold **engages** (the truth is at least that large, so it cannot be
+    wrong). Anything else incomplete is a cannot-evaluate: it never releases a
+    hold, and it is never read as an idle card either. An 831 KB scan against
+    a 14.9 GB threshold is reported, not quietly passed over.
+  - An incomplete measurement **obliges the guard to obtain a complete one**,
+    which is the confirm below. That is the terminating path out of every
+    hold: the invariant is that no hold depends on another process's
+    behaviour to end.
+  - `VramInUseMeasurement` carries `complete` and `gaps` (stable gap-kind
+    slugs, which is what log de-duplication keys on), and
+    `Watchdog.guard_status()` reports the coverage flag per GPU alongside the
+    measurement's own words. The invariable half, the blind spot itself, is
+    `procfs_vram.BLIND_SPOT_NOTE`, a constant a UI holds rather than one the
+    status re-sends every poll.
+  - The thresholds stay 0.90 / 0.72. Moving them cannot fix a blind spot: the
+    missing amount is not a bounded offset but a whole invisible client (a
+    17.7 GiB model can read as zero), while a lower margin would hold the card
+    awake more often and buy nothing.
+- **The coverage confirm is conditional, not scheduled, and not
+  configurable.** The device-wide `mem_info_vram_used` is read when, and only
+  when, the PM-safe scan came back incomplete **for this device**, at most
+  once per `Watchdog.GUARD_CONFIRM_INTERVAL_S` (60 s), and only on a card
+  already confirmed awake. It never wakes a sleeping card. There is no
+  tradeoff to configure, because the read costs no sleep in the states that
+  need it: while a hold is in force `power/control` is already `on`, so there
+  is no armed autosuspend timer to re-arm, and with no DRM client of the
+  device open the scan is complete and the confirm never runs (the measured
+  100%-asleep case is untouched). The one state where it does cost a sleep
+  cycle is an unattributable client on an awake, unheld card, which is exactly
+  the state where being wrong freezes the machine. A confirmed measurement
+  says in its own reason which source its number came from, and reports a
+  disagreement between the two rather than hiding it behind a `max()`; a
+  failed confirm changes nothing and does not consume the interval.
 - A missing measurement is `None`, never a fabricated 0, and a cannot-evaluate
   result never drops an existing hold.
 - The guard only ever writes `power/control`; it never touches fan, voltage or

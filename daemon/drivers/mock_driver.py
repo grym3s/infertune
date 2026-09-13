@@ -36,7 +36,7 @@ from shared.protocol import (
 )
 from shared import safety
 
-from .base import BaseDriver
+from .base import BaseDriver, VramInUseMeasurement
 
 #: Simulated ambient temperature, degrees C (docs/SAFETY.md S6).
 AMBIENT_C = 28.0
@@ -375,8 +375,33 @@ class MockDriver(BaseDriver):
     def list_gpus(self) -> list[GpuInfo]:
         return [m.info for m in self._models.values()]
 
-    def read_vram_in_use_bytes(self, gpu: str) -> int | None:
-        """VRAM in use in bytes, from the same stepped model telemetry uses."""
+    def measure_vram_in_use(self, gpu: str) -> VramInUseMeasurement:
+        """VRAM in use in bytes, from the same stepped model telemetry uses.
+
+        The mock has no sysfs or procfs, so this stands in for the Linux
+        PM-safe procfs measurement (docs/SAFETY.md S7). It never returns an
+        unknown, and it is always complete: the simulated card knows all of
+        its own VRAM, so it has none of the real fdinfo source's blind spot
+        (which is a property of the kernel interface, not of the guard).
+        """
+        model = self._model(gpu)
+        self._step(model)
+        measured = int(model.vram_used_mb * 1024 * 1024)
+        return VramInUseMeasurement(
+            measured,
+            f"simulated VRAM in use on {gpu}",
+            complete=True,
+        )
+
+    def read_vram_in_use_confirm_bytes(self, gpu: str) -> int | None:
+        """Device-wide VRAM in use, standing in for `mem_info_vram_used`.
+
+        The mock's PM-safe measurement already covers the whole simulated
+        device, so this returns the same number; it exists so the confirm
+        path can be exercised without real hardware. Like the real one it is
+        only ever called on an awake card, and only when a PM-safe
+        measurement came back incomplete, which the mock's own never is.
+        """
         model = self._model(gpu)
         self._step(model)
         return int(model.vram_used_mb * 1024 * 1024)
