@@ -373,17 +373,22 @@ class TuningPage(QWidget):
     Sliders first, because the sliders are what a person came here to change.
     Profiles becomes a save/load bar above them: a profile is a named set of
     exactly these values, so it belongs beside them rather than one nav click
-    away. The `ProfileManager` is the same live widget it always was, simply
-    shorter, so its table, its Apply button and its `applied` signal are
-    unchanged.
+    away.
+
+    The full manager (the table, apply/save/delete/import/export, and the
+    auto-switch rules) sits behind that bar's own disclosure button, collapsed
+    by default. Hosting it open was what pushed the third tunable below the
+    first 1400x860 viewport: the manager is a secondary tool and the tunables
+    are the page. It is collapsed rather than removed, so it is the same live
+    `ProfileManager` with every control it always had, one click away.
     """
 
-    #: The profile bar keeps a bounded height so the sliders, not the table,
-    #: are the thing the page is spending itself on. It is a floor as well as
-    #: a ceiling: a bar squeezed to nothing is a bar that is not there, and
-    #: Profiles is supposed to become a save/load bar, not disappear.
-    PROFILE_BAR_MIN_HEIGHT = 300
-    PROFILE_BAR_MAX_HEIGHT = 340
+    #: The bar's height floor, px: a save/load bar squeezed to nothing is a bar
+    #: that is not there, and Profiles is supposed to become a save/load bar
+    #: rather than disappear. It is a floor, not a ceiling: with the manager
+    #: collapsed the bar is exactly this tall, and opening the disclosure grows
+    #: it because the user asked for the manager.
+    PROFILE_BAR_MIN_HEIGHT = 104
 
     def __init__(self, sliders: OcSliders, profiles: ProfileManager, parent: QWidget | None = None):
         super().__init__(parent)
@@ -412,16 +417,74 @@ class TuningPage(QWidget):
 
         bar = Card("Profiles: save and load the values below", dense=True)
         self.profile_bar = bar
-        bar.body.addWidget(profiles)
         bar.setMinimumHeight(self.PROFILE_BAR_MIN_HEIGHT)
-        bar.setMaximumHeight(self.PROFILE_BAR_MAX_HEIGHT)
-        layout.addWidget(bar, 0)
 
+        compact = QWidget()
+        compact.setObjectName("ProfileBar")
+        row = QHBoxLayout(compact)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(tokens.SPACE_2)
+        row.addWidget(QLabel("Profile:"))
+        self.profile_combo = QComboBox()
+        self.profile_combo.setToolTip("A profile is a named set of the values below")
+        row.addWidget(self.profile_combo, 1)
+        self.load_button = QPushButton("Load")
+        self.load_button.setToolTip("Apply the selected profile and show the device's read-back")
+        self.save_button = QPushButton("Save current state as profile...")
+        self.profiles_toggle = QPushButton("Manage profiles")
+        self.profiles_toggle.setCheckable(True)
+        self.profiles_toggle.setToolTip("Show the full profile table and the auto-switch rules")
+        for button in (self.load_button, self.save_button, self.profiles_toggle):
+            row.addWidget(button)
+        bar.body.addWidget(compact)
+
+        bar.body.addWidget(profiles)
+        # Collapsed by default: the bar and the three tunables are the page.
+        profiles.setVisible(False)
+
+        layout.addWidget(bar, 0)
         layout.addWidget(sliders, 0)
+        # Extra height stays at the bottom instead of being handed to the
+        # sliders, so the page shows the bar and the three tunables at the size
+        # they are designed for rather than stretching them to fill 860 px.
+        layout.addStretch(1)
 
         scroll.setWidget(content)
         self.scroll_area = scroll
         self.content = content
+
+        self.load_button.clicked.connect(self._on_load_clicked)
+        self.save_button.clicked.connect(self.profiles.save_current_state)
+        self.profiles_toggle.toggled.connect(self.toggle_profiles)
+        # The combo is the manager's table, seen from the bar: one list, so the
+        # two can never disagree about which profiles exist.
+        profiles.profiles_changed.connect(self._reload_profile_names)
+
+    # -- the compact profile bar -------------------------------------------
+
+    def _reload_profile_names(self) -> None:
+        """Mirror the manager's table into the bar's combo, keeping the current
+        selection when it is still there."""
+        current = self.profile_combo.currentText()
+        names = self.profiles.profile_names()
+        self.profile_combo.blockSignals(True)
+        self.profile_combo.clear()
+        self.profile_combo.addItems(names)
+        if current in names:
+            self.profile_combo.setCurrentText(current)
+        self.profile_combo.blockSignals(False)
+        # Nothing to load yet is not a load button that appears to have worked.
+        self.load_button.setEnabled(bool(names))
+
+    def _on_load_clicked(self) -> None:
+        self.profiles.select_and_apply(self.profile_combo.currentText())
+
+    def toggle_profiles(self, visible: bool) -> None:
+        """Show or hide the full profile manager (the bar's disclosure)."""
+        self.profiles.setVisible(bool(visible))
+        if self.profiles_toggle.isChecked() != bool(visible):
+            self.profiles_toggle.setChecked(bool(visible))
+        self.profiles_toggle.setText("Hide profile manager" if visible else "Manage profiles")
 
 
 class WorkloadPage(QWidget):

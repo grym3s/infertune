@@ -171,6 +171,15 @@ QLabel#HeroUnit {
     color: {{TEXT_DIM}};
 }
 
+/* The word for what a hero number measures. It sits under the number, quieter
+   than the value, so three heroes on one row are three named readings rather
+   than three ambiguous numbers (spec sec 6). */
+QLabel#HeroLabel {
+    color: {{TEXT_DIM}};
+    font-size: {{ROW_LABEL_PX}}px;
+    font-weight: 600;
+}
+
 QLabel#RowValue {
     font-family: {{MONO_STACK}};
     font-size: {{NUM_ROW_PX}}px;

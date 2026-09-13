@@ -102,6 +102,13 @@ class _ControlRow(QGroupBox):
         self.error_label = QLabel("")
         self.error_label.setStyleSheet(f"color: {tokens.ERR};")
         self.error_label.setWordWrap(True)
+        #: Only reserved while there is something in it. An empty error line
+        #: and an empty receipt are 22 px each on every row, which is the
+        #: difference between the third tunable fitting the first 1400x860
+        #: viewport and sitting below it. Nothing is hidden from the user by
+        #: this: there is no text to hide, and the row grows again the moment
+        #: `set_error`/`acknowledge` puts one there.
+        self.error_label.setVisible(False)
 
         #: The verification sentence for this control: fresh with its time,
         #: stale with its age, failed with the reason, disconnected, or
@@ -118,6 +125,11 @@ class _ControlRow(QGroupBox):
         self.ack_label.setObjectName("VerificationLine")
         self.ack_label.setWordWrap(True)
         self.ack_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        #: Same as the error line: the receipt keeps its space only while there
+        #: is a receipt. It still persists until the next apply on this control
+        #: (spec sec 4.3); it just does not hold a blank line open before one
+        #: has been read back.
+        self.ack_label.setVisible(False)
 
         row = QHBoxLayout()
         row.addWidget(self.slider, 1)
@@ -161,6 +173,7 @@ class _ControlRow(QGroupBox):
         did not report.
         """
         self.ack_label.setText(text)
+        self.ack_label.setVisible(bool(text))
         self.ack_label.setProperty("state", self.verification.state.value)
         repolish(self.ack_label)
 
@@ -200,7 +213,7 @@ class _ControlRow(QGroupBox):
 
     def _on_slider_changed(self, raw: int) -> None:
         self.value_label.setText(f"{raw} {self.spec.unit}")
-        self.error_label.setText("")
+        self.set_error("")
 
     def configure(self, limits, current_value: float | None, supported: bool) -> None:
         self.supported = supported
@@ -229,11 +242,13 @@ class _ControlRow(QGroupBox):
         self.slider.setValue(int(value))
         self.slider.blockSignals(False)
         self.value_label.setText(f"{int(value)} {self.spec.unit}")
-        self.error_label.setText("")
+        self.set_error("")
         self.wake_button.setVisible(False)
 
     def set_error(self, message: str) -> None:
         self.error_label.setText(message)
+        # The line is only there while it has something to say; see __init__.
+        self.error_label.setVisible(bool(message))
 
     def is_beyond_safe_band(self, value: float) -> bool:
         magnitude = max(abs(self.min_value), abs(self.max_value))
@@ -248,7 +263,7 @@ class _ControlRow(QGroupBox):
         self.slider.setValue(int(self.last_applied_value))
         self.slider.blockSignals(False)
         self.value_label.setText(f"{int(self.last_applied_value)} {self.spec.unit}")
-        self.error_label.setText("")
+        self.set_error("")
         self.wake_button.setVisible(False)
 
 
