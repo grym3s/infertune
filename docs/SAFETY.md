@@ -181,8 +181,8 @@ VRAM than GTT could absorb inside the resume path.
 - VRAM in use is measured from a **PM-safe** source: on Linux the DRM fdinfo
   blocks under `/proc/<pid>/fdinfo/<fd>` (`daemon/drivers/procfs_vram.py`),
   which open no device and take no runtime-PM reference. That source is the
-  guard's poll path, and it never reads `mem_info_vram_used`: the attribute
-  re-arms the 5 s autosuspend timer, and measured on this machine a
+  guard's poll path, and it never reads `mem_info_vram_used` itself: the
+  attribute re-arms the 5 s autosuspend timer, and measured on this machine a
   once-a-second read pinned the card in D0 for a whole 90 s window (0 ms
   asleep, fan 2044 RPM) where the same window with the daemon stopped was
   ~100% asleep. The one read of that attribute on the poll path is the
@@ -227,20 +227,31 @@ VRAM than GTT could absorb inside the resume path.
     device but already meets the engage threshold **engages** the hold.
     Holding cannot be wrong there: for a lower bound the truth is at least
     that large, and the confirm-disagreement case below publishes the larger
-    of two disagreeing sources, which is above the truth as well. Anything
-    else incomplete is a cannot-evaluate: it never releases a hold, and it is
-    never read as an idle card either. An 831 KB scan against a 14.9 GB
-    threshold is reported, not quietly passed over.
+    of two disagreeing sources, which is above the truth as well. A release is
+    never decided that way: it is only ever decided on a device-wide figure,
+    so when the confirm supplied one, the published measurement carries it
+    (`device_wide_bytes`) and the release keys on that figure, never on the
+    incomplete number itself. Anything else incomplete is a cannot-evaluate:
+    it never releases a hold, and it is never read as an idle card either. An
+    831 KB scan against a 14.9 GB threshold is reported, not quietly passed
+    over.
   - An incomplete measurement **obliges the guard to obtain a complete one**,
     which is the confirm below. That is the terminating path out of every
     hold: the invariant is that no hold depends on another process's
-    behaviour to end.
-  - `VramInUseMeasurement` carries `complete` and `gaps` (stable gap-kind
-    slugs, which is what log de-duplication keys on), and
-    `Watchdog.guard_status()` reports the coverage flag per GPU alongside the
-    measurement's own words. The invariable half, the blind spot itself, is
-    `procfs_vram.BLIND_SPOT_NOTE`, a constant a UI holds rather than one the
-    status re-sends every poll.
+    behaviour to end. The confirm's answer is a device-wide figure, so it
+    ends the hold in both of its outcomes: when it is the larger of the two
+    sources the published measurement becomes device-wide and releases
+    normally, and when the per-client sum is the larger, that sum is an upper
+    bound on the confirm's figure, so the release is decided on the confirm's
+    figure, which the published measurement carries as `device_wide_bytes`.
+  - `VramInUseMeasurement` carries `complete`, `gaps` and `device_wide_bytes`
+    (stable gap-kind slugs, which is what log de-duplication keys on; and the
+    device-wide figure the release may be decided on, present only when a
+    device-wide read answered with a smaller number than the published
+    value), and `Watchdog.guard_status()` reports the coverage flag per GPU
+    alongside the measurement's own words. The invariable half, the blind
+    spot itself, is `procfs_vram.BLIND_SPOT_NOTE`, a constant a UI holds
+    rather than one the status re-sends every poll.
   - The thresholds stay 0.90 / 0.72. Moving them cannot fix a blind spot: the
     missing amount is not a bounded offset but a whole invisible client (a
     17.7 GiB model can read as zero), while a lower margin would hold the card
@@ -267,9 +278,14 @@ VRAM than GTT could absorb inside the resume path.
   read this whole section exists to prevent. When the two sources disagree
   with the per-client sum larger, the larger is what the guard acts on but the
   published measurement does **not** claim to be device-wide: it stays
-  incomplete and keeps the scan's gap kinds, so it can engage a hold and
-  cannot release one. Withholding that release is the conservative direction,
-  and it keeps the single release rule in the bullet above intact.
+  incomplete and keeps the scan's gap kinds, and it carries the confirm's own
+  smaller figure as `device_wide_bytes`. That figure, not the sum, is what the
+  release is decided on: releasing is sound there because the sum can only be
+  above the device-wide truth, while withholding the release would hold the
+  card awake, without limit, on a figure the guard has just measured to be
+  idle, for as long as the over-counting lasts. The single release rule in the
+  bullet above is unchanged: a hold is only ever dropped on a device-wide
+  figure.
 - A missing measurement is `None`, never a fabricated 0, and a cannot-evaluate
   result never drops an existing hold.
 - The guard only ever writes `power/control`; it never touches fan, voltage or

@@ -549,6 +549,29 @@ def test_a_complete_measurement_can_never_carry_a_gap():
         VramInUseMeasurement(0, "nothing is resident", complete=True, gaps=("unattributable-fd",))
 
 
+def test_a_device_wide_figure_is_only_carried_when_it_is_smaller():
+    """`device_wide_bytes` means "the published value is an upper bound on this
+    figure", so it is only ever set below that value. A figure that is not
+    below it is a programming error, not a measurement."""
+    with pytest.raises(ValueError):
+        VramInUseMeasurement(1024, "a per-client sum", device_wide_bytes=1024)
+    with pytest.raises(ValueError):
+        VramInUseMeasurement(1024, "a per-client sum", device_wide_bytes=4096)
+    with pytest.raises(ValueError):
+        VramInUseMeasurement(1024, "a per-client sum", device_wide_bytes=-1)
+    with pytest.raises(ValueError):
+        VramInUseMeasurement(None, "nothing was readable", device_wide_bytes=0)
+
+
+def test_a_complete_measurement_can_never_carry_a_smaller_device_wide_figure():
+    """A complete measurement IS the device-wide figure, so a smaller one
+    beside it would be a contradiction, not extra information."""
+    with pytest.raises(ValueError):
+        VramInUseMeasurement(
+            2048, "the device-wide figure", complete=True, device_wide_bytes=1024
+        )
+
+
 def test_an_unattributable_fd_of_another_card_is_not_this_cards_gap(tmp_path):
     """The forever-hold this rule reintroduced, at its source. A compositor
     holds a DRM fd of the iGPU for the life of the session, and on some
@@ -1390,14 +1413,25 @@ async def test_the_confirm_reports_a_disagreement_instead_of_hiding_it(tmp_path)
 
 
 @pytest.mark.asyncio
-async def test_a_disagreeing_per_client_sum_cannot_release_a_hold(tmp_path):
-    """The flag and the release rule agree. A per-client sum that the
-    device-wide read contradicts does not cover the device, so it is
-    incomplete (with the PM-safe scan's gap kinds) and the guard treats it
-    like every other not-device-wide measurement: it may engage, it may not
-    release. Here the number is below the release threshold, so before this
-    the hold would have been dropped on a figure the device-wide read had
-    just contradicted."""
+async def test_a_disagreeing_per_client_sum_still_releases_a_sound_hold(tmp_path):
+    """The release path of the disagreement branch: the parent's sound release
+    restored with the honest flag kept. When the per-client sum exceeds the
+    device-wide figure it is an UPPER bound on that figure, so a hold whose
+    device-wide figure is at or below the release threshold must be dropped,
+    and must stay dropped, even though the published value is the larger sum.
+    Holding it instead is the fan-never-stops bug entered from the other side,
+    and nothing in that state ends it: each confirm answers with the same
+    contradiction, so the hold would last as long as the over-counting did,
+    with the guard's own device-wide read saying the card is idle throughout.
+
+    The fixture is the reviewer's: 9 GiB per-client sum, 2 GiB device-wide
+    confirm, the hazard card's 16.6 GB GTT (release threshold 11.952e9), a hold
+    already set, and a 400-poll one-second window. At the parent commit the
+    hold was released on the first poll and stayed off for the remaining 399;
+    at 3e81c2b it was never released, while the guard logged that it knew the
+    release it was withholding was sound."""
+    assert 9 * GIB <= RELEASE_BYTES, "the fixture's per-client sum is below the release threshold"
+    assert 2 * GIB <= RELEASE_BYTES, "so is the device-wide figure the confirm reads"
     clock = _FakeClock()
 
     class _OverCountingDriver(_PartialVramDriver):
@@ -1406,30 +1440,95 @@ async def test_a_disagreeing_per_client_sum_cannot_release_a_hold(tmp_path):
         def read_vram_in_use_confirm_bytes(self, gpu: str) -> int | None:
             return 2 * GIB
 
-    driver = _OverCountingDriver(num_gpus=1, now_fn=clock, seed=51)
-    gpu = driver.list_gpus()[0].id
-    driver.set_test_load_override(gpu, 60.0)
+    inner = _OverCountingDriver(num_gpus=1, now_fn=clock, seed=51)
+    gpu = inner.list_gpus()[0].id
+    inner.set_test_load_override(gpu, 60.0)
+    driver = _RecordingDriver(inner)
     notifier = _Notifier()
     watchdog = _guard_watchdog(driver, tmp_path, gpu, clock, notifier)
     watchdog._guard_state[gpu].held = True
 
+    # Poll 1: the confirm answers, the two sources disagree, and the hold is
+    # dropped on the device-wide figure.
     clock.advance(1.0)
     await watchdog._check_evict_guard(gpu)
 
     state = watchdog._guard_state[gpu]
-    assert state.last_vram == 9 * GIB, "the larger of two sources is still the number acted on"
-    assert state.last_complete is False
-    assert state.held is True, "a number that does not cover the device may not release a hold"
-    assert not [m for m in notifier.messages() if "released the hold" in m]
+    assert state.held is False, "the device-wide figure says idle, so the hold may not be kept"
+    entry = watchdog.guard_status()["gpus"][gpu]
+    assert entry["vram_used_bytes"] == 9 * GIB, "the larger of two sources is the number acted on"
+    assert entry["vram_coverage_complete"] is False, (
+        "the per-client sum is not a device-wide figure, and the honest flag stays False"
+    )
+    reason = entry["vram_reason"]
+    assert "disagreeing" in reason and str(2 * GIB) in reason and str(9 * GIB) in reason
+    assert f"{9 * GIB} bytes device-wide" not in reason, (
+        "the reason may not claim a device-wide confirmation of the per-client sum"
+    )
 
-    # The published measurement itself carries the scan's gaps and no
-    # coverage claim: the flag is honest, not a reason-string aside.
+    # The rest of the window: the release was sound, so it stays released, and
+    # the guard writes power/control exactly once, for that release.
+    for _ in range(399):
+        clock.advance(1.0)
+        await watchdog._check_evict_guard(gpu)
+
+    assert watchdog._guard_state[gpu].held is False
+    assert driver.calls.count("set_pm_hold") == 1, f"one write, the release: {driver.calls}"
+    released = [m for m in notifier.messages() if "released the hold" in m]
+    assert len(released) == 1, f"one release, not one per poll: {released}"
+    assert not [m for m in notifier.messages() if f"holding {gpu} awake" in m], (
+        "a per-client sum its own device-wide read contradicts may not hold the card awake"
+    )
+
+    # The published measurement itself carries the scan's gaps, the honest
+    # coverage flag, and the device-wide figure the release was decided on.
     clock.advance(GUARD_CONFIRM_INTERVAL_S + 1.0)
-    published = await watchdog._confirm_coverage(gpu, driver.measure_vram_in_use(gpu), state)
+    published = await watchdog._confirm_coverage(gpu, inner.measure_vram_in_use(gpu), state)
     assert published.bytes == 9 * GIB
     assert published.complete is False
     assert published.gaps == (GAP_UNATTRIBUTABLE_FD,)
+    assert published.device_wide_bytes == 2 * GIB, "the figure the release is decided on"
     assert state.last_confirm_ts is not None, "the confirm did answer, so it counts as one"
+
+
+@pytest.mark.asyncio
+async def test_a_disagreeing_sum_does_not_release_when_the_device_wide_figure_does_not(tmp_path):
+    """The other half of the same rule, which is what keeps it from being a
+    blanket "a disagreement releases": the release is decided on the
+    device-wide figure, not on the per-client sum, so when that figure is
+    still above the release threshold the hold stays exactly as it was. Both
+    numbers here sit in the hysteresis band, where the published value alone
+    would also have kept the hold, so the assertion is about which figure
+    decides and that nothing is written."""
+    clock = _FakeClock()
+
+    class _OverCountingDriver(_PartialVramDriver):
+        LOWER_BOUND_BYTES = int(13.5 * GIB)
+
+        def read_vram_in_use_confirm_bytes(self, gpu: str) -> int | None:
+            return int(12.5 * GIB)
+
+    inner = _OverCountingDriver(num_gpus=1, now_fn=clock, seed=53)
+    gpu = inner.list_gpus()[0].id
+    inner.set_test_load_override(gpu, 60.0)
+    driver = _RecordingDriver(inner)
+    notifier = _Notifier()
+    watchdog = _guard_watchdog(driver, tmp_path, gpu, clock, notifier)
+    watchdog._guard_state[gpu].held = True
+
+    assert RELEASE_BYTES < int(12.5 * GIB) < ENGAGE_BYTES, "the fixture sits between the thresholds"
+
+    clock.advance(1.0)
+    await watchdog._check_evict_guard(gpu)
+
+    assert watchdog._guard_state[gpu].held is True, (
+        "the device-wide figure is above the release threshold, so the hold stays"
+    )
+    assert "set_pm_hold" not in driver.calls, "nothing was written"
+    assert not [m for m in notifier.messages() if "released the hold" in m]
+    warnings = [m for m in notifier.messages() if "not a device-wide figure" in m]
+    assert len(warnings) == 1, warnings
+    assert "the existing hold is kept" in warnings[0]
 
 
 @pytest.mark.asyncio

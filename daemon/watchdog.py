@@ -1318,7 +1318,13 @@ class Watchdog:
            cannot-evaluate: the existing hold is kept, no new hold is
            engaged, and the guard says so (`_report_guard_incomplete`). An
            831 KB scan against a 14.9 GB threshold is never quietly reported
-           as an idle card.
+           as an idle card. The one case that is not a cannot-evaluate is a
+           measurement that carries `device_wide_bytes`: there the confirm
+           answered with a figure SMALLER than the published per-client sum,
+           so the sum is an upper bound on the device-wide figure and the
+           release is decided on that figure, which is why holding in that
+           state is not conservative but the fan-never-stops bug entered from
+           the other side.
         3. An incomplete measurement OBLIGES the guard to obtain a complete
            one, which is what `_confirm_coverage` does: it reads the
            device-wide `mem_info_vram_used` when, and only when, the PM-safe
@@ -1445,20 +1451,50 @@ class Watchdog:
             state.last_reason = f"total GTT is not known yet; {decision.reason}"
             return
 
+        release_source = ""
         if not measurement.complete and not decision.engaged:
-            # A measurement that does not cover the device, and that the
-            # confirm could not turn into one. It is usable for exactly one
-            # thing, engaging (handled below, because the truth is either at
-            # least this large or the published figure is the larger of two
-            # disagreeing sources and so is above the truth as well); for
-            # everything else it is a cannot-evaluate, in BOTH directions. It
-            # may not release a hold (on a lower bound the card would suspend
-            # on a number known to be too small) and it may not be read as an
-            # idle card either, because the client it cannot see is precisely
-            # the 17.7 GiB kind.
-            await self._report_guard_incomplete(gpu, measurement, decision.reason, held)
-            state.last_reason = f"measurement is not device-wide; {decision.reason}"
-            return
+            # A measurement that does not cover the device is usable for
+            # exactly one thing on its own, engaging (handled below, because
+            # the truth is either at least this large or the published figure
+            # is the larger of two disagreeing sources and so is above the
+            # truth as well). It may not release a hold on that value: on a
+            # lower bound the card would suspend on a number known to be too
+            # small, and it may not be read as an idle card either, because
+            # the client it cannot see is precisely the 17.7 GiB kind.
+            #
+            # The one exception is a measurement carrying `device_wide_bytes`,
+            # which `_confirm_coverage` sets only when the confirm answered
+            # with a figure SMALLER than the published one. There the
+            # published value is an upper bound on the device-wide figure
+            # (that is the branch that set the field), so the device-wide
+            # figure is known, and the release is decided on IT and not on
+            # the per-client sum: a release on a figure the device-wide read
+            # has measured to be at or below the release threshold is sound,
+            # while keeping the hold there holds the card awake on a figure
+            # the guard has just measured to be idle, without limit, which is
+            # the fan-never-stops bug entered from the other side.
+            device_wide = measurement.device_wide_bytes
+            release_decision = None
+            if device_wide is not None and held:
+                release_decision = safety.evaluate_evict_guard(
+                    vram_used_bytes=device_wide,
+                    gtt_total_bytes=gtt,
+                    currently_held=True,
+                    margin=self._guard.evict_guard_margin,
+                )
+            if release_decision is None or not release_decision.released:
+                await self._report_guard_incomplete(gpu, measurement, decision.reason, held)
+                state.last_reason = f"measurement is not device-wide; {decision.reason}"
+                return
+            # Fall out to the release below, decided on the device-wide figure
+            # rather than on the larger per-client sum. It is smaller than a
+            # figure that did not reach the engage threshold, so this decision
+            # cannot engage and the release branch is the one it takes.
+            decision = release_decision
+            release_source = (
+                " (decided on the device-wide figure the coverage confirm read, "
+                "not on the larger per-client sum that contradicts it)"
+            )
 
         if decision.engaged:
             try:
@@ -1484,8 +1520,11 @@ class Watchdog:
                 await self._log("error", f"eviction guard: failed to release the hold on {gpu}: {exc}")
                 return
             state.held = False
-            state.last_reason = f"released the hold; {decision.reason}"
-            await self._log("info", f"eviction guard: released the hold on {gpu}; {decision.reason}")
+            state.last_reason = f"released the hold; {decision.reason}{release_source}"
+            await self._log(
+                "info",
+                f"eviction guard: released the hold on {gpu}; {decision.reason}{release_source}",
+            )
         else:
             state.last_reason = decision.reason
 
@@ -1525,12 +1564,18 @@ class Watchdog:
         A measurement whose coverage is incomplete for this device either
         misses clients (so the true figure is at least `bytes`) or, when the
         device-wide confirm answered with a smaller number, is a per-client
-        sum that exceeds what is resident. Neither covers the device, so
-        unless it is already over the engage threshold it justifies nothing:
-        it may not drop a hold (on a lower bound the card would be let go to
-        sleep on a number known to be too small, which is the eviction hazard
-        itself) and it may not be read as an idle card. Nothing is written and
-        the existing hold, if any, stays exactly as it was.
+        sum that exceeds what is resident. Neither covers the device, so on
+        its own such a measurement justifies at most one thing, engaging the
+        hold once it is already over the engage threshold. Everything else is
+        a cannot-evaluate, and the caller reaches here only when the
+        measurement justified nothing: it may not drop a hold by itself (on a
+        lower bound the card would be let go to sleep on a number known to be
+        too small, which is the eviction hazard itself) and it may not be read
+        as an idle card. That includes the disagreement case whose carried
+        device-wide figure is still above the release threshold and the case
+        with no hold to drop: there the release is decided on the device-wide
+        figure when there is one, and otherwise nothing is written, so the
+        existing hold, if any, stays exactly as it was.
 
         Rate-limited on the measurement's gap KINDS plus the hold, which are
         stable while the situation is, rather than on the rendered text,
@@ -1604,11 +1649,15 @@ class Watchdog:
         cycle, under-measuring freezes the machine), but that number is a sum
         over clients, not a device-wide figure, so the published measurement
         no longer claims to be one: it stays `complete=False` and keeps the
-        PM-safe scan's gap kinds. The guard then treats it as it treats every
-        other measurement that does not cover the device, usable to engage and
-        never usable to release. Withholding that release is the conservative
-        direction and it keeps the guard's single release rule intact; the
-        reason string names both figures and the disagreement.
+        PM-safe scan's gap kinds. What it carries instead is the confirm's own
+        smaller figure, as `device_wide_bytes`: the published value is then an
+        upper bound on the device-wide figure, so that figure is the one the
+        guard's release rule keys on, and a hold is dropped here rather than
+        kept on a sum the device-wide read has just contradicted. Keeping the
+        honest `complete=False` flag while the release uses the figure the
+        flag's own branch proves the published value exceeds is what leaves
+        the release rule single: a hold is only ever dropped on a device-wide
+        figure. The reason string names both figures and the disagreement.
         """
         if measurement.complete:
             return measurement
@@ -1641,24 +1690,30 @@ class Watchdog:
             # cycle while under-measuring is what freezes the machine. What is
             # NOT said is that this number is device-wide, because it is not: it
             # is a sum over clients, so the measurement stays incomplete and
-            # keeps the PM-safe scan's gap kinds. A published number that does
-            # not cover the device may engage the hold (the guard's engage rule
-            # is one-sided) and may not release it, which is the same rule every
-            # other not-device-wide measurement gets and the conservative
-            # direction for a figure the device-wide read contradicts.
+            # keeps the PM-safe scan's gap kinds. What IS said, by carrying
+            # `device_wide_bytes`, is that this number is an upper bound on the
+            # device-wide figure the confirm just read: the published value is
+            # above the device-wide truth, so the guard may release a hold on
+            # that truth and may not hold the card awake on the sum. A published
+            # number that does not cover the device may engage the hold (the
+            # guard's engage rule is one-sided) and may not release it by
+            # itself, which is the same rule every other not-device-wide
+            # measurement gets.
             value = measurement.bytes
             detail = (
                 f"{value} bytes, the larger of two disagreeing sources: the per-client "
                 f"fdinfo sum said {measurement.bytes} and device-wide mem_info_vram_used "
                 f"said {confirmed} (a buffer shared between clients is counted once per "
                 f"client); the larger is used because under-measurement is the direction "
-                f"that freezes the machine"
+                f"that freezes the machine, and it is an upper bound on the device-wide "
+                f"figure, which is the figure the release is decided on"
             )
             return VramInUseMeasurement(
                 value,
                 f"{detail} because the PM-safe scan was incomplete ({measurement.reason})",
                 complete=False,
                 gaps=measurement.gaps,
+                device_wide_bytes=confirmed,
             )
         return VramInUseMeasurement(
             confirmed,

@@ -54,6 +54,18 @@ class VramInUseMeasurement:
     "this does not cover the device", never as "the truth is at least this".
     A measurement with `bytes is None` is never complete.
 
+    `device_wide_bytes` is the device-wide figure a device-wide read answered
+    with, when that figure came back SMALLER than `bytes`. It is set only in
+    that case, because it is the one thing that makes an incomplete `bytes`
+    safe to release a hold on: the per-client sum is then an upper bound on
+    the device-wide figure, so a release decided on `device_wide_bytes`
+    cannot be a release on a number known to be too small, and a hold kept on
+    `bytes` alone would be a hold on a figure the device-wide read has just
+    contradicted. A complete measurement never carries it: there, `bytes` IS
+    the device-wide figure. It is the figure the guard's release rule keys
+    on, which is what keeps that rule single: a hold is only ever dropped on
+    a device-wide figure.
+
     `gaps` names the KINDS of coverage hole the scan hit, as stable slugs
     (`"unattributable-fd"`, `"fieldless-client"`, ...), never counts or byte
     totals. It is what the caller keys its log de-duplication on: the reason
@@ -67,6 +79,7 @@ class VramInUseMeasurement:
     reason: str
     complete: bool = False
     gaps: tuple[str, ...] = ()
+    device_wide_bytes: int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.reason, str) or not self.reason.strip():
@@ -77,6 +90,18 @@ class VramInUseMeasurement:
             raise ValueError("an unknown VRAM-in-use measurement cannot be complete")
         if self.complete and self.gaps:
             raise ValueError(f"a complete VRAM-in-use measurement cannot have gaps ({self.gaps})")
+        if self.complete and self.device_wide_bytes is not None:
+            raise ValueError(
+                "a complete VRAM-in-use measurement is the device-wide figure and "
+                f"cannot also carry a smaller one ({self.device_wide_bytes})"
+            )
+        if self.device_wide_bytes is not None and (
+            self.bytes is None or not 0 <= self.device_wide_bytes < self.bytes
+        ):
+            raise ValueError(
+                "a device-wide figure carried alongside a per-client sum must be a "
+                f"non-negative figure below it ({self.device_wide_bytes} vs {self.bytes})"
+            )
 
 
 class BaseDriver(ABC):
