@@ -8,7 +8,9 @@ port, identifies each candidate against the cheap `/props` and `/v1/models`
 endpoints, and populates the table from what it actually found. The status line
 says what the scan did: how many listening endpoints were scanned, how many
 model servers were found, how many are reachable, and how many listeners were
-ruled out as not being model servers.
+ruled out as not being model servers. The listeners that were ruled out are
+named underneath, split into the ones that answered HTTP (somebody else's
+service) and the ones that accepted the connection and then said nothing.
 
 The probe is deliberately not run during construction: building the page is
 cheap and side-effect free, and the scan happens when the user presses Refresh
@@ -190,6 +192,14 @@ class ModelsPage(QWidget):
         if self._scan_task is not None:
             return
         task = _ScanTask(self._scanner)
+        # Qt deletes a QRunnable as soon as run() returns. The page keeps the
+        # task as its "a scan is already in flight" flag, and reads it again in
+        # _on_scan_finished, so the C++ object has to outlive run(). Without
+        # this the field is a wrapper around freed memory, which does not
+        # crash today only because nothing dereferences it yet. With autoDelete
+        # off, PySide6 gives ownership to Python: dropping the reference in
+        # _on_scan_finished still frees it.
+        task.setAutoDelete(False)
         task.signals.finished.connect(self._on_scan_finished)
         self._scan_task = task
         self.refresh_button.setEnabled(False)
@@ -267,15 +277,29 @@ class ModelsPage(QWidget):
 
     @staticmethod
     def _detail_text(result: ScanResult) -> str:
-        """Name the listeners that were ruled out, so nothing is hidden.
+        """Name the listeners that were ruled out, so nothing is hidden, and
+        say which of the two things happened to each.
 
         They are not table rows: a page whose rows are model servers must not
         list a printer port as one. Their count and ports are stated here
-        instead.
+        instead, in two groups, because "answered HTTP and is somebody else's
+        service" and "accepted the connection and then said nothing" are
+        different facts about the machine. A listener that never replied may be
+        a model server that was too slow or too sick to answer, and reporting
+        both in one list would hide that.
         """
-        if not result.not_model_urls:
-            return ""
-        return "Listening, but not identified as a model server: " + ", ".join(result.not_model_labels)
+        parts: list[str] = []
+        answered = result.answered_not_model_labels
+        if answered:
+            parts.append(
+                "Answered HTTP, but is not a model server: " + ", ".join(answered) + "."
+            )
+        silent = result.silent_labels
+        if silent:
+            parts.append(
+                "Accepted a connection and answered nothing: " + ", ".join(silent) + "."
+            )
+        return " ".join(parts)
 
     def _append_row(self, server: DiscoveredServer) -> None:
         row = self.table.rowCount()

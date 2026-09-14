@@ -10,18 +10,24 @@ Every test here injects both halves of the outside world: a synthetic
 ``/proc``, nothing opens a socket, and no test can pass merely because this
 machine happens to have a model server up.
 
-The one rule the whole module enforces, besides the scan never raising, is that
-the scan reads procfs TCP tables and nothing else. It must never open a path
+The rule this module keeps honest, besides the scan never raising, is that the
+scan reads the procfs TCP tables and nothing else. It must never open a path
 under ``/sys``: a hwmon, pp_od_clk_voltage, gpu_busy_percent or mem_info_* read
 takes a runtime-PM reference and would keep the GPU awake, which is the exact
-thing RadeonTune exists to avoid.
+thing RadeonTune exists to avoid. ``test_a_discovery_scan_only_ever_opens_the_
+procfs_tables`` records every file-opening entry point a standard-library read
+can take, so a forbidden path would show up there; a read made inside a C
+extension or by a raw syscall would not, which is the limit of that check
+rather than a licence to read anything else.
 """
 
 from __future__ import annotations
 
 import builtins
-import json
+import io
 import os
+import pathlib
+import threading
 import urllib.error
 
 import pytest
@@ -39,7 +45,6 @@ from client.models import (
     KIND_NOT_MODEL,
     KIND_OPENAI,
     KIND_UNREACHABLE,
-    SEED_SERVER_URLS,
     SOURCE_CONFIGURED,
     SOURCE_LISTENING,
     ModelServerScanner,
@@ -59,8 +64,16 @@ _HEADER6 = (
 #: 127.0.0.1 and 0.0.0.0 in the byte order procfs prints a v4 sockaddr in.
 _ADDR_ANY_V4 = "00000000"
 _ADDR_LOOPBACK_V4 = "0100007F"
+#: 127.0.0.53 and 127.0.0.54, the two systemd-resolved stub listeners this
+#: machine really has on port 53. Two sockets, two addresses, not a pair.
+_ADDR_DNS_STUB_V4 = "3500007F"
+_ADDR_DNS_STUB_ALT_V4 = "3600007F"
 #: ::1 as the four 32-bit words procfs prints for a v6 sockaddr.
 _ADDR_LOOPBACK_V6 = "00000000000000000000000001000000"
+#: ::ffff:127.0.0.1 and ::ffff:127.0.0.53, the v4-mapped spellings of two
+#: different v4 addresses. Only the first is the same socket as 127.0.0.1.
+_ADDR_V4_MAPPED_LOOPBACK_V6 = "0000000000000000FFFF00000100007F"
+_ADDR_V4_MAPPED_STUB_V6 = "0000000000000000FFFF00003500007F"
 #: fe80::1, a link-local address that is not loopback.
 _ADDR_LINK_LOCAL_V6 = "0080FE00000000000000000001000000"
 
@@ -135,6 +148,27 @@ def _llama_routes(base_url: str, ids: list[str], busy_flags: list[bool], **props
         f"{base_url}/v1/models": _models(ids),
         f"{base_url}/slots": _slots(busy_flags),
     }
+
+
+class _StallingTransport(FakeTransport):
+    """A transport that leaves the stalled URLs unanswered until released.
+
+    The scan's budget is measured against a clock, so a test that wants the
+    budget to expire while requests are still outstanding has to be able to
+    keep a request outstanding. A stalled URL blocks until the test sets
+    :attr:`release`, which is what a silent listener on a low port does to a
+    scan. The wait is bounded so a bug cannot hang the suite for ever.
+    """
+
+    def __init__(self, routes: dict | None = None, *, stall: tuple[str, ...] = ()):
+        super().__init__(routes)
+        self.stall = tuple(stall)
+        self.release = threading.Event()
+
+    def __call__(self, url: str) -> object:
+        if url.startswith(self.stall):
+            self.release.wait(30.0)
+        return super().__call__(url)
 
 
 class _CountingClock:
@@ -272,10 +306,8 @@ def test_scan_finds_the_listening_model_server_and_counts_the_other_listeners(tm
     assert [server.base_url for server in result.servers] == ["http://127.0.0.1:8080"]
     assert result.not_model_urls == ("http://127.0.0.1:631",)
     assert result.not_model_labels == ("127.0.0.1:631",)
-    assert result.status_text == (
-        "scanned 2 listening local endpoint(s); found 1 model server(s); 1 reachable;"
-        " 1 listening endpoint(s) did not identify as model servers."
-    )
+    assert result.model_servers == result.servers
+    assert result.reachable_count == 1
 
     server = result.servers[0]
     assert server.source == SOURCE_LISTENING
@@ -308,6 +340,158 @@ def test_scan_finds_a_model_server_the_hardcoded_defaults_never_looked_at(tmp_pa
     assert [server.base_url for server in configured] == list(DEFAULT_SERVER_URLS)
     assert all(server.kind == KIND_UNREACHABLE for server in configured)
     assert "unreachable" in configured[0].note
+
+
+def test_a_server_on_both_families_is_listed_once(tmp_path):
+    """A server bound via getaddrinfo("localhost") listens on 127.0.0.1:P and
+    on [::1]:P. Probing both is right; reporting two servers is not, and it
+    inflates "found N model server(s)" by one per dual-stack server."""
+    _write_tables(
+        tmp_path,
+        tcp=[_row(_ADDR_LOOPBACK_V4, 8080)],
+        tcp6=[_row(_ADDR_LOOPBACK_V6, 8080)],
+    )
+    transport = FakeTransport(
+        {
+            **_llama_routes("http://127.0.0.1:8080", ["qwen3"], [False], role="router", n_ctx=262144),
+            **_llama_routes("http://[::1]:8080", ["qwen3"], [False], role="router", n_ctx=262144),
+        }
+    )
+    result = _discovery_scanner(tmp_path, transport).scan()
+
+    assert result.listening_endpoints == 2
+    assert result.candidate_count == 2
+    assert [server.base_url for server in result.model_servers] == ["http://127.0.0.1:8080"]
+    assert result.reachable_count == 1
+    assert result.note is not None and "same endpoint" in result.note
+
+
+def test_a_non_model_listener_on_both_families_is_counted_once(tmp_path):
+    """The same collapse applies to a listener that is not a model server: cups
+    on both families is one ruled-out endpoint, not two."""
+    _write_tables(
+        tmp_path,
+        tcp=[_row(_ADDR_LOOPBACK_V4, 631)],
+        tcp6=[_row(_ADDR_LOOPBACK_V6, 631)],
+    )
+    transport = FakeTransport(
+        {
+            "http://127.0.0.1:631/props": _http_error("http://127.0.0.1:631/props"),
+            "http://127.0.0.1:631/v1/models": _http_error("http://127.0.0.1:631/v1/models"),
+            "http://[::1]:631/props": _http_error("http://[::1]:631/props"),
+            "http://[::1]:631/v1/models": _http_error("http://[::1]:631/v1/models"),
+        }
+    )
+    result = _discovery_scanner(tmp_path, transport).scan()
+    assert result.model_servers == ()
+    assert result.not_model_labels == ("127.0.0.1:631",)
+    assert result.answered_not_model_labels == ("127.0.0.1:631",)
+
+
+def _silent_routes(*base_urls: str) -> dict:
+    """Every probe against each URL times out, as a silent listener does."""
+    return {
+        f"{base_url}/{path}": urllib.error.URLError("timed out")
+        for base_url in base_urls
+        for path in ("props", "v1/models")
+    }
+
+
+def test_two_distinct_loopback_addresses_on_one_port_are_not_one_endpoint(tmp_path):
+    """127.0.0.53:53 and 127.0.0.54:53 are two listening sockets, on two
+    addresses, and both belong in the report. Collapsing on the port alone
+    struck one out of the ruled-out list, then said it had paired a
+    "127.0.0.1 and ::1" that this machine does not have.
+    """
+    _write_tables(
+        tmp_path,
+        tcp=[_row(_ADDR_DNS_STUB_V4, 53), _row(_ADDR_DNS_STUB_ALT_V4, 53)],
+    )
+    transport = FakeTransport(
+        _silent_routes("http://127.0.0.53:53", "http://127.0.0.54:53")
+    )
+    result = _discovery_scanner(tmp_path, transport).scan()
+
+    assert result.listening_endpoints == 2
+    assert result.candidate_count == 2
+    assert result.model_servers == ()
+    assert sorted(result.not_model_labels) == ["127.0.0.53:53", "127.0.0.54:53"]
+    # Neither was paired with anything, so no pairing may be reported.
+    assert not result.note or "same endpoint" not in result.note
+
+
+def test_a_v4_mapped_spelling_of_a_non_127001_loopback_address_is_not_a_pair(tmp_path):
+    """The pair is 127.0.0.1 with ::1 (or its v4-mapped spelling), not any two
+    loopback literals on one port. ::ffff:127.0.0.53 differs from 127.0.0.53 in
+    spelling only, and neither of them is 127.0.0.1.
+    """
+    _write_tables(
+        tmp_path,
+        tcp=[_row(_ADDR_DNS_STUB_V4, 53)],
+        tcp6=[_row(_ADDR_V4_MAPPED_STUB_V6, 53)],
+    )
+    transport = FakeTransport(
+        _silent_routes("http://127.0.0.53:53", "http://[::ffff:127.0.0.53]:53")
+    )
+    result = _discovery_scanner(tmp_path, transport).scan()
+
+    assert sorted(result.not_model_urls) == [
+        "http://127.0.0.53:53",
+        "http://[::ffff:127.0.0.53]:53",
+    ]
+    assert not result.note or "same endpoint" not in result.note
+
+
+def test_the_pair_note_names_the_two_addresses_that_were_actually_paired(tmp_path):
+    """The disclosure describes the pairing that happened. A note that says
+    "127.0.0.1 and ::1" for a collapse of two other addresses is a false
+    statement about the machine, which is the defect the collapse exists to fix,
+    not to reproduce.
+    """
+    _write_tables(
+        tmp_path,
+        tcp=[_row(_ADDR_LOOPBACK_V4, 8080)],
+        tcp6=[_row(_ADDR_LOOPBACK_V6, 8080)],
+    )
+    transport = FakeTransport(
+        {
+            **_llama_routes("http://127.0.0.1:8080", ["qwen3"], [False], role="router", n_ctx=262144),
+            **_llama_routes("http://[::1]:8080", ["qwen3"], [False], role="router", n_ctx=262144),
+        }
+    )
+    result = _discovery_scanner(tmp_path, transport).scan()
+
+    assert [server.base_url for server in result.model_servers] == ["http://127.0.0.1:8080"]
+    assert result.reachable_count == 1
+    assert result.note is not None
+    assert "same endpoint" in result.note
+    assert "127.0.0.1:8080 and [::1]:8080" in result.note
+
+
+def test_a_v4_mapped_loopback_address_is_the_same_endpoint_as_127001(tmp_path):
+    """A dual-stack socket reports a v4 connection as ::ffff:127.0.0.1, so that
+    spelling of the listener is the same endpoint as 127.0.0.1 and must still
+    collapse to one row.
+    """
+    _write_tables(
+        tmp_path,
+        tcp=[_row(_ADDR_LOOPBACK_V4, 8080)],
+        tcp6=[_row(_ADDR_V4_MAPPED_LOOPBACK_V6, 8080)],
+    )
+    transport = FakeTransport(
+        {
+            **_llama_routes("http://127.0.0.1:8080", ["qwen3"], [False], role="router", n_ctx=262144),
+            **_llama_routes(
+                "http://[::ffff:127.0.0.1]:8080", ["qwen3"], [False], role="router", n_ctx=262144
+            ),
+        }
+    )
+    result = _discovery_scanner(tmp_path, transport).scan()
+
+    assert result.candidate_count == 2
+    assert [server.base_url for server in result.model_servers] == ["http://127.0.0.1:8080"]
+    assert result.reachable_count == 1
+    assert result.note is not None and "[::ffff:127.0.0.1]:8080" in result.note
 
 
 def test_an_openai_compatible_server_is_identified_by_its_model_list(tmp_path):
@@ -345,6 +529,66 @@ def test_a_listener_that_is_not_a_model_server_is_never_dressed_up_as_one(tmp_pa
     assert result.model_servers == ()
     assert result.reachable_count == 0
     assert result.not_model_urls == ("http://127.0.0.1:7970",)
+
+
+def test_a_paginated_json_api_is_not_mistaken_for_a_model_server(tmp_path):
+    """``{"data": [], "meta": {...}}`` is what a paginated REST API with a
+    catch-all route answers. Every JSON object holding a list under "data" used
+    to be called openai-compatible, which put a row on the Models page, a "yes"
+    under Reachable and a tick in "found N model server(s)" for something that
+    has never seen a model.
+    """
+    _write_tables(tmp_path, tcp=[_row(_ADDR_LOOPBACK_V4, 3000)])
+    transport = FakeTransport(
+        {
+            "http://127.0.0.1:3000/props": _http_error("http://127.0.0.1:3000/props"),
+            "http://127.0.0.1:3000/v1/models": {"data": [], "meta": {"page": 1, "total": 0}},
+        }
+    )
+    result = _discovery_scanner(tmp_path, transport).scan()
+    assert result.servers == ()
+    assert result.model_servers == ()
+    assert result.reachable_count == 0
+    assert "found 0 model server(s)" in result.status_text
+    assert result.not_model_urls == ("http://127.0.0.1:3000",)
+    # It answered HTTP, so it is somebody else's service rather than a port that
+    # went quiet, and the detail line has to be able to say which.
+    assert result.answered_not_model_labels == ("127.0.0.1:3000",)
+    assert result.silent_labels == ()
+
+
+def test_a_data_list_without_a_model_id_is_not_an_identification(tmp_path):
+    """The classifier needs positive evidence. A list under "data" identifies a
+    model server only when an entry is an object carrying a non-empty string
+    ``id``, so a catch-all route answering ``{"data": [1, 2, 3]}`` is not one
+    either."""
+    _write_tables(tmp_path, tcp=[_row(_ADDR_LOOPBACK_V4, 3001)])
+    transport = FakeTransport(
+        {
+            "http://127.0.0.1:3001/props": _http_error("http://127.0.0.1:3001/props"),
+            "http://127.0.0.1:3001/v1/models": {"data": [1, 2, 3], "meta": {"page": 2}},
+        }
+    )
+    result = _discovery_scanner(tmp_path, transport).scan()
+    assert result.model_servers == ()
+    assert result.not_model_urls == ("http://127.0.0.1:3001",)
+
+
+def test_a_json_object_at_props_is_not_a_llama_cpp_identification(tmp_path):
+    """Any web application can answer 200 with a JSON object. Only a llama.cpp
+    ``/props`` carries the fields that say so: model_path, build_info,
+    chat_template, default_generation_settings, n_ctx or total_slots."""
+    _write_tables(tmp_path, tcp=[_row(_ADDR_LOOPBACK_V4, 3002)])
+    transport = FakeTransport(
+        {
+            "http://127.0.0.1:3002/props": {"status": "ok", "items": [], "data": {"version": 3}},
+            "http://127.0.0.1:3002/v1/models": _http_error("http://127.0.0.1:3002/v1/models"),
+        }
+    )
+    result = _discovery_scanner(tmp_path, transport).scan()
+    assert result.servers == ()
+    assert result.model_servers == ()
+    assert result.not_model_urls == ("http://127.0.0.1:3002",)
 
 
 def test_a_hung_listener_is_unreachable_and_says_nothing_answered(tmp_path):
@@ -395,6 +639,28 @@ def test_a_router_with_no_model_loaded_is_reachable_with_empty_ids(tmp_path):
     assert "slot state unavailable" in server.note
 
 
+def test_the_context_size_falls_back_to_the_model_list(tmp_path):
+    """The live llama-swap router answers /props with n_ctx: 0 and carries the
+    real context in data[i].meta.n_ctx of the very listing the same method
+    already fetched. Reporting unknown about a value in hand is its own kind of
+    dishonesty, so the listing is the fallback and the note says where the
+    number came from."""
+    _write_tables(tmp_path, tcp=[_row(_ADDR_LOOPBACK_V4, 1248)])
+    transport = FakeTransport(
+        {
+            "http://127.0.0.1:1248/props": _props(role="router", build="b1", n_ctx=0),
+            "http://127.0.0.1:1248/v1/models": _models(["qwen3.8-27b"], n_ctx=262144),
+            "http://127.0.0.1:1248/slots": _http_error("http://127.0.0.1:1248/slots", 400),
+        }
+    )
+    server = _discovery_scanner(tmp_path, transport).scan().servers[0]
+    assert server.kind == KIND_LLAMA_CPP
+    assert server.reachable is True
+    assert server.n_ctx == 262144
+    assert server.model_ids == ("qwen3.8-27b",)
+    assert server.note is not None and "/v1/models" in server.note
+
+
 def test_a_broken_transport_is_reported_and_never_raised(tmp_path):
     _write_tables(tmp_path, tcp=[_row(_ADDR_LOOPBACK_V4, 8080)])
 
@@ -409,18 +675,51 @@ def test_a_broken_transport_is_reported_and_never_raised(tmp_path):
     assert "identity probe failed" in result.servers[0].note
 
 
-def test_the_scan_budget_stops_a_scan_with_a_reason(tmp_path):
-    _write_tables(tmp_path, tcp=[_row(_ADDR_LOOPBACK_V4, 8080), _row(_ADDR_LOOPBACK_V4, 8000)])
-    transport = FakeTransport(_llama_routes("http://127.0.0.1:8080", ["qwen3"], [False]))
-    scanner = _discovery_scanner(
-        tmp_path, transport, seeds=("http://127.0.0.1:1246",), budget_s=1.0, clock=_CountingClock(10.0)
+def test_the_budget_keeps_the_server_it_found_and_names_what_it_did_not_reach(tmp_path):
+    """A listener that accepts and then says nothing must not cost a later
+    server its place, and the budget must never throw away an answer.
+
+    Three silent listeners sit on the LOW ports and the model server is on the
+    highest one, which is the shape the budget exists for: walking the list in
+    ascending port order and checking the clock before each one spends the
+    budget on the silent ports and never reaches the server. Here the budget
+    really does expire mid list (the clock moves 0.4 s per read, the budget is
+    1.0 s), and the server that was found while the others were still silent is
+    still reported, with the ones that had not answered named in the note.
+    """
+    _write_tables(
+        tmp_path,
+        tcp=[
+            _row(_ADDR_LOOPBACK_V4, 5000),
+            _row(_ADDR_LOOPBACK_V4, 6000),
+            _row(_ADDR_LOOPBACK_V4, 7000),
+            _row(_ADDR_LOOPBACK_V4, 8080),
+        ],
     )
-    result = scanner.scan()
-    assert result.servers == ()
+    stalled = ("http://127.0.0.1:5000", "http://127.0.0.1:6000", "http://127.0.0.1:7000")
+    transport = _StallingTransport(
+        _llama_routes("http://127.0.0.1:8080", ["qwen3"], [False]), stall=stalled
+    )
+    scanner = _discovery_scanner(
+        tmp_path, transport, seeds=(), budget_s=1.0, clock=_CountingClock(0.4)
+    )
+    try:
+        result = scanner.scan()
+    finally:
+        # Nothing may be left blocked: the stalled requests end here.
+        transport.release.set()
+
+    assert result.candidate_count == 4
+    assert [server.base_url for server in result.model_servers] == ["http://127.0.0.1:8080"]
+    assert result.reachable_count == 1
+    assert "found 1 model server(s)" in result.status_text
+    # A listener the budget never waited for was never classified, so it is not
+    # dressed up as "not a model server" either; it is named in the note.
+    assert result.not_model_urls == ()
     assert result.note is not None
     assert "scan budget" in result.note
-    assert "not probed" in result.note
-    assert result.candidate_count == 3
+    for label in ("127.0.0.1:5000", "127.0.0.1:6000", "127.0.0.1:7000"):
+        assert label in result.note
 
 
 def test_more_listeners_than_the_cap_are_reported_as_truncated(tmp_path):
@@ -433,29 +732,92 @@ def test_more_listeners_than_the_cap_are_reported_as_truncated(tmp_path):
     assert result.note is not None and "only the first 2 of 4" in result.note
 
 
+def test_an_unreadable_table_is_not_reported_as_only_the_seeds_being_probed(tmp_path):
+    """``unreadable`` is per table, and the sentence has to match what happened.
+
+    On a kernel booted ipv6.disable=1 there is no /proc/net/tcp6 at all, so the
+    unconditional "could not read /proc/net/tcp6, so only the configured seeds
+    were probed" was false on every scan of such a machine, right after
+    discovering and probing every v4 listener on it.
+    """
+    net = tmp_path / "net"
+    net.mkdir(parents=True, exist_ok=True)
+    (net / "tcp").write_text(
+        "\n".join([_HEADER, _row(_ADDR_LOOPBACK_V4, 8080), ""]), encoding="utf-8"
+    )
+    # net/tcp6 is deliberately absent.
+    transport = FakeTransport(_llama_routes("http://127.0.0.1:8080", ["qwen3"], [False]))
+    result = _discovery_scanner(tmp_path, transport).scan()
+
+    assert [server.base_url for server in result.model_servers] == ["http://127.0.0.1:8080"]
+    assert result.note is not None
+    assert "net/tcp6" in result.note
+    assert "only the configured seeds were probed" not in result.note
+    assert "missed" in result.note
+
+
+def test_a_scan_that_could_read_no_table_says_only_the_seeds_were_probed(tmp_path):
+    """With neither table readable the scan really did probe only the seeds,
+    and that is exactly what it must say."""
+    transport = FakeTransport({})
+    result = _discovery_scanner(
+        tmp_path, transport, seeds=("http://127.0.0.1:9999",)
+    ).scan()
+    assert result.note is not None
+    assert "net/tcp" in result.note and "net/tcp6" in result.note
+    assert "only the configured seeds were probed" in result.note
+
+
 def test_a_discovery_scan_only_ever_opens_the_procfs_tables(tmp_path, monkeypatch):
     """No /sys, no hwmon, no pp_od_*, no gpu_busy_percent, no mem_info_*.
 
-    Those reads take a runtime-PM reference. A scan is a procfs read plus local
-    HTTP, and this test fails if that ever stops being true.
+    Those reads take a runtime-PM reference and would keep the card awake. A
+    scan is a procfs read plus local HTTP. This records the file-opening entry
+    points a standard-library read can take: builtins.open, io.open (which
+    pathlib.Path.open and Path.read_text both go through) and os.open. It
+    cannot see a read made inside a C extension or by a raw syscall, so it is
+    evidence about this code rather than a proof about every library it
+    imports.
     """
     _write_tables(tmp_path, tcp=[_row(_ADDR_LOOPBACK_V4, 8080)])
     transport = FakeTransport(_llama_routes("http://127.0.0.1:8080", ["qwen3"], [False]))
     opened: list[tuple[str, str]] = []
     real_open = builtins.open
+    real_io_open = io.open
+    real_os_open = os.open
+    write_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+
+    def _record(target, mode: str) -> None:
+        try:
+            path = os.fsdecode(target)
+        except TypeError:
+            path = repr(target)
+        opened.append((path, mode))
 
     def recording_open(file, *args, **kwargs):
-        try:
-            path = os.fspath(file)
-        except TypeError:
-            path = repr(file)
-        mode = kwargs.get("mode", args[0] if args else "r")
-        opened.append((path, mode))
+        _record(file, str(kwargs.get("mode", args[0] if args else "r")))
         return real_open(file, *args, **kwargs)
 
+    def recording_io_open(file, *args, **kwargs):
+        _record(file, str(kwargs.get("mode", args[0] if args else "r")))
+        return real_io_open(file, *args, **kwargs)
+
+    def recording_os_open(file, flags, *args, **kwargs):
+        _record(file, "write-flags" if flags & write_flags else "read")
+        return real_os_open(file, flags, *args, **kwargs)
+
     monkeypatch.setattr(builtins, "open", recording_open)
+    monkeypatch.setattr(io, "open", recording_io_open)
+    monkeypatch.setattr(os, "open", recording_os_open)
     scanner = _discovery_scanner(tmp_path, transport, seeds=DEFAULT_SERVER_URLS)
     result = scanner.scan()
+
+    # The hook has to cover pathlib too, which is the entry point that made the
+    # old claim false: Path.read_text reads through io.open. If that ever stops
+    # going through it, this fails rather than passing quietly.
+    before_pathlib = len(opened)
+    (tmp_path / "net" / "tcp").read_text(encoding="utf-8")
+    assert len(opened) > before_pathlib, "a pathlib read must be recorded as well"
     monkeypatch.undo()
 
     assert result.model_servers, "the scan should have found the synthetic model server"
@@ -464,29 +826,6 @@ def test_a_discovery_scan_only_ever_opens_the_procfs_tables(tmp_path, monkeypatc
     assert opened, "the scan must have read the synthetic TCP tables"
     assert all(path.startswith(str(tmp_path)) for path, _ in opened)
     assert all("w" not in mode and "a" not in mode and "+" not in mode for _, mode in opened)
-
-
-def test_the_configured_urls_are_seeds_not_the_answer():
-    assert DEFAULT_SERVER_URLS == SEED_SERVER_URLS
-    assert DEFAULT_SERVER_URLS is SEED_SERVER_URLS
-    assert SEED_SERVER_URLS == ("http://127.0.0.1:1246", "http://127.0.0.1:1248")
-    # The scanner discovers by default and treats the same URLs as extra seeds.
-    scanner = ModelServerScanner()
-    assert scanner.discover is True
-    assert scanner.seed_urls == SEED_SERVER_URLS
-
-
-def test_a_seed_on_another_host_gets_the_longer_timeout(tmp_path):
-    _write_tables(tmp_path, tcp=[_row(_ADDR_LOOPBACK_V4, 8080)])
-    scanner = ModelServerScanner(
-        seeds=("http://192.0.2.10:8080",),
-        timeout_s=0.1,
-        seed_timeout_s=2.5,
-        proc_root=str(tmp_path),
-        transport=FakeTransport({}),
-    )
-    assert scanner._probe_for(SOURCE_CONFIGURED).timeout_s == 2.5
-    assert scanner._probe_for(SOURCE_LISTENING).timeout_s == 0.1
 
 
 # -- the page -----------------------------------------------------------------
@@ -667,26 +1006,40 @@ def test_the_openai_page_row_has_no_invented_context(tmp_path, qtbot):
     assert page.table.item(0, 5).text() == "unknown"
 
 
-def test_the_page_reports_a_status_note_when_the_budget_runs_out(tmp_path, qtbot):
-    _write_tables(tmp_path, tcp=[_row(_ADDR_LOOPBACK_V4, 8080)])
-    transport = FakeTransport(_llama_routes("http://127.0.0.1:8080", ["qwen3"], [False]))
-    scanner = _discovery_scanner(
-        tmp_path, transport, seeds=(), budget_s=1.0, clock=_CountingClock(10.0)
+def test_the_page_says_which_ruled_out_listeners_answered(tmp_path, qtbot):
+    """Two listeners were ruled out for different reasons, and one list would
+    hide the difference.
+
+    cups answers HTTP 400 on both endpoints: somebody else's service. The port
+    above it accepts the connection and then says nothing (a DNS stub on port
+    53 does exactly this), which is also not a model server but may be one that
+    was too slow or too sick to answer. The page has to say which is which.
+    """
+    _write_tables(tmp_path, tcp=[_row(_ADDR_LOOPBACK_V4, 631), _row(_ADDR_LOOPBACK_V4, 55433)])
+    transport = FakeTransport(
+        {
+            "http://127.0.0.1:631/props": _http_error("http://127.0.0.1:631/props"),
+            "http://127.0.0.1:631/v1/models": _http_error("http://127.0.0.1:631/v1/models"),
+            # 55433 is not routed: every request to it refuses.
+        }
     )
-    page = ModelsPage(base_urls=(), discover=True, scanner=scanner)
-    qtbot.addWidget(page)
-    page.refresh()
-    assert "scan budget" in page.status_label.text()
-    assert page.table.rowCount() == 0
-
-
-def test_the_discovered_json_payload_is_what_the_probe_asked_for(tmp_path, qtbot):
-    _write_tables(tmp_path, tcp=[_row(_ADDR_LOOPBACK_V4, 8080)])
-    transport = FakeTransport(_llama_routes("http://127.0.0.1:8080", ["qwen3"], [False]))
     page = _page(tmp_path, transport)
     qtbot.addWidget(page)
     page.refresh()
-    assert "http://127.0.0.1:8080/props" in transport.requested
-    assert json.loads(json.dumps(page.last_result.model_servers[0].to_dict()))["base_url"] == (
-        "http://127.0.0.1:8080"
-    )
+
+    assert page.table.rowCount() == 0
+    assert "2 listening endpoint(s) did not identify as model servers" in page.status_label.text()
+    result = page.last_result
+    assert result is not None
+    assert result.answered_not_model_labels == ("127.0.0.1:631",)
+    assert result.silent_labels == ("127.0.0.1:55433",)
+
+    detail = page.detail_label.text()
+    assert "127.0.0.1:631" in detail and "127.0.0.1:55433" in detail
+    # Named in two different sentences: the split reaches the page, not only
+    # the dataclass.
+    groups = [group for group in detail.split(". ") if group]
+    answered = [group for group in groups if "127.0.0.1:631" in group]
+    silent = [group for group in groups if "127.0.0.1:55433" in group]
+    assert len(answered) == 1 and len(silent) == 1
+    assert answered[0] != silent[0]

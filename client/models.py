@@ -26,14 +26,20 @@ than assumed:
 
 - ``/props`` returns a JSON object carrying ``role`` (the R9700 server
   says ``"router"``), ``build_info``, and ``default_generation_settings``.
-  It is the llama.cpp identity and reachability test: a JSON object here
-  means a llama.cpp server is up even if nothing else answers.
+  It is the llama.cpp identity and reachability test: a JSON object
+  carrying at least one llama.cpp-specific key means a llama.cpp server
+  is up even if nothing else answers. Valid JSON on its own is not an
+  identification, because any web application can answer 200 with JSON.
 - ``/v1/models`` returns ``{"data": [{"id": ...}, ...]}``. An
   OpenAI-compatible server (vLLM, LM Studio, llama.cpp's own server)
   answers this with a model list, which is how a candidate with no
   ``/props`` is still identified as a model server rather than assumed
-  dead. A router with no model loaded may answer with an error instead,
-  which leaves ``model_ids`` empty without making the server unreachable.
+  dead. Identification requires a list under ``data`` holding at least one
+  entry with a string ``id``: a paginated REST API with a catch-all route
+  answers ``{"data": [], "meta": {...}}`` and is NOT a model server, and an
+  empty list is not an identity. A router with no model loaded may answer
+  with an error instead, which leaves ``model_ids`` empty without making
+  the server unreachable.
 - ``/slots`` returns a JSON list of slot objects (``id``, ``is_processing``,
   ``n_ctx``, ``n_prompt_tokens``, ``next_token``, ``speculative``). A
   router with no model loaded answers 400 with a JSON error, so "no slot
@@ -46,6 +52,8 @@ wake the GPU, which is the whole point of the project.
 
 from __future__ import annotations
 
+import concurrent.futures
+import ipaddress
 import json
 import logging
 import os
@@ -54,6 +62,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 from .discovery import (
     DEFAULT_PROC_ROOT,
@@ -93,11 +102,19 @@ DEFAULT_SCAN_TIMEOUT_S = 0.5
 #: on another host, so it gets the normal timeout rather than the loopback one.
 DEFAULT_SEED_TIMEOUT_S = DEFAULT_TIMEOUT_S
 
-#: The wall-clock budget for one scan. Checked between candidates, so a machine
-#: with many silent listeners cannot make a scan take unboundedly long; the
-#: candidates it did not reach are named in the result's note. The application
+#: The wall-clock budget for one scan. It is a DEADLINE for the whole pass, not
+#: a per-candidate guillotine: candidates are probed concurrently, so a silent
+#: listener on a low port cannot consume the budget that a model server on a
+#: high port needs. Whatever had not answered when the deadline passed is named
+#: in the result's note, and everything found before it is kept. The application
 #: runs a discovery scan on the Qt thread pool, so this bound is not a freeze.
 DEFAULT_SCAN_BUDGET_S = 5.0
+
+#: How many candidates a scan probes at once. Small: a scan is a burst of
+#: loopback connects, and the point of the pool is that one listener which
+#: accepts and then says nothing cannot hold up the rest of the list. Bounded
+#: so a machine with dozens of listeners does not open dozens of threads.
+SCAN_WORKERS = 8
 
 #: What a candidate turned out to be.
 KIND_LLAMA_CPP = "llama.cpp"
@@ -217,6 +234,10 @@ class ScanResult:
     A discovered listener that is not a model server is not a row: it is
     counted and named in ``not_model_urls``, so the page can say how many
     endpoints it ruled out without dressing one of them up as a model server.
+    ``answered_not_model_urls`` is the subset that actually sent an HTTP
+    response, which is a different fact from a port that accepted a connection
+    and then said nothing: the first is somebody else's service, the second may
+    be a model server that was too slow or too sick to answer.
     """
 
     listening_endpoints: int
@@ -225,6 +246,7 @@ class ScanResult:
     not_model_urls: tuple[str, ...]
     discovery_enabled: bool
     note: str | None
+    answered_not_model_urls: tuple[str, ...] = ()
 
     @property
     def model_servers(self) -> tuple[DiscoveredServer, ...]:
@@ -238,6 +260,17 @@ class ScanResult:
     def not_model_labels(self) -> tuple[str, ...]:
         """``host:port`` for each candidate that was not a model server."""
         return tuple(short_url(url) for url in self.not_model_urls)
+
+    @property
+    def answered_not_model_labels(self) -> tuple[str, ...]:
+        """``host:port`` for each ruled-out candidate that answered HTTP."""
+        return tuple(short_url(url) for url in self.answered_not_model_urls)
+
+    @property
+    def silent_labels(self) -> tuple[str, ...]:
+        """``host:port`` for each ruled-out candidate that answered nothing."""
+        answered = set(self.answered_not_model_urls)
+        return tuple(short_url(url) for url in self.not_model_urls if url not in answered)
 
     @property
     def status_text(self) -> str:
@@ -273,6 +306,98 @@ def short_url(url: str) -> str:
         if text.startswith(prefix):
             return text[len(prefix) :]
     return text
+
+
+#: The one loopback address a v4 listener is reachable on, and the v6 address
+#: that is the same socket. ``::ffff:127.0.0.1`` is the v4-mapped spelling of
+#: that address, which is what a dual-stack socket reports for a v4 connection.
+_IPV4_LOOPBACK = ipaddress.IPv4Address("127.0.0.1")
+_IPV6_LOOPBACK = ipaddress.IPv6Address("::1")
+
+
+def _dual_stack_pair_port(url: str) -> int | None:
+    """The port when ``url`` is one half of the v4/v6 pair this module collapses.
+
+    A server bound via ``getaddrinfo("localhost")`` is listening on both
+    ``127.0.0.1:P`` and ``[::1]:P`` (a dual-stack socket may report the
+    v4-mapped ``[::ffff:127.0.0.1]:P``), which is what lets those spellings of
+    one listener be recognised as one. Only those addresses pair. Any other
+    loopback literal is a different socket: ``127.0.0.53:53`` and
+    ``127.0.0.54:53`` are two listeners, and calling them a pair on the port
+    alone drops one of them from the report. A name
+    (``http://localhost:1248``) or another host gives None, because this module
+    must not resolve anything to find out.
+    """
+    try:
+        parts = urlsplit(url)
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        return None
+    if not host or port is None:
+        return None
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return None
+    if isinstance(address, ipaddress.IPv6Address):
+        if address == _IPV6_LOOPBACK or address.ipv4_mapped == _IPV4_LOOPBACK:
+            return port
+        return None
+    return port if address == _IPV4_LOOPBACK else None
+
+
+def _identity_key(server: "DiscoveredServer") -> tuple:
+    """What makes two candidates the same server, for the dual-stack collapse.
+
+    A server bound via ``getaddrinfo("localhost")`` is listening on both
+    ``127.0.0.1:P`` and ``[::1]:P``, and probing both produces two identical
+    classifications of one server. Two rows and a doubled "found N model
+    server(s)" is a false report about the machine.
+
+    The key is everything the classification learned EXCEPT the URL and the
+    live slot occupancy (which can legitimately differ between two reads a
+    moment apart), plus the loopback pair port, which is non-None only for a URL
+    that could be one half of such a pair. Anything that answers differently on
+    the two families is a genuinely distinct server and keeps its own row.
+    """
+    return (
+        _dual_stack_pair_port(server.base_url),
+        server.kind,
+        server.reachable,
+        server.role,
+        server.build,
+        server.model_ids,
+        server.n_ctx,
+        server.note,
+    )
+
+
+def _collapse_dual_stack(
+    found: Sequence["DiscoveredServer"],
+) -> tuple[tuple["DiscoveredServer", ...], tuple[tuple[str, str], ...]]:
+    """Collapse the v4/v6 pair of one server.
+
+    Returns the kept list and the ``(kept_url, dropped_url)`` pairs that were
+    collapsed, so the caller can name what it paired instead of describing a
+    pairing that did not happen. Only a URL that could be one half of the pair
+    is ever considered (``_dual_stack_pair_port``); every other loopback literal
+    is kept, because two distinct sockets on one port are two servers.
+    """
+    kept: list[DiscoveredServer] = []
+    seen: dict[tuple, DiscoveredServer] = {}
+    paired: list[tuple[str, str]] = []
+    for server in found:
+        if _dual_stack_pair_port(server.base_url) is None:
+            kept.append(server)
+            continue
+        key = _identity_key(server)
+        twin = seen.get(key)
+        if twin is not None:
+            paired.append((twin.base_url, server.base_url))
+            continue
+        seen[key] = server
+        kept.append(server)
+    return tuple(kept), tuple(paired)
 
 
 def _short_reason(exc: BaseException) -> str:
@@ -359,6 +484,71 @@ def _model_ids_from_payload(payload: object) -> tuple[str, ...] | None:
     return tuple(ids)
 
 
+#: The keys a llama.cpp ``/props`` answer carries that a generic web
+#: application does not. Identification needs one of them: "the response parsed
+#: as JSON" identifies nothing, since any REST API answers 200 with a JSON
+#: object and would otherwise be labelled a llama.cpp server.
+_PROPS_MARKERS: tuple[str, ...] = (
+    "model_path",
+    "build_info",
+    "chat_template",
+    "default_generation_settings",
+    "n_ctx",
+    "total_slots",
+)
+
+
+def _identifies_as_props(payload: object) -> bool:
+    """Whether a ``/props`` answer is really llama.cpp's, not merely JSON.
+
+    True when the payload is a JSON object carrying at least one llama.cpp
+    marker of the right type: a string ``model_path``, ``build_info`` or
+    ``chat_template``, a ``default_generation_settings`` object, or a numeric
+    ``n_ctx``/``total_slots``. ``n_ctx: 0`` counts: a server reporting zero
+    context is still a server reporting context, which is exactly what the
+    llama-swap router on this machine does.
+    """
+    if not isinstance(payload, dict):
+        return False
+    for key in _PROPS_MARKERS:
+        if key not in payload:
+            continue
+        value = payload[key]
+        if key in ("model_path", "build_info", "chat_template"):
+            if isinstance(value, str) and value:
+                return True
+        elif key == "default_generation_settings":
+            if isinstance(value, dict) and value:
+                return True
+        elif not isinstance(value, bool) and isinstance(value, (int, float)):
+            return True
+    # llama.cpp nests n_ctx under default_generation_settings on some builds,
+    # which the branch above already accepts as an object; this catches the
+    # case where that object is present but empty of everything else.
+    settings = payload.get("default_generation_settings")
+    return isinstance(settings, dict) and "n_ctx" in settings
+
+
+def _identifies_as_model_list(payload: object) -> tuple[str, ...] | None:
+    """The model ids when a payload really is an OpenAI model list, else None.
+
+    Stricter than :func:`_model_ids_from_payload`, and for a different job:
+    this one decides whether an unknown listener IS a model server, so it
+    demands positive evidence. The top level must be a JSON object, ``data``
+    must be a LIST, and at least one entry must be an object with a non-empty
+    string ``id``.
+
+    An empty list is not an identity. ``{"data": [], "meta": {"page": 1}}`` is
+    what a paginated REST API with a catch-all route answers, and calling that
+    a model server puts a row on the Models page, a "yes" under Reachable and a
+    tick in "found N model server(s)" for something that has never seen a model.
+    """
+    ids = _model_ids_from_payload(payload)
+    if not ids:
+        return None
+    return ids
+
+
 def _slot_counts_from_payload(payload: object) -> tuple[int, int] | None:
     """``/slots`` payload -> ``(total, busy)``, or None when it is not a list.
 
@@ -426,8 +616,10 @@ class LlamaServerProbe:
     def read_props(self, base_url: str) -> EndpointRead:
         """GET ``/props``: the llama.cpp identity endpoint.
 
-        A JSON object here means a llama.cpp-family server answered. Anything
-        else is a failure with a reason.
+        A JSON object carrying a llama.cpp marker means a llama.cpp-family
+        server answered. A JSON object without one is somebody else's API
+        answering a path it does not know about, and is a failure with a
+        reason, not an identification.
         """
         try:
             payload = self.get_json(base_url, self.PATH_PROPS)
@@ -441,6 +633,16 @@ class LlamaServerProbe:
             return EndpointRead(
                 payload=None,
                 failure=f"{self.PATH_PROPS} answered with JSON {type(payload).__name__}, not an object",
+                responded=True,
+            )
+        if not _identifies_as_props(payload):
+            return EndpointRead(
+                payload=None,
+                failure=(
+                    f"{self.PATH_PROPS} answered with a JSON object carrying no llama.cpp field"
+                    " (no model_path, build_info, chat_template, default_generation_settings,"
+                    " n_ctx or total_slots)"
+                ),
                 responded=True,
             )
         return EndpointRead(payload=payload, failure=None, responded=True)
@@ -516,6 +718,13 @@ class LlamaServerProbe:
         are optional and their failures become notes, because a router with no
         model loaded answers an error on both and is still a healthy, reachable
         router.
+
+        The model list is read BEFORE the context size is decided, because a
+        llama-swap router reports ``n_ctx: 0`` in ``/props`` while carrying the
+        real context under ``data[i].meta.n_ctx`` in the very listing this
+        method already fetched. Reporting unknown about a value in hand is its
+        own kind of dishonesty, so the listing is the fallback, and the note
+        says which endpoint the number came from.
         """
         notes: list[str] = []
 
@@ -529,11 +738,8 @@ class LlamaServerProbe:
             build = None
             notes.append(f"{self.PATH_PROPS} did not report build_info")
 
-        n_ctx = _n_ctx_from_props(props)
-        if n_ctx is None:
-            notes.append(f"context size not reported by {self.PATH_PROPS}")
-
         model_ids: tuple[str, ...] = ()
+        models_payload: object | None = None
         models_read = self.read_models(base_url)
         if models_read.failure is not None:
             notes.append(models_read.failure)
@@ -543,9 +749,30 @@ class LlamaServerProbe:
                 notes.append(f"no model list: {self.PATH_MODELS} had an unexpected shape")
             else:
                 model_ids = ids
+                models_payload = models_read.payload
+
+        n_ctx = _n_ctx_from_props(props)
+        if n_ctx is None:
+            n_ctx = _n_ctx_from_models_payload(models_payload)
+            if n_ctx is None:
+                notes.append(f"context size not reported by {self.PATH_PROPS}")
+            else:
+                notes.append(
+                    f"context size came from {self.PATH_MODELS}, not {self.PATH_PROPS}"
+                )
 
         slots_total: int | None = None
         slots_busy: int | None = None
+        # HAZARD, deliberate and measured. /slots is sent to every server that
+        # identified, including a llama-swap proxy (role "router"). llama-swap
+        # answers /slots itself with HTTP 400 when no model is loaded, so today
+        # this request never reaches an upstream and never loads a model. If it
+        # ever DID route upstream, a Refresh would trigger a model load, which
+        # is the one action guaranteed to wake the card that this whole project
+        # exists to keep asleep. That safety is a property of llama-swap's
+        # routing, not of this code. If llama-swap ever proxies /slots, this
+        # call must be skipped when props reports role "router" and the slot
+        # fields must go to None with a note, never to 0/0.
         slots_read = self.read_slots(base_url)
         if slots_read.failure is not None:
             notes.append(slots_read.failure)
@@ -643,11 +870,20 @@ class ModelServerScanner:
         """The discovered endpoints and their URLs, with any truncation noted."""
         sockets = scan_listening_sockets(self.proc_root)
         if sockets.unreadable:
-            notes.append(
-                "could not read "
-                + ", ".join(sockets.unreadable)
-                + ", so only the configured seeds were probed"
-            )
+            # Per table, and the sentence has to match what actually happened.
+            # A kernel booted ipv6.disable=1 has no /proc/net/tcp6 at all, and
+            # saying "only the configured seeds were probed" there would be
+            # false on every scan of such a machine, right after discovering
+            # and probing every v4 listener on it.
+            tables = ", ".join(sockets.unreadable)
+            if sockets.endpoints:
+                notes.append(
+                    f"could not read {tables}, so a listener recorded only there was missed"
+                )
+            else:
+                notes.append(
+                    f"could not read {tables}, so only the configured seeds were probed"
+                )
         urls = loopback_candidate_urls(sockets.endpoints, limit=self.max_discovered)
         all_urls = {endpoint.base_url for endpoint in sockets.endpoints}
         if len(all_urls) > len(urls):
@@ -677,20 +913,35 @@ class ModelServerScanner:
             endpoints, discovered = self._discover_candidates(notes)
 
         candidates = self._candidates(discovered)
+        classified, unprobed = self._probe_candidates(candidates, started=started)
+        if unprobed:
+            notes.append(
+                f"the {self.budget_s:g}s scan budget ran out before "
+                f"{len(unprobed)} candidate(s) had answered: "
+                + ", ".join(short_url(url) for url in unprobed)
+            )
+
+        kept, paired = _collapse_dual_stack(classified)
+        if paired:
+            named = ", ".join(
+                f"{short_url(kept_url)} and {short_url(dropped_url)}"
+                for kept_url, dropped_url in paired
+            )
+            notes.append(
+                f"{len(paired)} candidate(s) were the same endpoint on two"
+                f" loopback addresses and are listed once: {named}"
+            )
+
         servers: list[DiscoveredServer] = []
         not_model: list[str] = []
-        for index, (url, source) in enumerate(candidates):
-            if self._clock() - started > self.budget_s:
-                notes.append(
-                    f"the {self.budget_s:g}s scan budget ran out with "
-                    f"{len(candidates) - index} candidate(s) not probed"
-                )
-                break
-            found = self._identify(url, source=source)
-            if found.is_model_server or source == SOURCE_CONFIGURED:
+        answered_not_model: list[str] = []
+        for found in kept:
+            if found.is_model_server or found.source == SOURCE_CONFIGURED:
                 servers.append(found)
-            else:
-                not_model.append(url)
+                continue
+            not_model.append(found.base_url)
+            if found.kind == KIND_NOT_MODEL:
+                answered_not_model.append(found.base_url)
 
         return ScanResult(
             listening_endpoints=len(endpoints),
@@ -699,7 +950,65 @@ class ModelServerScanner:
             not_model_urls=tuple(not_model),
             discovery_enabled=self.discover,
             note=" ".join(notes) if notes else None,
+            answered_not_model_urls=tuple(answered_not_model),
         )
+
+    def _probe_candidates(
+        self, candidates: Sequence[tuple[str, str]], *, started: float
+    ) -> tuple[tuple[DiscoveredServer, ...], tuple[str, ...]]:
+        """Classify every candidate concurrently, bounded by the whole-scan
+        deadline. Returns what was classified, in candidate order, and the URLs
+        that had not answered by the deadline.
+
+        Concurrency is the point. Walking the list serially in ascending port
+        order means a couple of silent low-numbered listeners (a DNS stub on
+        127.0.0.53:53 accepts the connection and then says nothing, costing the
+        full per-request timeout twice) spend the budget before the scan ever
+        reaches the high port a model server is actually on. The premise that
+        model servers live on low ports is false: the llama-swap backend on
+        this machine sits on 44343.
+
+        The budget is a deadline, never a reason to throw away an answer: a
+        candidate that finished before it expired is kept even if a later one
+        did not, and only what genuinely never answered is reported as not
+        probed.
+        """
+        if not candidates:
+            return (), ()
+        deadline = started + self.budget_s
+        workers = min(SCAN_WORKERS, len(candidates))
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+        try:
+            futures = [
+                pool.submit(self._identify, url, source=source) for url, source in candidates
+            ]
+            classified: list[DiscoveredServer] = []
+            unprobed: list[str] = []
+            for (url, _source), future in zip(candidates, futures):
+                remaining = deadline - self._clock()
+                found: DiscoveredServer | None = None
+                if remaining > 0:
+                    try:
+                        found = future.result(timeout=remaining)
+                    except concurrent.futures.TimeoutError:
+                        found = None
+                elif future.done():
+                    # Past the deadline, but this one already answered. The
+                    # budget bounds how long a scan takes, not which results
+                    # are allowed to count.
+                    found = future.result()
+                if found is None:
+                    future.cancel()
+                    unprobed.append(url)
+                else:
+                    classified.append(found)
+            return tuple(classified), tuple(unprobed)
+        finally:
+            # Do not wait. A request that is still hanging is bounded by the
+            # probe's own timeout and will end on its own; blocking here would
+            # hand the wall-clock back to exactly the listener the budget
+            # exists to escape.
+            pool.shutdown(wait=False, cancel_futures=True)
 
     # -- identity -----------------------------------------------------------
 
@@ -725,8 +1034,8 @@ class ModelServerScanner:
             return self._llama_cpp(base_url, source=source, probe=probe, props=props)
 
         models_read = probe.read_models(base_url)
-        ids = _model_ids_from_payload(models_read.payload)
-        if models_read.payload is not None and ids is not None:
+        ids = _identifies_as_model_list(models_read.payload)
+        if ids is not None:
             return self._openai_compatible(
                 base_url,
                 source=source,

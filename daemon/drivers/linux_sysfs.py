@@ -97,10 +97,17 @@ Writing a curve is "N temp pwm" per point (plain integers, no C/% suffix)
 followed by "c" to commit; "r" resets to the firmware default curve. This
 driver treats `fan_curve`'s existence as `supports.fan_control = True` and
 prefers it over the legacy `pwm1_enable` path for curve/auto mode whenever
-present; `gpu_od/fan_ctrl/fan_minimum_pwm` is a firmware floor knob, not a
-manual-pwm control, so manual mode is Unsupported on a card that only has
+present; `gpu_od/fan_ctrl/fan_minimum_pwm` is a firmware floor knob for the
+firmware's own automatic mode, not a manual-pwm control, so manual mode is
+Unsupported on a card that only has
 this interface (curve and auto still work) -- manual pwm requires a
 `pwm1_enable` sibling.
+
+A curve point's pwm of 0 is passed through to the write untouched (see
+`_resample_curve_for_od`): a 0 stops the fan on this hardware, so it is a
+deliberate command and not a value to be raised. The committed curve is read
+back from the file afterwards, so what the firmware did with it is reported
+rather than assumed.
 """
 
 from __future__ import annotations
@@ -135,6 +142,7 @@ from shared.protocol import (
     TelemetrySample,
     TempLimits,
     TempSample,
+    verification_stamp,
 )
 
 if TYPE_CHECKING:
@@ -239,6 +247,13 @@ class _GpuHandle:
     last_clock_offset_mhz: int | None = None
     last_fan: FanState = field(default_factory=lambda: FanState(mode="auto", pwm_pct=None, curve=None))
     last_stock: bool = True
+    #: When this handle's tunables were last read back from the device, as an
+    #: ISO 8601 local-time stamp (`shared.protocol.verification_stamp`). None
+    #: until the first awake read. The suspended branch of `get_state` reports
+    #: this rather than minting a fresh time, because while the card is
+    #: suspended nothing was read: reporting "now" there would claim a
+    #: verification that did not happen.
+    last_verified_at: str | None = None
 
     # -- gpu_od/fan_ctrl/fan_curve (RDNA3/4 OD fan-curve interface) --
     #: Set only when `gpu_od/fan_ctrl/fan_curve` exists on this device; when
@@ -942,7 +957,37 @@ class LinuxSysfsDriver(BaseDriver):
         reason) is returned whenever the aggregation cannot complete.
         """
         handle = self._get_handle(gpu)
-        return measure_vram_in_use_bytes(handle.pci_id, proc_root=self._proc_root)
+        return measure_vram_in_use_bytes(
+            handle.pci_id,
+            proc_root=self._proc_root,
+            drm_class_root=self._root / "class" / "drm",
+        )
+
+    def read_vram_in_use_confirm_bytes(self, gpu: str) -> int | None:
+        """Device-wide VRAM in use for `gpu` in bytes, from
+        `mem_info_vram_used`, or None when it cannot be read right now.
+
+        This is the eviction guard's coverage confirm, and it is the one
+        deliberately PM-referencing read left in the guard's vocabulary:
+        `mem_info_vram_used` takes a runtime-PM reference and re-arms the
+        card's 5 s autosuspend timer. It exists because the PM-safe fdinfo
+        aggregate cannot see a ROCm/KFD client at all, so on this machine it
+        can read far below the truth.
+
+        It is called only when the fdinfo scan came back incomplete for this
+        device, at most once per `Watchdog.GUARD_CONFIRM_INTERVAL_S`, and
+        only on a card the watchdog has already confirmed awake:
+        `_mem_info_bytes` re-checks that and returns None on a suspended
+        card, so this can never wake one (docs/SAFETY.md S2/S7). On a
+        complete scan, which is every scan on a machine with no
+        unattributable client of this card, it is never called at all and the
+        card's measured D3cold behaviour is untouched.
+        """
+        handle = self._get_handle(gpu)
+        value = self._mem_info_bytes(handle, "mem_info_vram_used")
+        if value is None or value < 0:
+            return None
+        return value
 
     def read_gtt_total_bytes(self, gpu: str) -> int | None:
         """Total GTT for `gpu` in bytes, from `mem_info_gtt_total`, read at
@@ -1159,11 +1204,27 @@ class LinuxSysfsDriver(BaseDriver):
                 runtime_pm=pm_state,
                 stock=stock,
                 ts=time.time(),
+                #: Nothing was read on this path: the card is suspended and
+                #: these are the last-known values. The stamp is the moment
+                #: they were actually read back, which may be None, so a view
+                #: shows them as stale or unverified instead of current.
+                verified_at=handle.last_verified_at,
             )
+
+        #: True while every tunable this payload carries a value for was read
+        #: from the device on this pass. One stamp covers the whole payload by
+        #: the ruling, so a field that fell back to the in-memory cache (its
+        #: node is absent, or the OD block does not carry it) must not be
+        #: covered by a freshly minted "verified now": the payload then reports
+        #: the moment of the last read that did cover everything, which may be
+        #: None and then reads as unverified rather than as current.
+        readback_complete = True
 
         power_cap_w = handle.last_power_cap_w
         if handle.hwmon_dir and (handle.hwmon_dir / "power1_cap").exists():
             power_cap_w = int(self._read(handle.hwmon_dir / "power1_cap")) / 1_000_000
+        elif power_cap_w is not None:
+            readback_complete = False
 
         voltage_offset_mv = handle.last_voltage_offset_mv
         clock_offset_mhz = handle.last_clock_offset_mhz
@@ -1172,8 +1233,14 @@ class LinuxSysfsDriver(BaseDriver):
             od_info = self._parse_od_clk_voltage(self._read(od_path))
             if od_info.vddgfx_offset_mv is not None:
                 voltage_offset_mv = int(od_info.vddgfx_offset_mv)
+            elif voltage_offset_mv is not None:
+                readback_complete = False
             if handle.supports_clock_offset and od_info.sclk_offset_mhz is not None:
                 clock_offset_mhz = int(od_info.sclk_offset_mhz)
+            elif clock_offset_mhz is not None:
+                readback_complete = False
+        elif voltage_offset_mv is not None or clock_offset_mhz is not None:
+            readback_complete = False
 
         fan = self._read_fan_state(handle)
         stock = (
@@ -1188,6 +1255,20 @@ class LinuxSysfsDriver(BaseDriver):
         handle.last_clock_offset_mhz = clock_offset_mhz
         handle.last_fan = fan
         handle.last_stock = stock
+        if readback_complete:
+            #: The tunables above were just read from hwmon/pp_od_clk_voltage,
+            #: so this is the moment they were verified. Recorded on the handle
+            #: so the suspended branch can report it verbatim rather than
+            #: minting a time for a read that did not happen.
+            verified_at = verification_stamp(time.time())
+            handle.last_verified_at = verified_at
+        else:
+            #: Part of this payload is a cached value, so a fresh stamp here
+            #: would claim a read of it that did not happen. The stamp is the
+            #: last moment the payload was read whole (None when there has
+            #: never been one), which under-states an age rather than
+            #: over-stating a freshness.
+            verified_at = handle.last_verified_at
 
         return GpuState(
             gpu=gpu,
@@ -1199,6 +1280,7 @@ class LinuxSysfsDriver(BaseDriver):
             runtime_pm=pm_state,
             stock=stock,
             ts=time.time(),
+            verified_at=verified_at,
         )
 
     def _read_fan_state(self, handle: _GpuHandle) -> FanState:
@@ -1657,16 +1739,32 @@ class LinuxSysfsDriver(BaseDriver):
         `handle.fan_curve_max_points` points (docs card body item 2). The
         result stays monotonic in both temp and pwm because the input is
         already monotonic and clamping/resampling both preserve order.
+
+        A pwm of 0 is never clamped upward. A 0 in a curve is a deliberate
+        stop command rather than an out-of-range value, and this hardware
+        honours it; the reported `FAN_CURVE(fan speed)` minimum is the
+        firmware's floor for its own automatic mode, so applying it here would
+        raise every 0 in a caller's curve back to that floor. The read-back
+        after the commit is what reports what the firmware actually did.
+
+        Only an exact 0 is exempt: every other value, negative included, is an
+        out-of-range pwm and is clamped into the reported range like any other.
+        A negative is deliberately not floored to 0, because an invalid value
+        must not become a command to stop the fan.
         """
         clamped: list[list[float]] = []
         temp_lo, temp_hi = handle.fan_curve_temp_range or (0.0, 110.0)
         pwm_lo, pwm_hi = handle.fan_curve_pwm_range or (0.0, 100.0)
         for temp, pwm in curve:
-            clamped.append([safety.clamp(temp, temp_lo, temp_hi), safety.clamp(pwm, pwm_lo, pwm_hi)])
+            out_pwm = pwm if pwm == 0.0 else safety.clamp(pwm, pwm_lo, pwm_hi)
+            clamped.append([safety.clamp(temp, temp_lo, temp_hi), out_pwm])
 
         # Clamping can collapse distinct temps to the same clamped value
         # (e.g. two low-temp points both floored to temp_lo); merge those,
-        # keeping the higher pwm so the non-decreasing rule still holds.
+        # keeping the higher pwm so the non-decreasing rule still holds. This
+        # is a slot merge, not a floor: it only triggers when two points end
+        # up at the same clamped temperature (a curve reaching past the card's
+        # reported temp maximum), and it cools rather than stalls.
         deduped: list[list[float]] = []
         for temp, pwm in clamped:
             if deduped and deduped[-1][0] == temp:

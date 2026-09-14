@@ -237,6 +237,30 @@ def test_gpu_state_round_trip():
     assert back2 == state
 
 
+def test_gpu_state_carries_its_read_back_stamp_round_trip():
+    """`verified_at` (docs/PROTOCOL.md): the moment the daemon read the tunables
+    back. Present when it was read, null when it was not, and absent from an
+    older payload without breaking the parse."""
+    stamp = "2026-09-13T09:15:04"
+    state = proto.GpuState(
+        gpu="gpu0", power_cap_w=250.0, voltage_offset_mv=-50, clock_offset_mhz=25,
+        fan=proto.FanState(mode="curve", pwm_pct=None, curve=[[30, 20], [90, 85]]),
+        profile=None, runtime_pm=proto.RuntimePmState(status="active", control="auto"),
+        stock=False, ts=1700000000.0, verified_at=stamp,
+    )
+    d = state.to_dict()
+    assert d["verified_at"] == stamp
+    assert proto.GpuState.from_dict(json.loads(json.dumps(d))) == state
+
+    # A daemon that predates the field (or a suspended read with no stamp at
+    # all) still parses: the key's absence means "not reported".
+    legacy = dict(d)
+    legacy.pop("verified_at")
+    parsed = proto.GpuState.from_dict(legacy)
+    assert parsed.verified_at is None
+    assert parsed.power_cap_w == state.power_cap_w
+
+
 def test_fan_state_rejects_bad_mode():
     with pytest.raises(ValueError):
         proto.FanState(mode="turbo", pwm_pct=50, curve=None)

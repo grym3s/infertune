@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import logging
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
@@ -81,6 +81,13 @@ _NOTE = (
 
 class PmPage(QWidget):
     """The Sleep page: does the card reach D3cold, and what is stopping it."""
+
+    #: Emitted with the `PmDiagnosis` each time this page renders one. The
+    #: Dashboard uses it to show the suspended share it cannot measure
+    #: itself: this page did the read on an explicit Refresh, and the value
+    #: is forwarded rather than re-measured, so the Dashboard never reads a
+    #: device attribute of its own.
+    diagnosed = Signal(object)
 
     def __init__(
         self,
@@ -146,6 +153,10 @@ class PmPage(QWidget):
 
         heading = QLabel("Sleep")
         heading.setStyleSheet("font-size: 18px; font-weight: 700;")
+        #: Exposed so the page that hosts this card can hide it: Sleep is not
+        #: a standalone page any more (spec sec 7), so its own page heading
+        #: would be a second title under the card's.
+        self.heading = heading
         layout.addWidget(heading)
 
         button_row = QHBoxLayout()
@@ -243,6 +254,10 @@ class PmPage(QWidget):
 
         target = diagnosis.pci_address or "no card found"
         self.status_label.setText(f"{target}: {diagnosis.verdict}.")
+
+        # Forward the freshly-read diagnosis so the Dashboard can render the
+        # suspended share (its headline claim) without measuring anything.
+        self.diagnosed.emit(diagnosis)
 
     def _render_holders(self, diagnosis: PmDiagnosis) -> None:
         self.holders_table.setRowCount(0)

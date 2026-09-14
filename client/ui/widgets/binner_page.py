@@ -43,6 +43,7 @@ from ...binner import (
     DEFAULT_STEP_MV,
 )
 from ...workload import NullThroughput, build_throughput_source
+from ..primitives import stamp_hhmm
 
 log = logging.getLogger("client.ui.binner_page")
 
@@ -308,10 +309,52 @@ class BinnerPage(QWidget):
             return
         profile = self._last_profile
 
-        def _on_result(_saved: dict) -> None:
-            self.status_label.setText(f"Saved profile {profile.name!r}.")
+        def _on_result(saved: dict) -> None:
+            # What the daemon holds, not what was sent: `save_profile` stores
+            # the profile and returns the stored object (daemon/ipc_server.py),
+            # so this line names what is now in the store. It does not say
+            # "Read back": a save reads no device at all, and a receipt that
+            # claims one would be a lie about where the number came from
+            # (spec sec 4.4 asked for a read-back; this path has none to give,
+            # so it says what it does have).
+            self.status_label.setText(self._saved_line(saved))
+            self.status_label.setToolTip(
+                "The daemon stored the sweep's result and returned it; the values are the "
+                "measurement this client took, not a device read-back. Saving a profile "
+                "applies nothing and reads nothing."
+            )
 
         def _on_error(message: str) -> None:
+            # The raw reason, unwrapped, so a bug report is possible.
+            self.status_label.setText(f"Save failed: {message}")
             QMessageBox.warning(self, "Save profile failed", message)
 
         self._bridge.call(METHOD_SAVE_PROFILE, {"profile": profile.to_dict()}, _on_result, _on_error)
+
+    @staticmethod
+    def _saved_line(saved: dict) -> str:
+        """The acknowledgement for a saved profile: what was stored, and when
+        the sweep measured it.
+
+        The values are the daemon's echo of the profile it stored, and the
+        time is the profile's own `created` stamp, so the line says when the
+        measurement behind the profile was taken rather than when the button
+        was pressed. Both are rendered by `stamp_hhmm`, which renders every
+        stamp on the same local clock (see `primitives.parse_stamp`), so this
+        line and a device read-back on the same page never disagree about
+        what "15:04" means. Deliberately not worded as a read-back: this path
+        reads no device, and `save_profile` does not apply the profile either.
+        """
+        name = saved.get("name", "?")
+        values: list[str] = []
+        offset = saved.get("voltage_offset_mv")
+        if offset is not None:
+            values.append(f"{int(offset):+d} mV")
+        cap = saved.get("power_cap_w")
+        if cap is not None:
+            values.append(f"{cap:g} W")
+        summary = " / ".join(values) if values else "no tuned values"
+        when = stamp_hhmm(saved.get("created"))
+        if when is None:
+            return f"Saved profile {name!r}: {summary}, measurement time not reported."
+        return f"Saved profile {name!r}: {summary}, measured {when}."

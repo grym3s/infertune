@@ -291,43 +291,85 @@ def test_preset_names_and_for_hand_back_immutable_or_copied_data(workload):
 
 
 # ---------------------------------------------------------------------------
-# The hardware ceiling on what any curve can do
+# What a curve can do: it may contain 0, and a 0 stops the fan
 # ---------------------------------------------------------------------------
 
 
-def test_the_module_records_that_a_curve_cannot_stop_the_fan():
-    """The card clamps curves to a 30 percent floor and rejects zero-RPM writes.
+def test_the_module_records_that_a_curve_can_stop_the_fan():
+    """A 0 in a curve stops the fan on this card, and the module says so.
 
-    This is a fact that was got backwards once already. It matters because a
-    preset implying a silent idle sends a user chasing a fan speed the
-    hardware cannot produce, and the real cause of a spinning fan at idle is
-    the card never reaching D3cold. Pinned here so it cannot drift back.
+    This pins the standing ruling: a curve may contain 0, a 0 commands no
+    airflow, and the owner stops the fan with it on this hardware. An earlier
+    revision of this module asserted the opposite (that the card clamped every
+    curve to a 30 percent manual floor and that only D3cold stopped the fan);
+    that assertion was wrong, and this test exists so it cannot come back.
     """
     from shared import fan_presets
 
-    assert fan_presets.FAN_MANUAL_FLOOR_PCT == 30.0
-    assert fan_presets.CURVE_CAN_STOP_FAN is False
-    assert fan_presets.FAN_STOP_REQUIRES_D3COLD is True
+    assert fan_presets.CURVE_CAN_STOP_FAN is True
+    assert fan_presets.CURVE_PWM_MIN_PCT == 0.0
+    # D3cold also reaches 0 RPM, but as a separate mechanism rather than a
+    # precondition, so the name that said "requires" is gone as well.
+    assert fan_presets.FAN_STOPS_ON_D3COLD is True
+    assert not hasattr(fan_presets, "FAN_MANUAL_FLOOR_PCT")
+    assert not hasattr(fan_presets, "FAN_STOP_REQUIRES_D3COLD")
+
+
+#: Every phrasing that asserts what a curve cannot do. The ruling replaced the
+#: claim, so no module or preset text may carry one of these any more.
+IMPOSSIBILITY_PHRASES = (
+    "cannot stop the fan",
+    "can not stop the fan",
+    "no curve can",
+    "clamps every curve",
+    "30 percent manual floor",
+    "30 percent floor",
+    "rejects zero-rpm",
+    "rejects zero rpm",
+    "none of them can",
+    "stopped fan happens only",
+    "stopped fan comes only",
+)
+
+
+def test_the_descriptive_text_does_not_deny_a_stopped_fan():
+    """The module and class text states the ruling instead of contradicting it."""
+    from shared import fan_presets
+
+    blob = f"{fan_presets.__doc__ or ''}\n{FanPreset.__doc__ or ''}".lower()
+    assert blob.strip()
+    for phrase in IMPOSSIBILITY_PHRASES:
+        assert phrase not in blob, f"shared.fan_presets still asserts {phrase!r}"
+    # Silence would not be enough: the text has to say what is true.
+    assert "a 0 in a curve is a real, deliberate value" in blob
+    assert "stops the fan" in blob
 
 
 @pytest.mark.parametrize("workload", WORKLOAD_IDS)
-def test_no_preset_claims_a_curve_can_stop_the_fan(workload):
-    """Any mention of a stopped fan or 0 RPM must also say it needs D3cold."""
+def test_no_preset_text_denies_that_a_curve_can_stop_the_fan(workload):
+    """A preset description may describe a stopped fan without any disclaimer."""
     preset = PRESETS[workload]
-    text = preset.description.lower()
-    mentions_stopped_fan = (
-        "0-rpm" in text or "0 rpm" in text or "stopped fan" in text or "silent" in text
-    )
-    if mentions_stopped_fan:
-        assert "d3cold" in text or "suspend" in text, (
-            f"{workload} talks about a stopped fan without saying the card has to"
-            f" suspend for it: {preset.description}"
+    text = f"{preset.description} {describe_preset(preset)}".lower()
+    for phrase in IMPOSSIBILITY_PHRASES:
+        assert phrase not in text, (
+            f"{workload} still asserts {phrase!r}: {preset.description}"
         )
 
 
 @pytest.mark.parametrize("workload", WORKLOAD_IDS)
-def test_no_preset_describes_the_firmware_as_providing_a_zero_rpm_idle(workload):
-    """Below the engage threshold the firmware runs a 30 percent floor, not 0."""
-    text = PRESETS[workload].description.lower()
-    assert "0-rpm idle" not in text
-    assert "firmware's quiet idle" not in text
+def test_every_preset_keeps_its_zero_through_validation_and_shaping(workload):
+    """A preset's 0 comes back as 0 from the project validator and to_fan_dict,
+    so it is carried to the daemon as a deliberate stop rather than a floor."""
+    preset = PRESETS[workload]
+    zeros = [(temp, pwm) for temp, pwm in preset.points if pwm == 0.0]
+    assert zeros, f"{workload} is supposed to hold a real 0 in its curve"
+
+    validated = safety.validate_fan_curve([list(p) for p in preset.points])
+    assert validated == [list(p) for p in preset.points]
+    assert any(pwm == 0.0 for _temp, pwm in validated)
+
+    shaped = to_fan_dict(preset)["curve"]
+    assert shaped == [list(p) for p in preset.points]
+    assert any(pair[1] == 0.0 for pair in shaped)
+
+    assert validate_preset(preset) == ()

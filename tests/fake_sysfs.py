@@ -42,6 +42,13 @@ DISCRETE_CLASS = "0x030000"
 IGPU_DEVICE = "0x164e"
 IGPU_CLASS = "0x030000"
 
+#: Total GTT the fake discrete card reports, in bytes: the 16.6 GB (15.5
+#: GiB) of the freeze incident in the project KB note
+#: [[dgpu-vram-eviction-hazard]], the same number `MockDriver` uses, so every
+#: fixture in the suite agrees on one GTT. (The live card measures
+#: 16,631,009,280 bytes, i.e. 15.489 GiB, which is the same setting.)
+DISCRETE_GTT_TOTAL_BYTES = 16_600_000_000
+
 #: Real hardware fact from the task card: an RDNA4 R9700 with kernel
 #: 7.1.9's amdgpu has hwmon pwm1/pwm1_min/pwm1_max/fan1_enable/
 #: fan1_target/fan1_input but NO pwm1_enable, and exposes
@@ -118,6 +125,18 @@ def _symlink_driver(device_dir: pathlib.Path, driver_name: str, sysfs_root: path
     driver_link.symlink_to(drivers_dir)
 
 
+def _symlink_drm_node(node: str, device_dir: pathlib.Path, sysfs_root: pathlib.Path) -> None:
+    """Add `/sys/class/drm/<node>/device -> <device_dir>`, the link the
+    PM-safe VRAM scan `readlink()`s to find out which card a `/dev/dri/<node>`
+    fd belongs to (`daemon/drivers/procfs_vram.py`)."""
+    node_dir = sysfs_root / "class" / "drm" / node
+    node_dir.mkdir(parents=True, exist_ok=True)
+    link = node_dir / "device"
+    if link.exists() or link.is_symlink():
+        link.unlink()
+    link.symlink_to(device_dir)
+
+
 def build_fake_sysfs(
     tmp_path: pathlib.Path,
     discrete_suspended: bool = False,
@@ -132,10 +151,16 @@ def build_fake_sysfs(
 
     discrete_dir = pci_devices / DISCRETE_PCI_ID
     _build_discrete_card(discrete_dir, sysfs_root, suspended=discrete_suspended)
+    # The DRM nodes, as the real machine numbers them: the discrete card is
+    # card0/renderD128, the iGPU card1/renderD129.
+    _symlink_drm_node("card0", discrete_dir, sysfs_root)
+    _symlink_drm_node("renderD128", discrete_dir, sysfs_root)
 
     if include_igpu:
         igpu_dir = pci_devices / IGPU_PCI_ID
         _build_igpu(igpu_dir, sysfs_root)
+        _symlink_drm_node("card1", igpu_dir, sysfs_root)
+        _symlink_drm_node("renderD129", igpu_dir, sysfs_root)
 
     if include_od_fan_card:
         od_fan_dir = pci_devices / OD_FAN_PCI_ID
@@ -162,6 +187,12 @@ def _build_discrete_card(device_dir: pathlib.Path, sysfs_root: pathlib.Path, sus
     _write(device_dir / "gpu_busy_percent", "17\n")
     _write(device_dir / "mem_info_vram_used", str(2 * 1024 * 1024 * 1024) + "\n")
     _write(device_dir / "mem_info_vram_total", str(32 * 1024 * 1024 * 1024) + "\n")
+    # Total GTT, as the real card reports it: 16,631,009,280 bytes (15.489
+    # GiB) measured on the hazard hardware. The eviction guard cannot
+    # evaluate anything without it, so the fake discrete card has to expose
+    # it exactly like the real one (the fake iGPU deliberately does not, so
+    # the "driver reports no GTT" path still has a device to exercise).
+    _write(device_dir / "mem_info_gtt_total", str(DISCRETE_GTT_TOTAL_BYTES) + "\n")
     _write(device_dir / "pp_od_clk_voltage", OD_CLK_VOLTAGE_TEXT)
     _write(
         device_dir / "pp_dpm_sclk",

@@ -5,10 +5,14 @@ tests/fake_sysfs.py.
 from __future__ import annotations
 
 import pathlib
+import time
+import typing
 
 import pytest
 
+import daemon.drivers.linux_sysfs as linux_sysfs_module
 from daemon.drivers.linux_sysfs import LinuxSysfsDriver
+from daemon.ipc_server import IpcServer
 from daemon.state import DaemonState
 from shared.protocol import (
     ERROR_DRIVER_ERROR,
@@ -19,6 +23,8 @@ from shared.protocol import (
     LIMITS_SOURCE_UNKNOWN,
     JsonRpcError,
 )
+
+from shared import safety
 from tests.fake_sysfs import (
     DISCRETE_PCI_ID,
     IGPU_PCI_ID,
@@ -620,6 +626,9 @@ def test_never_probed_suspended_card_get_state_has_null_fields_not_zeros(tmp_pat
     assert state.power_cap_w is None
     assert state.voltage_offset_mv is None
     assert state.clock_offset_mhz is None
+    # And nothing was read back, so no claim is made that it was: a view then
+    # shows these values as unverified rather than as current.
+    assert state.verified_at is None
 
 
 def test_limits_cache_refreshed_on_first_awake_read_and_used_once_asleep(tmp_path):
@@ -704,6 +713,85 @@ def test_get_state_asleep_falls_back_to_daemon_persisted_last_applied(tmp_path):
     fresh_state = fresh_driver.get_state(DISCRETE_PCI_ID)
     assert fresh_state.power_cap_w == 220.0
     assert fresh_state.voltage_offset_mv == applied.voltage_offset_mv
+
+
+# ---------------------------------------------------------------------------
+# `verified_at`: when the tunables were actually read back
+# ---------------------------------------------------------------------------
+
+
+def _clock_ahead(monkeypatch, seconds: float) -> None:
+    """Run the driver module's view of the wall clock `seconds` ahead.
+
+    A read that mints its own stamp then produces a visibly different value, so
+    a test cannot pass merely because both reads happened inside the same
+    second. `time.monotonic` is untouched, and the patch is undone with the
+    test.
+    """
+    real_time = time.time
+    monkeypatch.setattr(linux_sysfs_module.time, "time", lambda: real_time() + seconds)
+
+
+def test_get_state_asleep_reports_the_last_stamp_rather_than_minting_one(tmp_path, monkeypatch):
+    """The suspended branch reads nothing, so it reports the moment of the last
+    real read-back rather than inventing a fresh one.
+
+    This is the decision the field exists for: minting "now" while suspended
+    would assert a verification that did not happen, and a view would then show
+    last-known values as freshly read. The clock is moved forward for the
+    second read so a freshly minted stamp cannot masquerade as the recorded one
+    just by being taken in the same second.
+    """
+    sysfs_root = build_fake_sysfs(tmp_path, discrete_suspended=False)
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False)
+    driver.list_gpus()
+
+    awake_state = driver.get_state(DISCRETE_PCI_ID)
+    assert awake_state.verified_at is not None
+    recorded = awake_state.verified_at
+    assert driver._handles[DISCRETE_PCI_ID].last_verified_at == recorded
+
+    status_path = sysfs_root / "bus" / "pci" / "devices" / DISCRETE_PCI_ID / "power" / "runtime_status"
+    status_path.write_text("suspended\n")
+    _clock_ahead(monkeypatch, 3600.0)
+
+    asleep_state = driver.get_state(DISCRETE_PCI_ID)
+    assert asleep_state.runtime_pm.status == "suspended"
+    assert asleep_state.verified_at == recorded, (
+        "the suspended branch must report the last stamp, not mint a fresh one"
+    )
+
+
+def test_get_state_will_not_cover_a_cached_tunable_with_a_fresh_stamp(tmp_path, monkeypatch):
+    """One stamp covers the whole payload, so a pass where a tunable came from
+    the in-memory cache must not mint a fresh one: it carries the moment the
+    payload was last read whole.
+
+    `power1_cap` is read conditionally and falls back to the cache when the node
+    is absent, so without this the sentence "verified <now>" would cover a value
+    that was not read on that pass.
+    """
+    sysfs_root = build_fake_sysfs(tmp_path, discrete_suspended=False)
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False)
+    driver.list_gpus()
+
+    first = driver.get_state(DISCRETE_PCI_ID)
+    assert first.verified_at is not None
+    handle = driver._handles[DISCRETE_PCI_ID]
+    assert handle.hwmon_dir is not None
+    assert (handle.hwmon_dir / "power1_cap").exists()
+
+    # The hwmon attribute goes away while the card stays awake: power_cap_w then
+    # comes from the cache, and the clock moves on, so a minted stamp would be
+    # plainly different from the one recorded by the read that really happened.
+    (handle.hwmon_dir / "power1_cap").unlink()
+    _clock_ahead(monkeypatch, 3600.0)
+
+    second = driver.get_state(DISCRETE_PCI_ID)
+    assert second.power_cap_w == first.power_cap_w, "the value comes from the cache"
+    assert second.verified_at == first.verified_at, (
+        "a cached value must not be covered by a freshly minted stamp"
+    )
 
 
 def test_mutation_on_suspended_gpu_with_wake_true_validates_against_cache_and_writes(tmp_path):
@@ -977,6 +1065,149 @@ def test_od_fan_card_set_fan_curve_clamps_and_resamples_out_of_range(od_fan_driv
     # curve's first/last points (both already in-range).
     assert temps[0] == 10.0
     assert temps[-1] == 95.0
+
+
+def test_od_fan_card_never_raises_a_zero_curve_point_to_the_reported_floor(od_fan_driver):
+    """A 0 pwm in a curve is a stop command, not an out-of-range value.
+
+    The reported `FAN_CURVE(fan speed)` minimum is the firmware's floor for
+    its own automatic mode. Applying it to a committed curve is what used to
+    silently raise a user's 0, so a 0 is passed through untouched while a
+    non-zero value below the reported minimum is still clamped.
+    """
+    od_fan_driver.list_gpus()
+    handle = od_fan_driver._handles[OD_FAN_PCI_ID]
+    handle.fan_curve_pwm_range = (30.0, 100.0)
+
+    out = od_fan_driver._resample_curve_for_od(
+        handle, [[30.0, 0.0], [50.0, 35.0], [90.0, 90.0]]
+    )
+    assert out == [[30.0, 0.0], [50.0, 35.0], [90.0, 90.0]]
+    assert out[0][1] == 0.0
+
+    # unchanged for a non-zero value: the reported range still clamps those
+    assert od_fan_driver._resample_curve_for_od(handle, [[30.0, 5.0], [90.0, 90.0]]) == [
+        [30.0, 30.0],
+        [90.0, 90.0],
+    ]
+
+
+def test_od_fan_card_clamps_a_negative_curve_point_into_the_reported_range(od_fan_driver):
+    """Only an exact 0 is a stop command. A negative pwm is an invalid,
+    out-of-range value, so it is clamped up to the card-reported floor like
+    any other value below that floor: it is neither passed through verbatim
+    nor turned into a 0 (which would be a command to stop the fan)."""
+    od_fan_driver.list_gpus()
+    handle = od_fan_driver._handles[OD_FAN_PCI_ID]
+    handle.fan_curve_pwm_range = (30.0, 100.0)
+
+    out = od_fan_driver._resample_curve_for_od(handle, [[30.0, -5.0], [90.0, 90.0]])
+
+    assert out == [[30.0, 30.0], [90.0, 90.0]]
+    assert out[0][1] == 30.0
+    assert out[0][1] != -5.0
+    assert out[0][1] != 0.0
+
+    # Unchanged for the ruling's value: a 0 is still never clamped upward.
+    assert od_fan_driver._resample_curve_for_od(handle, [[30.0, 0.0], [90.0, 90.0]]) == [
+        [30.0, 0.0],
+        [90.0, 90.0],
+    ]
+
+
+def test_od_fan_card_commits_and_reads_back_a_zero_curve_point(od_fan_driver):
+    """End to end through the OD interface: a curve containing 0 is written
+    with that 0 (not floored) and the read-back reports the 0."""
+    od_fan_driver.list_gpus()
+    fan_curve_path = od_fan_driver._handles[OD_FAN_PCI_ID].fan_curve_path
+    real_write_sysfs = od_fan_driver.write_sysfs
+    writes: list[str] = []
+
+    def tracking_write(path, value):
+        if path == fan_curve_path:
+            writes.append(value.strip())
+        return real_write_sysfs(path, value)
+
+    od_fan_driver.write_sysfs = tracking_write
+    curve = [[30, 0], [50, 35], [90, 90]]
+    try:
+        state = od_fan_driver.set_fan_curve(OD_FAN_PCI_ID, curve)
+    finally:
+        od_fan_driver.write_sysfs = real_write_sysfs
+
+    assert "0 30 0" in writes
+    assert writes[-1] == "c"
+    assert state.fan.mode == "curve"
+    assert state.fan.curve == [[30, 0], [50, 35], [90, 90]]
+    assert state.fan.curve[0][1] == 0.0
+
+
+def test_a_zero_curve_point_survives_every_clamp_to_the_committed_curve(od_fan_driver):
+    """One curve, every clamp on the way to the card: the project validator,
+    the card-reported range clamp, the resample to the five hardware slots, the
+    write, the commit and the read-back all hand the 0 back unchanged, even when
+    the card reports a higher floor for its own automatic mode."""
+    od_fan_driver.list_gpus()
+    handle = od_fan_driver._handles[OD_FAN_PCI_ID]
+    handle.fan_curve_pwm_range = (30.0, 100.0)
+
+    curve = safety.validate_fan_curve([[30, 0], [50, 35], [70, 60], [95, 92]])
+    assert curve[0] == [30.0, 0.0]
+
+    state = od_fan_driver.set_fan_curve(OD_FAN_PCI_ID, curve)
+
+    assert state.fan.curve is not None
+    assert state.fan.curve[0] == [30.0, 0.0]
+    assert [p[1] for p in state.fan.curve] == [p[1] for p in curve]
+
+    on_disk = od_fan_driver._read(handle.fan_curve_path)
+    assert "0: 30C 0%" in on_disk
+
+
+@pytest.mark.asyncio
+async def test_ipc_set_fan_curve_clamps_a_negative_point_before_the_write(od_fan_driver, tmp_path):
+    """The reachable path, not just the driver function: client/cli.py parses
+    arbitrary floats into a curve, daemon/ipc_server.py type-checks the shape
+    only, and LinuxSysfsDriver.set_fan_curve does no range validation, so the
+    card-reported clamp inside _resample_curve_for_od is the only range guard
+    on this path. The real IpcServer handler is driven directly with the exact
+    params the daemon receives (points [[30.0,-5.0],[90.0,90.0]]), over the
+    fake OD card, with the card reporting a (30, 100) pwm range.
+
+    A negative is clamped to the reported floor and reaches neither the device
+    verbatim nor as a 0; an exact 0 still survives untouched.
+    """
+    od_fan_driver.list_gpus()
+    handle = od_fan_driver._handles[OD_FAN_PCI_ID]
+    handle.fan_curve_pwm_range = (30.0, 100.0)
+
+    server = IpcServer(
+        od_fan_driver,
+        DaemonState(str(tmp_path / "state")),
+        str(tmp_path / "tunerd.sock"),
+        mock=False,
+        platform="linux",
+    )
+    # _h_set_fan_curve never touches its connection, so any object will do;
+    # the cast is only to satisfy the handler's annotation.
+    conn = typing.cast(typing.Any, object())
+
+    result = await server._h_set_fan_curve(
+        conn, {"gpu": OD_FAN_PCI_ID, "points": [[30.0, -5.0], [90.0, 90.0]]}
+    )
+    assert result["fan"]["curve"] == [[30.0, 30.0], [90.0, 90.0]]
+
+    on_disk = od_fan_driver._read(handle.fan_curve_path)
+    assert "0: 30C 30%" in on_disk
+    assert "-5" not in on_disk
+    assert "0: 30C 0%" not in on_disk
+
+    # Same handler, the ruling's value: a 0 is still committed and read back.
+    result = await server._h_set_fan_curve(
+        conn, {"gpu": OD_FAN_PCI_ID, "points": [[30.0, 0.0], [90.0, 90.0]]}
+    )
+    assert result["fan"]["curve"] == [[30.0, 0.0], [90.0, 90.0]]
+    assert "0: 30C 0%" in od_fan_driver._read(handle.fan_curve_path)
 
 
 def test_od_fan_card_manual_pwm_unsupported_without_pwm1_enable(od_fan_driver):

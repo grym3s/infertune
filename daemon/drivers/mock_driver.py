@@ -32,6 +32,7 @@ from shared.protocol import (
     TelemetrySample,
     TempLimits,
     TempSample,
+    verification_stamp,
 )
 from shared import safety
 
@@ -339,6 +340,15 @@ class MockDriver(BaseDriver):
             runtime_pm=RuntimePmState(status="active" if model.awake else "suspended", control="on" if model.pm_hold else "auto"),
             stock=self._is_stock(model),
             ts=self._now(),
+            #: The mock reads its own model at this instant, so this is a
+            #: genuine read-back moment for the simulated card, exactly as the
+            #: real driver stamps a hwmon/pp_od read.
+            #:
+            #: Wall clock, not the simulator's clock: `self._now()` is a
+            #: monotonic timeline (so telemetry ages are stable under a
+            #: test-injected clock), and a view computes a read-back's age
+            #: against real time, so a monotonic stamp would read as 1970.
+            verified_at=verification_stamp(time.time()),
         )
 
     # -- public test seam (never exercised by the daemon itself) ------
@@ -370,12 +380,31 @@ class MockDriver(BaseDriver):
 
         The mock has no sysfs or procfs, so this stands in for the Linux
         PM-safe procfs measurement (docs/SAFETY.md S7). It never returns an
-        unknown: the simulated card always knows its own VRAM.
+        unknown, and it is always complete: the simulated card knows all of
+        its own VRAM, so it has none of the real fdinfo source's blind spot
+        (which is a property of the kernel interface, not of the guard).
         """
         model = self._model(gpu)
         self._step(model)
         measured = int(model.vram_used_mb * 1024 * 1024)
-        return VramInUseMeasurement(measured, f"simulated VRAM in use on {gpu}")
+        return VramInUseMeasurement(
+            measured,
+            f"simulated VRAM in use on {gpu}",
+            complete=True,
+        )
+
+    def read_vram_in_use_confirm_bytes(self, gpu: str) -> int | None:
+        """Device-wide VRAM in use, standing in for `mem_info_vram_used`.
+
+        The mock's PM-safe measurement already covers the whole simulated
+        device, so this returns the same number; it exists so the confirm
+        path can be exercised without real hardware. Like the real one it is
+        only ever called on an awake card, and only when a PM-safe
+        measurement came back incomplete, which the mock's own never is.
+        """
+        model = self._model(gpu)
+        self._step(model)
+        return int(model.vram_used_mb * 1024 * 1024)
 
     def read_gtt_total_bytes(self, gpu: str) -> int | None:
         """Simulated total GTT in bytes."""
