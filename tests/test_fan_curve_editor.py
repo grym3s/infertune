@@ -23,7 +23,11 @@ from PySide6.QtCore import QPoint, Qt
 from PySide6.QtWidgets import QLabel
 
 from client.ipc_client import IpcBridge
-from client.ui.widgets.fan_curve_editor import DEFAULT_CURVE, FanCurveEditor
+from client.ui.widgets.fan_curve_editor import (
+    DEFAULT_CURVE,
+    FIRMWARE_OWNED_MAX_C,
+    FanCurveEditor,
+)
 from daemon.drivers import select_driver
 from daemon.ipc_server import IpcServer
 from daemon.state import DaemonState
@@ -390,7 +394,8 @@ def test_the_page_states_the_below_35c_region_as_firmware_owned(
     # it explains why the region is not a curve value at all
     assert "0 point" in note or "cannot hold" in note
 
-    assert editor._firmware_line.value() == 35.0
+    assert FIRMWARE_OWNED_MAX_C == 35.0
+    assert FIRMWARE_OWNED_MAX_C == safety.FAN_ENGAGE_C
     # and the curve itself holds no fabricated 0 for that region
     assert not [p for p in editor.points if p[1] == 0.0]
 

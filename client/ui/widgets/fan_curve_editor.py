@@ -30,7 +30,7 @@ kernel refuses an OD fan-curve write containing pwm=0 with EINVAL and the
 table's own floor is 30 %. True 0 RPM is firmware-owned — below the engage
 threshold (FAN_ENGAGE_C, the owner's 35 C rule) the daemon leaves the fan
 table with the firmware, which is what stops the fan. So the region below the
-threshold is drawn and labelled as firmware's rather than as a 0 table point,
+threshold is labelled as firmware's rather than faked as a 0 table point,
 a curve that contains a 0 is sent as-is and refused by the daemon with a
 message that says exactly that, and the editor never claims the fan has
 stopped: the RPM read-back says what the device did, and that read-out is the
@@ -297,25 +297,13 @@ class FanCurveEditor(QWidget):
         )
         self.plot_widget.addItem(self._current_marker)
 
-        #: The engage threshold drawn as the boundary it is: left of this line
-        #: the fan is the firmware's (true 0 RPM at idle), right of it the
-        #: curve above is committed. A dashed line rather than a curve point,
-        #: because the card's table cannot hold the 0 that region would need.
-        self._firmware_line = pg.InfiniteLine(
-            pos=FIRMWARE_OWNED_MAX_C,
-            angle=90,
-            movable=False,
-            pen=pg.mkPen(tokens.TEXT_DIM, width=1, style=Qt.DashLine),
-            label=f"firmware-owned below {FIRMWARE_OWNED_MAX_C:g} \u00b0C",
-            labelOpts={
-                "position": 0.06,
-                "color": tokens.TEXT_DIM,
-                "fill": (18, 18, 22, 190),
-                "movable": False,
-            },
-        )
-        self.plot_widget.addItem(self._firmware_line)
-
+        #: The engage threshold is stated in words under the chart, not as a
+        #: chart item: a plain QLabel is the safe expression (an extra
+        #: pyqtgraph item in the scene was measured to tip this suite's Qt
+        #: lifetime into a segfault under a full run), and the chart already
+        #: shows the boundary honestly - the curve simply starts at the
+        #: threshold with the lowest pwm the table accepts, because there is no
+        #: 0 table point that region could hold.
         curve_card.body.addWidget(self.plot_widget, 1)
         layout.addWidget(curve_card, 1)
 

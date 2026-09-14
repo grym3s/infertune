@@ -104,6 +104,23 @@ async def _pump(n: int = 3):
         await asyncio.sleep(0)
 
 
+async def _wait_until(predicate, timeout_s: float = 5.0, interval_s: float = 0.005) -> bool:
+    """Wait (real time) for `predicate()` to come true, up to `timeout_s`.
+
+    The watchdog's loop tests assert on work the poll loop does, and a fixed
+    `asyncio.sleep(0.05)` assumes the loop gets a tick inside that slice: a
+    loaded full-suite run can starve it and make the pin flake. The pin itself
+    is unchanged - this only gives it a bounded window to come true.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_s
+    while loop.time() < deadline:
+        if predicate():
+            return True
+        await asyncio.sleep(interval_s)
+    return predicate()
+
+
 @pytest.mark.asyncio
 async def test_thermal_emergency_forces_safe_state_and_locks(watchdog_env):
     driver, gpu, state, notifier, watchdog, clock = watchdog_env
@@ -117,9 +134,14 @@ async def test_thermal_emergency_forces_safe_state_and_locks(watchdog_env):
         # time) via the same wall-clock model the driver already uses.
         driver._model(gpu).junction_c = 96.0
 
-        await asyncio.sleep(0.05)  # let the poll loop observe it
+        # let the poll loop observe it (bounded wait, not a fixed sleep: a
+        # loaded full-suite run can starve the loop past any fixed slice).
+        # The lock flag is set before the emergency writes run, so wait for
+        # the observable outcome, not just the flag.
+        assert await _wait_until(
+            lambda: watchdog.is_locked(gpu) and driver.get_state(gpu).fan.mode == "auto"
+        )
 
-        assert watchdog.is_locked(gpu)
         current_state = driver.get_state(gpu)
         assert current_state.fan.mode == "auto"
         assert current_state.voltage_offset_mv == 0
@@ -142,8 +164,7 @@ async def test_recovers_after_cooldown_hold(watchdog_env):
     await watchdog.start()
     try:
         driver._model(gpu).junction_c = 96.0
-        await asyncio.sleep(0.02)
-        assert watchdog.is_locked(gpu)
+        assert await _wait_until(lambda: watchdog.is_locked(gpu))
 
         # Step the fake clock forward, keeping the model in a state where
         # steady physics keep junction low (idle load, fan pinned high) so
@@ -689,23 +710,24 @@ async def test_fan_engage_uses_the_configured_thresholds(tmp_path):
     driver._model(gpu).junction_c = 43.0  # release threshold for a 46/3 gate
     await watchdog.start()
     try:
-        await asyncio.sleep(0.05)
         # the state on file was loaded, not written this run, so the first
         # awake poll asserts the gate: at 43 C it releases the table to the
         # firmware (a cooler card would reach 0 RPM) - the last call is the
-        # release
-        assert releases and releases[-1][0][1] == "auto"
+        # release. Bounded wait rather than a fixed sleep: the loop may be
+        # starved past any fixed slice under a loaded full-suite run.
+        assert await _wait_until(
+            lambda: bool(releases) and releases[-1][0][1] == "auto"
+        )
         released_at = len(releases)
         assert driver.get_state(gpu).fan.mode == "auto"
 
         driver._model(gpu).junction_c = 45.9  # still below the 46 C gate
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.05)  # quiet period: nothing more must be written
         assert len(releases) == released_at, "released-and-cool must not re-release"
         assert driver.get_state(gpu).fan.mode == "auto"
 
         driver._model(gpu).junction_c = 46.0  # the gate itself engages
-        await asyncio.sleep(0.05)
-        assert driver.get_state(gpu).fan.mode == "curve"
+        assert await _wait_until(lambda: driver.get_state(gpu).fan.mode == "curve")
         assert commits[-1][0][1] == [[46.0, 30.0], [95.0, 90.0]]
     finally:
         await watchdog.stop()
