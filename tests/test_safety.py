@@ -222,6 +222,29 @@ def test_the_junction_floor_is_a_manual_pwm_rule_and_never_a_curve_rule():
     assert safety.validate_fan_curve([[70, 0], [95, 90]]) == [[70.0, 0.0], [95.0, 90.0]]
 
 
+def test_a_zero_at_35c_survives_validation_and_clamp():
+    """The owner's rule: the fan runs to 0 at or below 35 C.
+
+    A curve point of 0 at 35 C (and anywhere below it) is accepted by the
+    curve validator and comes back as 0, never raised to a floor; and the
+    manual-pwm floor that starts above 60 C does not touch it either.
+    """
+    curve = [[35.0, 0.0], [50.0, 20.0], [65.0, 50.0], [80.0, 70.0], [90.0, 85.0]]
+    out = safety.validate_fan_curve(curve)
+    assert out == [[35.0, 0.0], [50.0, 20.0], [65.0, 50.0], [80.0, 70.0], [90.0, 85.0]]
+    assert out[0] == [35.0, 0.0]
+
+    # the whole zero region below 35 C is expressible, not just the 35 C point
+    for temp in (0.0, 20.0, 34.9, 35.0):
+        assert safety.validate_fan_curve([[temp, 0.0], [90.0, 85.0]]) == [[temp, 0.0], [90.0, 85.0]]
+
+    # 0 at 35 C is in range for the manual control too: the 60 C floor sits
+    # above it, so the clamp returns the 0 it was given rather than a floor.
+    assert safety.validate_fan_pwm_pct(0, junction_temp_c=35) == 0
+    assert safety.clamp_fan_pwm_pct(0, junction_temp_c=35) == 0
+    assert safety.clamp_fan_pwm_pct(-10, junction_temp_c=35) == 0
+
+
 def test_validate_fan_curve_temp_bounds():
     with pytest.raises(JsonRpcError):
         safety.validate_fan_curve([[-1, 20], [90, 85]])

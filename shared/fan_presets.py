@@ -28,6 +28,12 @@ So a preset is a cooling policy, and a preset whose curve contains a 0 asks the
 fan to stop. Whether it has stopped is a READING, never an intent: the RPM the
 device reports back is the answer, and this module never prints one.
 
+A quiet preset's zero region is anchored by the owner's rule, which is why the
+idle curve opens at 35 C with 0 pwm rather than starting its zero region at
+40 C: 0 pwm at or below 35 C is what "the fan runs to 0 when below 35" means as
+data. The rule is scoped to the quiet presets; inference and gaming trade noise
+for cooling on purpose and keep their own zero points.
+
 Nothing here has been measured against a specific card. A preset is a
 defensible place to start, so a user does not have to design a cooling curve
 by hand for a sustained inference soak versus a gaming session; it is not a
@@ -79,6 +85,21 @@ FAN_PRESET_HYSTERESIS_MAX_C = 25.0
 #: still commanding airflow at the point the watchdog would trip. Capping the
 #: curve below this leaves the card under-cooled when it matters most.
 FAN_PRESET_MIN_TOP_TEMP_C = float(safety.THERMAL_EMERGENCY_JUNCTION_C)
+
+#: The temperature at or below which the fan runs to 0, the owner's rule. A
+#: quiet preset's curve holds 0 pwm from here down, anchored as its first
+#: curve point, so its zero region is expressed at 35 C rather than starting
+#: 5 C later. This constrains the quiet presets only: a preset is a cooling
+#: policy first, and the ones that trade noise for cooling keep their own
+#: zero points.
+FAN_PRESET_ZERO_MAX_C = 35.0
+
+#: The presets whose intent is quiet/low-noise, and therefore the ones the
+#: zero rule above is a data rule for: validate_preset reports a quiet preset
+#: whose curve does not hold 0 pwm at or below FAN_PRESET_ZERO_MAX_C. Gaming
+#: is the exact 7-point curve known to work on this card and inference trades
+#: more fan noise for lower junction temperature, so neither is in this set.
+QUIET_PRESET_WORKLOADS: frozenset[str] = frozenset({WORKLOAD_IDLE})
 
 #: The 7-point curve known to work on this card. Any preset that departs from
 #: it must say in its description what it is trading.
@@ -179,7 +200,7 @@ PRESETS: dict[str, FanPreset] = {
         workload=WORKLOAD_IDLE,
         name="Quiet idle",
         points=(
-            (40.0, 0.0),
+            (35.0, 0.0),
             (52.0, 0.0),
             (58.0, 20.0),
             (68.0, 32.0),
@@ -191,16 +212,18 @@ PRESETS: dict[str, FanPreset] = {
         engage_c=55.0,
         hysteresis_c=5.0,
         description=(
-            "Quiet idle. A later, gentler ramp for a light desktop: the"
-            " controller does not engage until 55 C, and above it the curve"
-            " stays under the working curve at low temperatures, trading a"
-            " slower temperature rise for less noise, then still meets the 80"
-            " percent floor above 90 C so a sudden load is cooled. The 0"
-            " percent points below the threshold are real values, not place"
-            " holders: a 0 in a curve commands no airflow and stops the fan on"
-            " this card, which is exactly what this preset asks for at a light"
-            " idle. Whether the fan has stopped is a reading, so the reported"
-            " RPM says what the device did; this text claims nothing about it."
+            "Quiet idle. A later, gentler ramp for a light desktop: the curve"
+            " holds 0 pwm from 35 C down (its first point, the owner's zero"
+            " rule) and again through 52 C, the controller does not engage"
+            " until 55 C, and above it the curve stays under the working curve"
+            " at low temperatures, trading a slower temperature rise for less"
+            " noise, then still meets the 80 percent floor above 90 C so a"
+            " sudden load is cooled. The 0 percent points below the threshold"
+            " are real values, not place holders: a 0 in a curve commands no"
+            " airflow and stops the fan on this card, which is exactly what"
+            " this preset asks for at a light idle. Whether the fan has"
+            " stopped is a reading, so the reported RPM says what the device"
+            " did; this text claims nothing about it."
         ),
     ),
 }
@@ -261,8 +284,11 @@ def validate_preset(preset: FanPreset) -> tuple[str, ...]:
     known class, engage_c must be inside [0, 95] C, hysteresis_c inside
     [0, 25] C, the first curve point must not sit above the engage
     temperature (otherwise the fan never gets a chance to spin before the
-    controller engages), and the curve must reach the emergency junction
-    temperature so the fan is still commanding airflow at the hot end.
+    controller engages), a preset named in QUIET_PRESET_WORKLOADS must hold
+    0 pwm at or below FAN_PRESET_ZERO_MAX_C as its first point (the owner's
+    zero rule: the fan runs to 0 below 35 C), and the curve must reach the
+    emergency junction temperature so the fan is still commanding airflow at
+    the hot end.
 
     This never raises: a malformed preset is described in the returned
     problems, not thrown.
@@ -314,6 +340,15 @@ def validate_preset(preset: FanPreset) -> tuple[str, ...]:
                 f"first curve point {first_temp:g} C is above engage_c"
                 f" {float(preset.engage_c):g} C, so the fan never gets a chance"
                 " to spin before the controller engages"
+            )
+
+    if curve_pairs and preset.workload in QUIET_PRESET_WORKLOADS:
+        first_temp, first_pwm = curve_pairs[0]
+        if first_temp > FAN_PRESET_ZERO_MAX_C or first_pwm != 0.0:
+            problems.append(
+                f"quiet preset {preset.workload!r} must run the fan to 0 at or"
+                f" below {FAN_PRESET_ZERO_MAX_C:g} C, but its first curve point"
+                f" is {first_temp:g} C at {first_pwm:g} % pwm"
             )
 
     if not curve_pairs:

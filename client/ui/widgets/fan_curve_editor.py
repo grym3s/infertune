@@ -27,6 +27,11 @@ every clamp, and sent as-is, because a 0 commands the fan to stop and this
 hardware honours it. Nothing here raises it to a floor, and the editor never
 claims the fan has stopped: the RPM read-back says what the device did, and
 that read-out is the only place a stopped fan is ever stated.
+
+The curve this editor seeds holds a 0 as well: `DEFAULT_CURVE` runs the fan to
+0 at or below 35 C (the owner's rule), so a first-time user starts from a curve
+that asks for no airflow while the card is cool rather than from a nonzero idle
+speed.
 """
 
 from __future__ import annotations
@@ -82,9 +87,13 @@ PWM_AXIS_MAX_PCT = float(safety.FAN_PWM_MAX_PCT)
 CURVE_PWM_MIN_PCT = float(safety.FAN_PWM_MIN_PCT)
 
 #: A curve to seed a fresh editor when the daemon has no curve on file yet
-#: (fan.mode != "curve" or fan.curve is None). Mirrors shared.profiles'
-#: "Balanced" builtin shape so a first-time user sees a sane starting point.
-DEFAULT_CURVE = [[30.0, 25.0], [50.0, 35.0], [65.0, 50.0], [80.0, 70.0], [90.0, 85.0]]
+#: (fan.mode != "curve" or fan.curve is None). Built from shared.profiles'
+#: "Balanced" shape with the owner's zero rule applied, which is why the first
+#: point is [35, 0] rather than a nonzero idle speed: the fan runs to 0 at or
+#: below 35 C, and that 0 is a real stop command rather than a floor. From
+#: 65 C up it keeps the Balanced values; temps are strictly increasing, pwm is
+#: non-decreasing, and the 90 C point satisfies the >=90 C/>=80 % rule.
+DEFAULT_CURVE = [[35.0, 0.0], [50.0, 20.0], [65.0, 50.0], [80.0, 70.0], [90.0, 85.0]]
 
 #: Keyboard nudge step, in curve units (deg C for temp, % for pwm).
 NUDGE_STEP = 1.0

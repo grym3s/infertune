@@ -200,6 +200,45 @@ def test_gaming_preset_keeps_the_curve_known_to_work_on_this_card():
     )
 
 
+def test_quiet_presets_run_the_fan_to_zero_at_or_below_35c():
+    """The owner's rule for a quiet preset: its curve asks for 0 pwm at or
+    below 35 C, anchored as its first point, rather than starting its zero
+    region at 40 C. The 0 is real, not a floor: it validates back out as 0.
+
+    The inference and gaming presets are not quiet on purpose (they trade
+    noise for cooling, and gaming is the exact working curve), so this rule
+    does not rewrite their intent.
+    """
+    from shared import fan_presets
+
+    quiet = fan_presets.QUIET_PRESET_WORKLOADS
+    assert quiet, "the quiet set must name at least one preset"
+    assert quiet <= set(PRESETS)
+    assert WORKLOAD_IDLE in quiet
+
+    for workload in sorted(quiet):
+        preset = PRESETS[workload]
+        first_temp, first_pwm = preset.points[0]
+        assert first_temp <= 35.0, f"{workload} starts at {first_temp:g} C"
+        assert first_pwm == 0.0, f"{workload} starts at {first_pwm:g} %"
+        validated = safety.validate_fan_curve([list(p) for p in preset.points])
+        assert validated[0] == [float(first_temp), 0.0]
+        assert validate_preset(preset) == ()
+
+
+def test_a_quiet_preset_whose_zero_region_starts_above_35c_is_reported():
+    """The rule is enforced by the preset validator, not only by the shipped
+    data: a quiet preset that opens its zero region at 40 C is reported."""
+    idle = PRESETS[WORKLOAD_IDLE]
+    late = dataclasses.replace(idle, points=((40.0, 0.0),) + idle.points[1:])
+    problems = " ".join(validate_preset(late))
+    assert "35" in problems
+
+    # and a quiet preset that starts at 35 C with a nonzero pwm is reported too
+    nonzero = dataclasses.replace(idle, points=((35.0, 20.0),) + idle.points[1:])
+    assert validate_preset(nonzero)
+
+
 # ---------------------------------------------------------------------------
 # Descriptions
 # ---------------------------------------------------------------------------

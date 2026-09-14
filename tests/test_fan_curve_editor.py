@@ -23,7 +23,7 @@ from PySide6.QtCore import QPoint, Qt
 from PySide6.QtWidgets import QLabel
 
 from client.ipc_client import IpcBridge
-from client.ui.widgets.fan_curve_editor import FanCurveEditor
+from client.ui.widgets.fan_curve_editor import DEFAULT_CURVE, FanCurveEditor
 from daemon.drivers import select_driver
 from daemon.ipc_server import IpcServer
 from daemon.state import DaemonState
@@ -325,6 +325,35 @@ def _sample(gpu: str, *, rpm: float | None, pwm: float | None, junction: float =
         vram_used_mb=4096.0,
         voltage_mv=812.0,
     )
+
+
+def test_default_curve_runs_the_fan_to_zero_at_or_below_35c(
+    qtbot, connected_bridge, daemon_thread
+):
+    """The shipped default holds a real 0 from 35 C down: its first point is
+    [35, 0] (the owner's rule), not a nonzero idle speed, and the daemon reads
+    that 0 back unchanged after Apply."""
+    assert DEFAULT_CURVE[0] == [35.0, 0.0]
+    # the whole default curve satisfies the project's own rules, 0 included
+    assert safety.validate_fan_curve([list(p) for p in DEFAULT_CURVE]) == [
+        list(p) for p in DEFAULT_CURVE
+    ]
+
+    gpu = daemon_thread.gpu_ids[0]
+    editor = FanCurveEditor(connected_bridge, gpu)
+    qtbot.addWidget(editor)
+    assert editor.points[0] == [35.0, 0.0]
+    assert editor.is_valid
+
+    expected = editor.points
+    with qtbot.waitSignal(editor.applied, timeout=5000) as blocker:
+        editor.apply()
+
+    state = blocker.args[0]
+    assert state.fan.mode == "curve"
+    got = [list(p) for p in state.fan.curve]
+    assert got == expected
+    assert got[0] == [35.0, 0.0]
 
 
 def test_drag_to_the_bottom_keeps_a_zero_and_the_daemon_reads_it_back(
