@@ -171,6 +171,9 @@ def main(argv: list[str] | None = None, *, on_window_ready: Callable[["MainWindo
     app = QApplication.instance() or QApplication(argv if argv is not None else sys.argv[:1])
     app.setApplicationName("RadeonTune")
     app.setOrganizationName("radeontune")
+    # Wayland app_id / X11 WM_CLASS come from the desktop file name; without it
+    # the window reports as "python3" and no dock/taskbar icon can match.
+    app.setDesktopFileName("io.github.radeontune.RadeonTune")  # type: ignore[attr-defined]
     app.setStyleSheet(load_stylesheet())
 
     endpoint = args.socket or resolve_endpoint(args.mock)

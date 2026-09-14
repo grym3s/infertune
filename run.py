@@ -173,6 +173,18 @@ def _tunerd_argv(*, mock: bool, socket: str | None) -> list[str]:
     return argv
 
 
+def _privileged_argv(privesc: list[str], *, socket: str | None) -> list[str]:
+    """Build the elevated tunerd command line.
+
+    pkexec sanitizes the environment and resets the child's cwd; sudo -n
+    resets the environment. Both made `-m daemon.tunerd` die with
+    ModuleNotFoundError right after authentication (observed 2026-09-14), so
+    the repo root rides along as an absolute PYTHONPATH via env(1).
+    """
+    repo_root = os.path.dirname(os.path.abspath(__file__))
+    return [*privesc, "env", f"PYTHONPATH={repo_root}", *_tunerd_argv(mock=False, socket=socket)]
+
+
 def _spawn_linux(*, mock: bool, socket: str | None) -> tuple[subprocess.Popen | None, bool, str]:
     """Returns (process_or_None, mock_fallback, message)."""
     if not mock:
@@ -181,10 +193,10 @@ def _spawn_linux(*, mock: bool, socket: str | None) -> tuple[subprocess.Popen | 
         privileged_argv: list[str] | None = None
         tool = None
         if pkexec:
-            privileged_argv = [pkexec] + _tunerd_argv(mock=False, socket=socket)
+            privileged_argv = _privileged_argv([pkexec], socket=socket)
             tool = pkexec
         elif sudo:
-            privileged_argv = [sudo, "-n"] + _tunerd_argv(mock=False, socket=socket)
+            privileged_argv = _privileged_argv([sudo, "-n"], socket=socket)
             tool = sudo
         if privileged_argv is not None:
             try:

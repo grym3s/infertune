@@ -47,6 +47,19 @@ happen exactly once per detected wake, with the card genuinely up, and a
 card that stays asleep is never woken just to be measured. It is not a
 timer and not a poll, and a failure there is logged and leaves the limits
 honestly unknown with their reason instead of taking the task down.
+
+The same loop is also the fan controller, because the daemon has no separate
+one. Measured 2026-09-14 on the R9700: the fan is controlled only through
+`gpu_od/fan_ctrl/fan_curve`, whose pwm floor is 30 %, and the kernel refuses a
+curve containing pwm=0 with EINVAL -- so a committed table can never stop the
+fan. True 0 RPM is the firmware's own automatic mode, and the daemon reaches
+it by leaving the table with the firmware while the card is cool: at/above
+`FAN_ENGAGE_C` (35 C, the owner's number) the configured curve is committed,
+and once the junction falls to `FAN_ENGAGE_C - FAN_HYSTERESIS_C` the table is
+released (`"r"` via fan mode auto) so the firmware's 0 RPM idle resumes. While
+released and cool nothing is written. The decision itself is pure
+(`shared.safety.evaluate_fan_engage`), and it runs on the telemetry this check
+already has: the controller never reads a sensor on its own account.
 """
 
 from __future__ import annotations
@@ -144,9 +157,42 @@ class _GuardState:
     unknown_key: tuple | None = None
     incomplete_key: tuple | None = None
     #: When the coverage confirm last SUCCEEDED for this GPU, or None if it
-    #: never has. A failed confirm does not stamp this: it must not burn the
-    #: interval it never used.
+    #: never has. A failed confirm does not stamp this, because a failed
+    #: attempt is not a confirmation of any value and must never be published
+    #: as one. The rate limit is NOT this field: see
+    #: `last_confirm_attempt_ts`.
     last_confirm_ts: float | None = None
+    #: When the coverage confirm was last ATTEMPTED for this GPU, whether it
+    #: answered or not, or None if it never has. This is what bounds the read
+    #: rate: `mem_info_vram_used` is PM-referencing, so the interval has to
+    #: hold for an attempt that fails or raises as well as for one that
+    #: answers. Stamping only the successes would let a driver whose attribute
+    #: exists but errors be read on every poll, which at
+    #: `DEFAULT_POLL_INTERVAL_S` is the 1 Hz re-arming read the guard exists
+    #: to prevent (docs/SAFETY.md S2/S7).
+    last_confirm_attempt_ts: float | None = None
+
+
+@dataclasses.dataclass
+class _FanEngageState:
+    """Everything the fan engage controller remembers about one GPU.
+
+    `applied_revision` is the `DaemonState.applied_revision` the controller
+    last processed; `committed` is whether the controller believes the OD fan
+    table currently holds the configured curve; `verified` is whether that
+    belief rests on something this run actually did (a write it made, or an
+    apply it watched) rather than on the state loaded from disk; `last_action`
+    is the action it last carried out ("commit" / "release" / None), so a
+    steady state is not re-logged on every poll.
+    """
+
+    #: -1 so the first observation of any recorded state is treated as a
+    #: fresh apply (at daemon start the crash recovery has re-applied the
+    #: curve, and the controller must know that before it can release it).
+    applied_revision: int = -1
+    committed: bool = False
+    verified: bool = False
+    last_action: str | None = None
 
 
 def _is_transient_reapply_error(exc: BaseException) -> bool:
@@ -195,6 +241,8 @@ class Watchdog:
         guard_config: DaemonConfig | None = None,
         wake_settle_s: float = WAKE_SETTLE_S,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        fan_engage_c: float | None = None,
+        fan_hysteresis_c: float | None = None,
     ):
         self._driver = driver
         self._state = state
@@ -222,6 +270,24 @@ class Watchdog:
         #: daemon path, and most tests), it is loaded from the standard
         #: config file, whose absence simply means the documented defaults.
         self._guard = guard_config if guard_config is not None else load_daemon_config()
+        #: The fan engage gate. At/above `_fan_engage_c` the controller
+        #: commits the configured curve to the OD table; once the junction
+        #: falls to `_fan_engage_c - _fan_hysteresis_c` it releases the table
+        #: back to the firmware, which is how this card reaches true 0 RPM
+        #: (the table's pwm floor is 30 % and the kernel refuses a 0 point).
+        #: The owner's number is 35 C; both are overridable per instance and
+        #: come from the daemon config otherwise.
+        self._fan_engage_c = (
+            self._guard.fan_engage_c if fan_engage_c is None else float(fan_engage_c)
+        )
+        self._fan_hysteresis_c = (
+            self._guard.fan_hysteresis_c if fan_hysteresis_c is None else float(fan_hysteresis_c)
+        )
+        #: The controller's per-GPU memory of the fan engage gate, keyed like
+        #: `_guard_state`. See `_FanEngageState`.
+        self._fan_engage: dict[str, _FanEngageState] = {
+            gpu: _FanEngageState() for gpu in self._gpu_ids
+        }
         #: The eviction guard's entire memory of each GPU: the hold, the last
         #: measurements it saw while the card was awake (reused, never
         #: re-read, while the card is suspended, per docs/SAFETY.md S2), the
@@ -349,7 +415,21 @@ class Watchdog:
                 if last.clock_offset_mhz is not None:
                     await self._call_driver(self._driver.set_clock_offset, gpu, last.clock_offset_mhz)
                 if last.fan.mode == "curve" and last.fan.curve:
-                    await self._call_driver(self._driver.set_fan_curve, gpu, last.fan.curve)
+                    # Deliberately not committed here. The engage gate owns the
+                    # table, and the state file cannot say what the previous
+                    # process left it in, so the curve is left to the first
+                    # awake poll: it commits the curve at/above the engage
+                    # threshold and releases the table to the firmware below it
+                    # (see `_check_fan_engage`). Re-committing here would spin
+                    # the fan at an idle-desk temperature for the second or so
+                    # before that poll, which is exactly the behaviour the gate
+                    # exists to remove.
+                    await self._log(
+                        "info",
+                        f"crash recovery: {gpu}'s fan curve is left to the engage gate "
+                        f"(committed at/above {self._fan_engage_c:g} C, released to the "
+                        "firmware below it, where the fan reaches 0 RPM)",
+                    )
                 elif last.fan.mode == "manual" and last.fan.pwm_pct is not None:
                     await self._call_driver(self._driver.set_fan_mode, gpu, "manual", last.fan.pwm_pct)
                 else:
@@ -406,6 +486,130 @@ class Watchdog:
 
         if safety.is_thermal_emergency(junction, edge):
             await self._trigger_emergency(gpu)
+            return
+
+        # Fan engage gate: while the card is cool the OD table stays with the
+        # firmware (true 0 RPM); at/above the threshold the configured curve
+        # is committed. Runs on the telemetry this check already has, and
+        # never on an asleep card (returned above).
+        await self._check_fan_engage(gpu, telemetry)
+
+    # -- fan engage / release (firmware-owned 0 RPM) -------------------------
+
+    async def _check_fan_engage(self, gpu: str, telemetry) -> None:
+        """Commit or release the configured fan curve around the engage gate.
+
+        Measured 2026-09-14 on the R9700: the OD table's pwm floor is 30 % and
+        the kernel refuses a curve containing pwm=0 with EINVAL, so a
+        committed table can never stop the fan; true 0 RPM is the firmware's
+        own automatic mode. The gate is therefore: at/above
+        `_fan_engage_c` (35 C, the owner's number) commit the user's curve;
+        once the junction falls to `_fan_engage_c - _fan_hysteresis_c` release
+        the table back to the firmware (`set_fan_mode auto` -> `"r"`). While
+        released and cool the controller writes nothing: the firmware already
+        has the table, and re-writing it every poll would be pure churn.
+
+        What the controller believes the table holds comes from two places:
+        its own commit/release actions, and `DaemonState.applied_revision` -
+        an apply this process recorded (a user's set_fan_curve, a profile
+        apply, the emergency fan-auto) wrote the hardware, so the moment the
+        revision moves the controller re-syncs to what that write left behind
+        (a curve => committed, anything else => released). The decision itself
+        is pure and lives in `shared.safety.evaluate_fan_engage`.
+        """
+        state = self._fan_engage.setdefault(gpu, _FanEngageState())
+        last = self._state.last_applied(gpu)
+
+        revision = self._state.applied_revision(gpu)
+        if revision != state.applied_revision:
+            # An apply happened that the controller did not make. On this
+            # card a curve apply commits the table immediately, and any other
+            # mode (auto/manual) leaves the firmware in control. A state that
+            # was merely *loaded* at daemon start (the revision has never
+            # moved this run) says nothing about the table: the previous
+            # process may have left it committed, released, or reset by a
+            # driver reload, so that belief stays unverified until this run
+            # asserts it once, below.
+            fresh_apply = state.applied_revision >= 0
+            state.applied_revision = revision
+            state.committed = bool(
+                last is not None and last.fan.mode == "curve" and last.fan.curve
+            )
+            state.verified = fresh_apply
+            state.last_action = None
+
+        curve = (
+            [list(point) for point in last.fan.curve]
+            if last is not None and last.fan.mode == "curve" and last.fan.curve
+            else None
+        )
+        junction = telemetry.temp_c.junction
+        if junction is None:
+            junction = telemetry.temp_c.edge
+
+        decision = safety.evaluate_fan_engage(
+            junction_c=junction,
+            curve_configured=bool(curve),
+            currently_engaged=state.committed,
+            engage_c=self._fan_engage_c,
+            hysteresis_c=self._fan_hysteresis_c,
+        )
+
+        action = decision.action
+        if not state.verified and curve is not None and action == "hold":
+            # First look at a table this run has not touched: assert what the
+            # gate wants rather than trusting the state file. Warm commits the
+            # curve (an idempotent write if it was already there, which also
+            # covers a driver reload having reset it); cool releases to the
+            # firmware, which is how the fan reaches 0 RPM and also clears a
+            # table a previous run left committed. A missing reading takes the
+            # gate's engaged side: with nothing to read, the curve - not a
+            # silent table - is the safe choice.
+            if decision.engaged:
+                action = "commit"
+            else:
+                action = "release"
+            self._fan_engage[gpu].verified = True
+
+        if action == "commit" and curve is not None:
+            try:
+                await self._call_driver(self._driver.set_fan_curve, gpu, curve)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                await self._log(
+                    "warning", f"fan engage: committing the curve for {gpu} failed: {exc}"
+                )
+                return
+            state.committed = True
+            state.verified = True
+            if state.last_action != "commit":
+                await self._log("info", f"fan curve: {decision.reason}")
+                state.last_action = "commit"
+            return
+
+        if action == "release":
+            try:
+                await self._call_driver(self._driver.set_fan_mode, gpu, "auto")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                await self._log(
+                    "warning", f"fan engage: releasing {gpu} to the firmware failed: {exc}"
+                )
+                return
+            state.committed = False
+            state.verified = True
+            if state.last_action != "release":
+                await self._log("info", f"fan engage: {decision.reason}")
+                state.last_action = "release"
+            return
+
+        # hold: nothing to write. The one transition worth a line is a commit
+        # that this poll decided to keep (so a steady engaged state is not
+        # silent about it only once).
+        if decision.engaged and state.committed and state.last_action is None:
+            state.last_action = "commit"
 
     async def _get_telemetry_for_check(self, gpu: str):
         """Return the `TelemetrySample` to run the thermal check against,
@@ -469,6 +673,11 @@ class Watchdog:
         already_locked = self._locked.get(gpu, False)
         self._locked[gpu] = True
         self._recover_since[gpu] = None
+        # The emergency response hands the fan to the firmware; the engage
+        # controller must not believe the curve is still committed.
+        fan_state = self._fan_engage.setdefault(gpu, _FanEngageState())
+        fan_state.committed = False
+        fan_state.last_action = None
         try:
             await self._call_driver(self._driver.set_fan_mode, gpu, "auto")
             await self._call_driver(self._driver.set_voltage_offset, gpu, 0)
@@ -783,8 +992,12 @@ class Watchdog:
         `complete=False` for this device is not a number the guard acts on at
         all, with one exception:
 
-        1. A lower bound that ALREADY meets the engage threshold engages the
-           hold. The truth is at least that large, so this cannot be wrong.
+        1. A measurement that does not cover the device but ALREADY meets the
+           engage threshold engages the hold. If it is a lower bound, the
+           truth is at least that large, so holding cannot be wrong; if it is
+           the larger of two disagreeing sources it is above the truth, and
+           over-holding costs a sleep cycle where releasing on a number too
+           small is the freeze.
         2. Any other incomplete measurement, in either direction, is a
            cannot-evaluate: the existing hold is kept, no new hold is
            engaged, and the guard says so (`_report_guard_incomplete`). An
@@ -793,7 +1006,7 @@ class Watchdog:
         3. An incomplete measurement OBLIGES the guard to obtain a complete
            one, which is what `_confirm_coverage` does: it reads the
            device-wide `mem_info_vram_used` when, and only when, the PM-safe
-           scan came back incomplete for this device, at most once per
+           scan came back incomplete for this device, at most one attempt per
            `GUARD_CONFIRM_INTERVAL_S`. That is the terminating path out of
            every hold: without it a hold taken over an unattributable client
            would last exactly as long as an unrelated process chose to keep
@@ -911,13 +1124,16 @@ class Watchdog:
             return
 
         if not measurement.complete and not decision.engaged:
-            # A lower bound the confirm could not resolve. It is usable for
-            # exactly one thing, engaging (handled below, because the truth is
-            # at least this large); for everything else it is a
-            # cannot-evaluate, in BOTH directions. It may not release a hold
-            # (the card would suspend on a number known to be too small) and
-            # it may not be read as an idle card either, because the client it
-            # cannot see is precisely the 17.7 GiB kind.
+            # A measurement that does not cover the device, and that the
+            # confirm could not turn into one. It is usable for exactly one
+            # thing, engaging (handled below, because the truth is either at
+            # least this large or the published figure is the larger of two
+            # disagreeing sources and so is above the truth as well); for
+            # everything else it is a cannot-evaluate, in BOTH directions. It
+            # may not release a hold (on a lower bound the card would suspend
+            # on a number known to be too small) and it may not be read as an
+            # idle card either, because the client it cannot see is precisely
+            # the 17.7 GiB kind.
             await self._report_guard_incomplete(gpu, measurement, decision.reason, held)
             return
 
@@ -928,7 +1144,7 @@ class Watchdog:
                 await self._log("error", f"eviction guard: failed to hold {gpu} awake: {exc}")
                 return
             state.held = True
-            coverage = "" if measurement.complete else " (on a lower-bound measurement)"
+            coverage = "" if measurement.complete else " (on a measurement that is not device-wide)"
             await self._log(
                 "warning",
                 f"eviction guard: holding {gpu} awake{coverage}; {decision.reason}",
@@ -972,15 +1188,18 @@ class Watchdog:
     async def _report_guard_incomplete(
         self, gpu: str, measurement: VramInUseMeasurement, decision_reason: str, held: bool
     ) -> None:
-        """Report a decision an incomplete measurement was not allowed to make.
+        """Report a decision a measurement that is not device-wide was not
+        allowed to make.
 
-        A measurement whose coverage is incomplete for this device is a lower
-        bound on the VRAM actually resident, so unless it is already over the
-        engage threshold it justifies nothing: it may not drop a hold (the
-        card would be let go to sleep on a number known to be too small,
-        which is the eviction hazard itself) and it may not be read as an
-        idle card. Nothing is written and the existing hold, if any, stays
-        exactly as it was.
+        A measurement whose coverage is incomplete for this device either
+        misses clients (so the true figure is at least `bytes`) or, when the
+        device-wide confirm answered with a smaller number, is a per-client
+        sum that exceeds what is resident. Neither covers the device, so
+        unless it is already over the engage threshold it justifies nothing:
+        it may not drop a hold (on a lower bound the card would be let go to
+        sleep on a number known to be too small, which is the eviction hazard
+        itself) and it may not be read as an idle card. Nothing is written and
+        the existing hold, if any, stays exactly as it was.
 
         Rate-limited on the measurement's gap KINDS plus the hold, which are
         stable while the situation is, rather than on the rendered text,
@@ -996,8 +1215,9 @@ class Watchdog:
         )
         await self._log(
             "warning",
-            f"eviction guard: {gpu} VRAM in use is only a lower bound ({measurement.reason}) "
-            f"and the device-wide confirm has not resolved it, so it cannot be acted on: "
+            f"eviction guard: {gpu} VRAM in use is not a device-wide figure "
+            f"({measurement.reason}) and the coverage confirm did not turn it into "
+            f"one, so it cannot be acted on: "
             f"{outcome}; the value alone would have said: {decision_reason}",
         )
 
@@ -1005,8 +1225,8 @@ class Watchdog:
         self, gpu: str, measurement: VramInUseMeasurement, state: _GuardState
     ) -> VramInUseMeasurement:
         """Obtain the device-wide `mem_info_vram_used` WHEN, AND ONLY WHEN,
-        the PM-safe scan came back incomplete for this device, at most once
-        per `GUARD_CONFIRM_INTERVAL_S`.
+        the PM-safe scan came back incomplete for this device, at most one
+        attempt per `GUARD_CONFIRM_INTERVAL_S`.
 
         Conditional, not scheduled, and not configurable. A complete scan
         returns here untouched and no device attribute is read at all, so on
@@ -1026,9 +1246,15 @@ class Watchdog:
 
         It never wakes a sleeping card: the caller only reaches here after
         `is_awake()`, and the driver re-checks and returns None on a
-        suspended card. A confirm that fails or is unsupported changes
-        nothing and does not stamp the interval it never used, so the next
-        poll may try again; the measurement stays the lower bound it was.
+        suspended card. The interval bounds ATTEMPTS, not only answers: it is
+        stamped before the read, so a confirm that fails, that is unsupported
+        or that raises cannot be retried on the next poll. That is what the
+        interval is for, since `mem_info_vram_used` is PM-referencing: a
+        driver whose attribute exists but errors would otherwise be read at
+        `DEFAULT_POLL_INTERVAL_S`, which is the 1 Hz re-arming read this guard
+        exists to prevent. Only a SUCCESSFUL confirm stamps
+        `last_confirm_ts`: a failed attempt is not a confirmation of any
+        value, changes no measurement, and is never published as one.
 
         A confirmed measurement REPLACES the PM-safe one, including when the
         PM-safe one was unknown, and says in its reason exactly which source
@@ -1038,13 +1264,34 @@ class Watchdog:
         the point: an unknown here is a ROCm/KFD client the fdinfo scan
         cannot see at all, and leaving it unknown is what would let a card
         with a 17.7 GiB model resident enter D3cold.
+
+        When the confirm answers with the same number the PM-safe scan
+        produced, or a larger one, the confirmed value is device-wide and the
+        published measurement says so (`complete=True`). When the PM-safe
+        per-client sum comes back LARGER than the device-wide figure, the
+        larger one is still what gets acted on (over-measuring costs a sleep
+        cycle, under-measuring freezes the machine), but that number is a sum
+        over clients, not a device-wide figure, so the published measurement
+        no longer claims to be one: it stays `complete=False` and keeps the
+        PM-safe scan's gap kinds. The guard then treats it as it treats every
+        other measurement that does not cover the device, usable to engage and
+        never usable to release. Withholding that release is the conservative
+        direction and it keeps the guard's single release rule intact; the
+        reason string names both figures and the disagreement.
         """
         if measurement.complete:
             return measurement
         now = self._time()
-        last = state.last_confirm_ts
-        if last is not None and (now - last) < GUARD_CONFIRM_INTERVAL_S:
+        last_attempt = state.last_confirm_attempt_ts
+        if last_attempt is not None and (now - last_attempt) < GUARD_CONFIRM_INTERVAL_S:
             return measurement
+        # Stamp the ATTEMPT, before the read, not the answer: the interval
+        # bounds how often this PM-referencing attribute may be touched at
+        # all, so it has to hold for an attempt that fails or raises exactly
+        # as it does for one that answers. `last_confirm_ts` is stamped below
+        # and only on success, so a failed attempt is still not treated as a
+        # confirmation of anything.
+        state.last_confirm_attempt_ts = now
         try:
             confirmed = await self._call_driver(self._driver.read_vram_in_use_confirm_bytes, gpu)
         except Exception:
@@ -1061,7 +1308,13 @@ class Watchdog:
             # per-client sum can exceed what is physically resident. Say so and
             # publish the larger, because over-measuring costs the card a sleep
             # cycle while under-measuring is what freezes the machine. What is
-            # NOT said is that this number is device-wide, because it is not.
+            # NOT said is that this number is device-wide, because it is not: it
+            # is a sum over clients, so the measurement stays incomplete and
+            # keeps the PM-safe scan's gap kinds. A published number that does
+            # not cover the device may engage the hold (the guard's engage rule
+            # is one-sided) and may not release it, which is the same rule every
+            # other not-device-wide measurement gets and the conservative
+            # direction for a figure the device-wide read contradicts.
             value = measurement.bytes
             detail = (
                 f"{value} bytes, the larger of two disagreeing sources: the per-client "
@@ -1070,12 +1323,16 @@ class Watchdog:
                 f"client); the larger is used because under-measurement is the direction "
                 f"that freezes the machine"
             )
-        else:
-            value = confirmed
-            detail = f"{confirmed} bytes device-wide, read from mem_info_vram_used"
+            return VramInUseMeasurement(
+                value,
+                f"{detail} because the PM-safe scan was incomplete ({measurement.reason})",
+                complete=False,
+                gaps=measurement.gaps,
+            )
         return VramInUseMeasurement(
-            value,
-            f"{detail} because the PM-safe scan was incomplete ({measurement.reason})",
+            confirmed,
+            f"{confirmed} bytes device-wide, read from mem_info_vram_used because the "
+            f"PM-safe scan was incomplete ({measurement.reason})",
             complete=True,
         )
 

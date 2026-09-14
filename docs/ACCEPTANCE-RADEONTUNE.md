@@ -175,6 +175,55 @@ PASS / FAIL: ______
 A card left on a manual curve with no process driving it is a release
 blocker, not a follow-up.
 
+### Step 4b: 0 RPM below 35 C (the owner's standing instruction, 2026-09-14)
+
+True 0 RPM is the firmware's automatic mode. The OD table cannot express it:
+the kernel rejects a curve containing pwm=0 with EINVAL, the table's own floor
+is 30 %, and manual pwm is unsupported on this card. So the daemon owns the
+*release* instead of a 0 point: below `FAN_ENGAGE_C` (35 C) it leaves the
+table to the firmware, at/above it commits the configured curve, and it
+releases again once the junction falls to `35 - FAN_HYSTERESIS_C` (32 C).
+
+Read the fan RPM straight from the card (no root needed):
+
+```sh
+for f in /sys/class/drm/card*/device/hwmon/hwmon*/fan1_input; do echo "$f: $(cat $f)"; done
+```
+
+**(a) released while cool.** With the machine idle and the junction below 35 C:
+
+```sh
+radeontune-cli telemetry --follow     # note junction_c and fan_rpm
+sudo cat /sys/bus/pci/devices/0000:c7:00.0/gpu_od/fan_ctrl/fan_curve
+```
+
+Expected: the file is in its firmware/auto form (not your point list), RPM is
+0, and the daemon journal shows the release, not a commit:
+
+```sh
+journalctl -u tunerd --since "-10 min" | grep -iE "fan|engage|release"
+```
+
+PASS / FAIL: ______
+
+**(b) engaged above 35 C.** Bring the junction above 35 C (any sustained GPU
+load). Expected: within a few seconds the daemon commits the curve
+(`fan_curve` lists your points, RPM rises off 0), and the journal shows the
+engage with the temperature that triggered it.
+
+PASS / FAIL: ______
+
+**(c) released again below 32 C.** Stop the load, let the junction fall to
+32 C or lower. Expected: the daemon releases the table, `fan_curve` returns to
+its firmware form, and RPM falls back to 0.
+
+PASS / FAIL: ______
+
+A committed table that keeps the fan above 0 RPM while the junction sits below
+the engage gate is a FAIL for this step: that is exactly the behaviour the
+owner asked to end. `journalctl` is the primary evidence here, because the
+sysfs readback needs root.
+
 ### Step 5: undervolt and power cap
 
 ```sh

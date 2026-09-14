@@ -203,8 +203,22 @@ class IpcServer:
             os.remove(self.socket_path)
         self._server = await asyncio.start_unix_server(self._client_connected, path=self.socket_path)
         # docs/SAFETY.md S5: 0660 for the production root:tunerd socket,
-        # 0600 for the per-user --mock/dev socket.
+        # 0600 for the per-user --mock/dev socket. The systemd unit sets the
+        # daemon's egid to tunerd so the group comes from the process, but the
+        # desktop app's pkexec spawn runs with egid=root — set the group
+        # explicitly (root only) so tunerd-group clients can connect either
+        # way (observed 2026-09-14: app-spawned daemon left the socket
+        # root:root and the GUI showed a spurious "session lacks the tunerd
+        # group" banner).
         os.chmod(self.socket_path, 0o600 if self.mock else 0o660)
+        if not self.mock and os.geteuid() == 0:
+            try:
+                import grp
+
+                os.chown(self.socket_path, 0, grp.getgrnam("tunerd").gr_gid)
+                os.chmod(self.socket_path, 0o660)
+            except (KeyError, OSError) as exc:
+                log.warning("could not set socket group to 'tunerd': %s", exc)
 
     async def _start_windows(self) -> None:
         loop = asyncio.get_running_loop()

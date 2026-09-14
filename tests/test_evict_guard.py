@@ -33,7 +33,7 @@ from daemon.drivers.procfs_vram import (
     parse_kib,
 )
 from daemon.state import DaemonState
-from daemon.watchdog import Watchdog
+from daemon.watchdog import GUARD_CONFIRM_INTERVAL_S, Watchdog
 from shared import safety
 from shared.protocol import JsonRpcError
 from tests.fake_sysfs import (
@@ -1032,7 +1032,7 @@ async def test_guard_never_releases_a_hold_on_an_unconfirmed_lower_bound(tmp_pat
 
     assert watchdog._guard_state[DISCRETE_PCI_ID].held is True, "a lower bound must not release"
     assert driver.get_state(DISCRETE_PCI_ID).runtime_pm.control == "on"
-    assert any("lower bound" in message for message in notifier.messages())
+    assert any("not a device-wide figure" in message for message in notifier.messages())
 
     # The invisible client exits: now the scan is complete and may release.
     shutil.rmtree(proc_root / "200")
@@ -1126,7 +1126,7 @@ async def test_guard_still_engages_on_an_incomplete_measurement(tmp_path):
 
     assert watchdog._guard_state[DISCRETE_PCI_ID].held is True
     assert driver.get_state(DISCRETE_PCI_ID).runtime_pm.control == "on"
-    assert any("lower-bound" in message for message in notifier.messages())
+    assert any("not device-wide" in message for message in notifier.messages())
 
 
 @pytest.mark.asyncio
@@ -1240,10 +1240,14 @@ async def test_the_confirm_runs_at_most_once_a_minute_while_incomplete(tmp_path)
 
 
 @pytest.mark.asyncio
-async def test_a_failed_confirm_does_not_burn_the_interval(tmp_path):
-    """The interval exists to stop the read re-arming the autosuspend timer.
-    A confirm that raced the card into suspend and returned nothing took no
-    reference and cost nothing, so it may not buy a minute of blindness."""
+async def test_a_failed_confirm_is_not_retried_more_often_than_the_interval(tmp_path):
+    """The interval bounds the ATTEMPT rate, not only the success rate. The
+    read the confirm makes is PM-referencing: `mem_info_vram_used` re-arms
+    the card's autosuspend timer, so a confirm that returns nothing may not
+    be retried on the next poll, or a driver whose attribute exists but
+    errors would be read at the poll interval, which is the 1 Hz pattern the
+    guard exists to prevent. A failed attempt is still not a confirmation: it
+    stamps no success and publishes no value."""
     clock = _FakeClock()
 
     class _FailingConfirmDriver(_PartialVramDriver):
@@ -1256,12 +1260,61 @@ async def test_a_failed_confirm_does_not_burn_the_interval(tmp_path):
     driver = _RecordingDriver(inner)
     watchdog = _guard_watchdog(driver, tmp_path, gpu, clock, _Notifier())
 
+    # Three one-second polls inside the interval: one attempt, not three.
     for _ in range(3):
         clock.advance(1.0)
         await watchdog._check_evict_guard(gpu)
 
-    assert driver.calls.count("read_vram_in_use_confirm_bytes") == 3
+    assert driver.calls.count("read_vram_in_use_confirm_bytes") == 1, (
+        "a confirm that returned nothing may not be retried on the next poll"
+    )
+    assert watchdog._guard_state[gpu].last_confirm_ts is None, (
+        "a failed attempt is not a confirmation of any value"
+    )
+
+    # Past the interval the next attempt is allowed, and it is still not a
+    # confirmation.
+    clock.advance(GUARD_CONFIRM_INTERVAL_S)
+    await watchdog._check_evict_guard(gpu)
+    assert driver.calls.count("read_vram_in_use_confirm_bytes") == 2
     assert watchdog._guard_state[gpu].last_confirm_ts is None
+
+
+@pytest.mark.asyncio
+async def test_a_failing_confirm_never_exceeds_one_attempt_per_interval(tmp_path):
+    """The bound has to hold against a driver that can never answer, which is
+    what a per-poll retry would turn into a PM-referencing read at the poll
+    interval for as long as the failure lasts. Two minutes of one-second
+    polls may touch the attribute at most twice, and nothing about the failed
+    attempt may be published as a confirmation of the value."""
+    clock = _FakeClock()
+
+    class _FailingConfirmDriver(_PartialVramDriver):
+        def read_vram_in_use_confirm_bytes(self, gpu: str) -> int | None:
+            return None
+
+    inner = _FailingConfirmDriver(num_gpus=1, now_fn=clock, seed=50)
+    gpu = inner.list_gpus()[0].id
+    inner.set_test_load_override(gpu, 60.0)
+    driver = _RecordingDriver(inner)
+    watchdog = _guard_watchdog(driver, tmp_path, gpu, clock, _Notifier())
+
+    for _ in range(120):
+        clock.advance(1.0)
+        await watchdog._check_evict_guard(gpu)
+
+    calls = driver.calls.count("read_vram_in_use_confirm_bytes")
+    # The first poll attempts, the poll at t=61 is the one the interval
+    # allows, and the next one would be at t=121, past the 120th poll.
+    assert calls == 2, f"at most one attempt per interval, not one per poll: {calls} calls"
+    state = watchdog._guard_state[gpu]
+    assert state.last_confirm_attempt_ts == 61.0
+    assert state.last_confirm_ts is None
+    entry = watchdog.guard_status()["gpus"][gpu]
+    assert entry["vram_coverage_complete"] is False
+    assert "mem_info_vram_used" not in entry["vram_reason"], (
+        "a failed confirm resolved nothing, so nothing may quote it"
+    )
 
 
 @pytest.mark.asyncio
@@ -1280,8 +1333,9 @@ async def test_the_confirm_restores_coverage_and_lets_the_guard_act(tmp_path):
     watchdog = _guard_watchdog(driver, tmp_path, gpu, clock, notifier)
     watchdog._guard_state[gpu].held = True
 
-    # Inside the rate limit, the partial measurement cannot release.
-    watchdog._guard_state[gpu].last_confirm_ts = clock.t
+    # Inside the rate limit, the partial measurement cannot release. The
+    # interval is keyed on the last ATTEMPT, which is what bounds the read.
+    watchdog._guard_state[gpu].last_confirm_attempt_ts = clock.t
     clock.advance(1.0)
     await watchdog._check_evict_guard(gpu)
     assert watchdog._guard_state[gpu].held is True
@@ -1303,7 +1357,10 @@ async def test_the_confirm_reports_a_disagreement_instead_of_hiding_it(tmp_path)
     disagreement is named. What the reason may not do is call that number
     device-wide and confirmed: `drm-total-vram` counts a shared buffer once
     per importing client, so the per-client sum can exceed what is
-    physically resident, and then max() of the two is neither."""
+    physically resident, and then max() of the two is neither. The
+    completeness flag agrees with the reason: a per-client sum is not a
+    device-wide figure, so the published measurement is incomplete and
+    carries the PM-safe scan's gap kinds."""
     clock = _FakeClock()
 
     class _OverCountingDriver(_PartialVramDriver):
@@ -1322,11 +1379,57 @@ async def test_the_confirm_reports_a_disagreement_instead_of_hiding_it(tmp_path)
 
     entry = watchdog.guard_status()["gpus"][gpu]
     assert entry["vram_used_bytes"] == 9 * GIB, "the larger of two sources is the one acted on"
-    assert entry["vram_coverage_complete"] is True
+    assert entry["vram_coverage_complete"] is False, (
+        "the per-client sum does not cover the device, so the published "
+        "measurement may not claim that it does"
+    )
     reason = entry["vram_reason"]
     assert str(2 * GIB) in reason and str(9 * GIB) in reason, "both sources are named"
     assert "disagreeing" in reason
     assert f"{9 * GIB} bytes device-wide" not in reason, "the larger figure is not device-wide"
+
+
+@pytest.mark.asyncio
+async def test_a_disagreeing_per_client_sum_cannot_release_a_hold(tmp_path):
+    """The flag and the release rule agree. A per-client sum that the
+    device-wide read contradicts does not cover the device, so it is
+    incomplete (with the PM-safe scan's gap kinds) and the guard treats it
+    like every other not-device-wide measurement: it may engage, it may not
+    release. Here the number is below the release threshold, so before this
+    the hold would have been dropped on a figure the device-wide read had
+    just contradicted."""
+    clock = _FakeClock()
+
+    class _OverCountingDriver(_PartialVramDriver):
+        LOWER_BOUND_BYTES = 9 * GIB
+
+        def read_vram_in_use_confirm_bytes(self, gpu: str) -> int | None:
+            return 2 * GIB
+
+    driver = _OverCountingDriver(num_gpus=1, now_fn=clock, seed=51)
+    gpu = driver.list_gpus()[0].id
+    driver.set_test_load_override(gpu, 60.0)
+    notifier = _Notifier()
+    watchdog = _guard_watchdog(driver, tmp_path, gpu, clock, notifier)
+    watchdog._guard_state[gpu].held = True
+
+    clock.advance(1.0)
+    await watchdog._check_evict_guard(gpu)
+
+    state = watchdog._guard_state[gpu]
+    assert state.last_vram == 9 * GIB, "the larger of two sources is still the number acted on"
+    assert state.last_complete is False
+    assert state.held is True, "a number that does not cover the device may not release a hold"
+    assert not [m for m in notifier.messages() if "released the hold" in m]
+
+    # The published measurement itself carries the scan's gaps and no
+    # coverage claim: the flag is honest, not a reason-string aside.
+    clock.advance(GUARD_CONFIRM_INTERVAL_S + 1.0)
+    published = await watchdog._confirm_coverage(gpu, driver.measure_vram_in_use(gpu), state)
+    assert published.bytes == 9 * GIB
+    assert published.complete is False
+    assert published.gaps == (GAP_UNATTRIBUTABLE_FD,)
+    assert state.last_confirm_ts is not None, "the confirm did answer, so it counts as one"
 
 
 @pytest.mark.asyncio
@@ -1375,7 +1478,7 @@ async def test_an_incomplete_low_reading_is_never_read_as_an_idle_card(tmp_path)
 
     assert watchdog._guard_state[gpu].held is False, "a lower bound below the threshold cannot engage"
     assert watchdog.guard_status()["gpus"][gpu]["vram_coverage_complete"] is False
-    warnings = [m for m in notifier.messages() if "lower bound" in m]
+    warnings = [m for m in notifier.messages() if "not a device-wide figure" in m]
     assert len(warnings) == 1, warnings
     assert "cannot be acted on" in warnings[0]
     assert "no new hold is engaged" in warnings[0]
@@ -1416,7 +1519,7 @@ async def test_an_incomplete_report_is_logged_once_not_once_per_poll(tmp_path):
         clock.advance(1.0)
         await watchdog._check_evict_guard(gpu)
 
-    warnings = [m for m in notifier.messages() if "lower bound" in m]
+    warnings = [m for m in notifier.messages() if "not a device-wide figure" in m]
     assert len(warnings) == 1, f"one warning per distinct gap, not one per poll: {len(warnings)}"
 
 
@@ -1521,7 +1624,36 @@ def test_validate_config_defaults_when_absent():
     config = validate_daemon_config({})
     assert config.evict_guard is True
     assert config.evict_guard_margin == safety.EVICT_GUARD_MARGIN_DEFAULT
+    # the fan engage gate defaults to the owner's numbers: 35 C, 3 C band
+    assert config.fan_engage_c == 35.0 == safety.FAN_ENGAGE_C
+    assert config.fan_hysteresis_c == 3.0 == safety.FAN_HYSTERESIS_C
     assert config.problems == ()
+
+
+def test_validate_config_reads_the_fan_engage_keys():
+    config = validate_daemon_config({"FAN_ENGAGE_C": "46", "FAN_HYSTERESIS_C": "4.5"})
+    assert config.fan_engage_c == 46.0
+    assert config.fan_hysteresis_c == 4.5
+    assert config.problems == ()
+    # 0 is meaningful: it disables the gate (the curve is always committed)
+    assert validate_daemon_config({"FAN_ENGAGE_C": "0"}).fan_engage_c == 0.0
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        {"FAN_ENGAGE_C": "hot"},
+        {"FAN_ENGAGE_C": "96"},
+        {"FAN_ENGAGE_C": "-1"},
+        {"FAN_HYSTERESIS_C": "wide"},
+        {"FAN_HYSTERESIS_C": "26"},
+    ],
+)
+def test_validate_config_falls_back_on_bad_fan_engage_values(raw):
+    config = validate_daemon_config(raw)
+    assert config.problems
+    assert config.fan_engage_c == safety.FAN_ENGAGE_C
+    assert config.fan_hysteresis_c == safety.FAN_HYSTERESIS_C
 
 
 def test_validate_config_reads_both_keys():

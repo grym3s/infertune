@@ -11,7 +11,7 @@ radeontune/
 │   ├── __init__.py
 │   ├── tunerd.py               # entrypoint: argparse (--mock, --socket, --log-level, --state-dir), asyncio event loop, driver selection, watchdog, IPC server
 │   ├── ipc_server.py           # UNIX socket (Linux) / named pipe (Windows) JSON-RPC server, subscriptions, notifications
-│   ├── watchdog.py             # thermal emergency, driver reset detection, crash-recovery re-apply
+│   ├── watchdog.py             # thermal emergency, driver reset detection, crash-recovery re-apply, and the fan engage/release gate (firmware-owned 0 RPM below FAN_ENGAGE_C)
 │   ├── state.py                # applied-state persistence (state.json) + daemon-side profile store
 │   └── drivers/
 │       ├── __init__.py         # select_driver(mock, platform) -> BaseDriver

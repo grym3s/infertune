@@ -43,10 +43,16 @@ class VramInUseMeasurement:
     instead of being turned into a fabricated 0.
 
     `complete` says whether that measurement covers the whole device. False
-    means the value is a LOWER BOUND: the scan is known to have missed
+    means it does not: the value is not the device-wide figure and must not
+    be used as one. It usually means the scan is known to have missed
     something on THIS device (an unreadable process, a client with no VRAM
-    field), so the true figure is at least `bytes` and may be higher. A
-    measurement with `bytes is None` is never complete.
+    field), so the true figure is at least `bytes` and may be higher, but the
+    flag is not a promise about the direction: a caller that also holds an
+    independent device-wide figure may report `complete=False` for a value
+    that EXCEEDS it, which is what a per-client sum does when it counts a
+    buffer shared between clients once per importing client. Read the flag as
+    "this does not cover the device", never as "the truth is at least this".
+    A measurement with `bytes is None` is never complete.
 
     `gaps` names the KINDS of coverage hole the scan hit, as stable slugs
     (`"unattributable-fd"`, `"fieldless-client"`, ...), never counts or byte
@@ -253,11 +259,14 @@ class BaseDriver(ABC):
         source can read far below the truth.
 
         Contract for callers (docs/SAFETY.md S7): call this only when the
-        PM-safe measurement came back incomplete for this device, at most
-        once per `Watchdog.GUARD_CONFIRM_INTERVAL_S`, only after `is_awake()`
-        has confirmed the card is already active, and never as a way to wake
-        a sleeping card. A driver that has no such source returns None, and
-        its PM-safe measurement had then better never be incomplete.
+        PM-safe measurement came back incomplete for this device, at most one
+        ATTEMPT per `Watchdog.GUARD_CONFIRM_INTERVAL_S` (the interval bounds
+        how often a PM-referencing attribute may be touched at all, so it
+        applies to a call that returns None or raises exactly as it does to
+        one that answers), only after `is_awake()` has confirmed the card is
+        already active, and never as a way to wake a sleeping card. A driver
+        that has no such source returns None, and its PM-safe measurement had
+        then better never be incomplete.
 
         A driver implementing this MUST be able to answer for a device whose
         VRAM its PM-safe source cannot fully see: it is the only terminating

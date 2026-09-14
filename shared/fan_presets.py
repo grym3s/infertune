@@ -6,27 +6,33 @@ curve is derived from a 7-point curve known to work on this card
 documented behaviour.
 
 What a curve can and cannot do on this card, because the difference is easy to
-get backwards:
+get backwards. Measured 2026-09-14 on the R9700:
 
 - There is no hwmon pwm1_enable. Curves go through gpu_od/fan_ctrl/fan_curve,
-  writing an anchor selects manual mode, and resetting the table hands control
-  back to the firmware.
-- A 0 in a curve is a real, deliberate value: it commands no airflow, the
-  hardware honours it, and it stops the fan. The owner does this on this card
-  routinely. Nothing in this project raises a curve's 0 to a floor: the curve's
-  pwm floor is 0, and gpu_od/fan_ctrl/fan_minimum_pwm is a knob for the
-  firmware's own automatic mode, not a floor under a committed curve.
+  writing an anchor selects manual mode, and resetting the table ("r") hands
+  control back to the firmware.
+- The table's own floor is 30 % (`FAN_CURVE(fan speed)`), and the kernel
+  refuses a fan-curve write containing pwm=0 with EINVAL, in any slot. A 0 is
+  still a valid curve *value* and nothing in this project silently raises it;
+  it simply cannot be committed to this card's table. A curve that contains
+  one is refused by the daemon with a message that names the constraint.
+- True 0 RPM is firmware-owned: the firmware's own automatic mode stops the
+  fan at idle, and the daemon reaches 0 by leaving the table with the firmware
+  below FAN_PRESET_FIRMWARE_MAX_C (the owner's 35 C engage threshold). At or
+  above it the configured curve is committed, and at or below (threshold minus
+  hysteresis) the table is released again.
 - gpu_od/fan_ctrl/fan_zero_rpm_enable exists but writes to it return ENOTSUPP.
-  That is a statement about that attribute, not about curves: zero RPM cannot
-  be switched on through that knob, and a curve does not need it.
-- The card also reaches 0 RPM when it suspends into D3cold, because a suspended
-  card is not driving its fan. That is a property of the POWER STATE and a
-  separate mechanism; it is not a precondition for a stopped fan, and it is
-  not the only way to stop one.
+  That is a statement about that attribute: zero RPM cannot be switched on
+  through that knob.
+- The card also reaches 0 RPM when it suspends into D3cold, because a
+  suspended card is not driving its fan. That is a property of the POWER STATE
+  and a separate mechanism; it is not a precondition for a stopped fan, and it
+  is not the only way to stop one.
 
-So a preset is a cooling policy, and a preset whose curve contains a 0 asks the
-fan to stop. Whether it has stopped is a READING, never an intent: the RPM the
-device reports back is the answer, and this module never prints one.
+So a preset is a cooling policy, and every preset curve must be one this card
+can actually take: no pwm of 0, nothing below the table's 30 % floor. Whether
+the fan has stopped is a READING, never an intent: the RPM the device reports
+back is the answer, and this module never prints one.
 
 Nothing here has been measured against a specific card. A preset is a
 defensible place to start, so a user does not have to design a cooling curve
@@ -64,10 +70,10 @@ from shared.protocol import FAN_MODE_CURVE, JsonRpcError
 
 #: The engage threshold is the junction temperature above which the daemon's
 #: curve controller takes over from the firmware. 0 C is the lowest meaningful
-#: value; above 95 C the controller would only engage inside the thermal
-#: emergency band, which is far too late.
+#: value; above FAN_ENGAGE_C_MAX the controller would only engage inside the
+#: thermal emergency band, which is far too late.
 FAN_PRESET_ENGAGE_MIN_C = 0.0
-FAN_PRESET_ENGAGE_MAX_C = 95.0
+FAN_PRESET_ENGAGE_MAX_C = float(safety.FAN_ENGAGE_C_MAX)
 
 #: Hysteresis must be a real, sane band. Negative hysteresis is meaningless,
 #: and a band wider than 25 C would keep the fan running long after the load
@@ -80,11 +86,38 @@ FAN_PRESET_HYSTERESIS_MAX_C = 25.0
 #: curve below this leaves the card under-cooled when it matters most.
 FAN_PRESET_MIN_TOP_TEMP_C = float(safety.THERMAL_EMERGENCY_JUNCTION_C)
 
-#: The 7-point curve known to work on this card. Any preset that departs from
-#: it must say in its description what it is trading.
+#: The card's OD fan table floor, percent (measured 2026-09-14: the table's
+#: `FAN_CURVE(fan speed)` range starts at 30 %, and the kernel refuses a 0
+#: point with EINVAL). Every preset curve must be one this card can take, so
+#: no preset may hold a value below this - and none holds a 0, because a 0
+#: cannot be committed at all.
+FAN_PRESET_TABLE_PWM_MIN_PCT = float(safety.FAN_CURVE_TABLE_PWM_MIN_PCT)
+
+#: The owner's no-spin threshold, °C: at or below it the fan runs to 0 because
+#: the table is left with the firmware. A quiet preset's own engage threshold
+#: may not sit above it, so a quiet preset never asks for the table to be
+#: committed inside the region the owner wants silent.
+FAN_PRESET_FIRMWARE_MAX_C = float(safety.FAN_ENGAGE_C)
+
+#: The presets whose intent is quiet/low-noise, and therefore the ones the
+#: threshold rule above is a data rule for: validate_preset reports a quiet
+#: preset whose engage_c sits above FAN_PRESET_FIRMWARE_MAX_C. Gaming and
+#: inference trade noise for cooling and keep their own engage thresholds.
+QUIET_PRESET_WORKLOADS: frozenset[str] = frozenset({WORKLOAD_IDLE})
+
+#: The hysteresis a preset ships with: the daemon's own default (3 C), so the
+#: preset data and the controller's release band agree.
+FAN_PRESET_HYSTERESIS_DEFAULT_C = float(safety.FAN_HYSTERESIS_C)
+
+#: The 7-point curve known to work on this card, rendered so this card's table
+#: can take it: the two points that sat below the table's floor in the
+#: historical shape (0 at 40 C, 21 at 46 C) are lifted onto the floor (30 %),
+#: the first point opens at the engage threshold, and every other value is
+#: unchanged. The shape above 54 C is the original one. A preset that departs
+#: from it must say in its description what it is trading.
 WORKING_CURVE: tuple[tuple[float, float], ...] = (
-    (40.0, 0.0),
-    (46.0, 21.0),
+    (35.0, 30.0),
+    (46.0, 30.0),
     (54.0, 30.0),
     (64.0, 43.0),
     (75.0, 54.0),
@@ -93,19 +126,24 @@ WORKING_CURVE: tuple[tuple[float, float], ...] = (
 )
 
 #: The pwm floor a preset's curve may reach, in percent: 0. A curve point of 0
-#: is valid, deliberate, and honoured by this hardware, so this is the floor
-#: every preset is written against. There is no higher one, and a
-#: driver-reported manual minimum does not raise a curve point either.
+#: is valid *data* and nothing in this project raises it, but it cannot be
+#: committed to this card's table (see FAN_PRESET_TABLE_PWM_MIN_PCT), so no
+#: shipped preset holds one.
 CURVE_PWM_MIN_PCT = 0.0
 
-#: True: a 0 in a curve stops the fan on this card. The owner does it
-#: routinely. An earlier revision of this module asserted the opposite (that
-#: the card clamped every curve to a 30 percent manual floor); that assertion
-#: was wrong, and this named fact is here so callers and tests read it rather
-#: than re-deriving it from a curve.
-CURVE_CAN_STOP_FAN = True
+#: Measured 2026-09-14: a 0 in a curve cannot be committed to this card's OD
+#: table, so a curve cannot stop the fan here; the firmware can, and does, at
+#: idle. An earlier revision of this module asserted the opposite; the
+#: measurement replaced that claim, and this named fact is here so callers and
+#: tests read it rather than re-deriving it from a curve.
+CURVE_CAN_STOP_FAN = False
 
-#: True, and a DIFFERENT mechanism from a stopped-by-curve fan: a suspended
+#: True, and the mechanism that actually stops the fan: the firmware's own
+#: automatic mode reaches true 0 RPM at idle, which the daemon uses by leaving
+#: the table with the firmware below the engage threshold.
+FIRMWARE_STOPS_FAN_AT_IDLE = True
+
+#: True, and a DIFFERENT mechanism from a stopped-by-firmware fan: a suspended
 #: card is not driving its fan, so suspending into D3cold also reaches 0 RPM.
 #: It is not required for a stopped fan and a curve does not depend on it.
 FAN_STOPS_ON_D3COLD = True
@@ -118,13 +156,14 @@ class FanPreset:
     `workload` is one of shared.profiles.WORKLOAD_INFERENCE,
     WORKLOAD_GAMING or WORKLOAD_IDLE. `points` is a tuple of
     (temp_c, pwm_pct) pairs, low temperature first. `engage_c` is the
-    junction temperature above which the daemon's curve controller engages;
-    below it the curve is not applied at all and the firmware's own automatic
-    behaviour runs. A point of 0 in `points` is a deliberate stop command, not
-    a missing value: it is written with the curve intact, and whether the fan
-    has actually stopped is read back as RPM rather than assumed from the
-    curve. `hysteresis_c` is the band the controller holds before it
-    disengages again.
+    junction temperature at or above which the daemon's curve controller
+    commits the curve; below (engage_c - hysteresis_c) it releases the table
+    back to the firmware, whose own automatic mode reaches true 0 RPM at
+    idle. A curve point may not hold a pwm below the table's own floor (30 %,
+    and a 0 is refused by the kernel outright), so the below-threshold
+    no-spin region is expressed by `engage_c` and never by a 0 curve point.
+    `hysteresis_c` is the band the controller holds before it disengages
+    again.
     """
 
     workload: str
@@ -140,67 +179,67 @@ PRESETS: dict[str, FanPreset] = {
         workload=WORKLOAD_INFERENCE,
         name="Inference soak",
         points=(
-            (40.0, 0.0),
-            (46.0, 28.0),
+            (35.0, 30.0),
+            (46.0, 32.0),
             (54.0, 40.0),
             (64.0, 52.0),
             (75.0, 64.0),
             (86.0, 78.0),
             (99.0, 96.0),
         ),
-        engage_c=44.0,
-        hysteresis_c=3.0,
+        engage_c=FAN_PRESET_FIRMWARE_MAX_C,
+        hysteresis_c=FAN_PRESET_HYSTERESIS_DEFAULT_C,
         description=(
             "Long steady soak for an inference server that holds the card at"
             " its power cap for hours. Reaches meaningful airflow earlier than"
-            " the working curve (28 percent at 46 C against 21) and holds a"
+            " the working curve (32 percent at 46 C against 30) and holds a"
             " higher pwm at every shared temperature, so it trades more fan"
-            " noise for lower junction temperature. The engage threshold drops"
-            " to 44 C on purpose: a soak needs airflow sooner than a bursty"
-            " load does."
+            " noise for lower junction temperature. The table's floor is 30"
+            " percent, so nothing in the curve can go below that, and below the"
+            " 35 C engage threshold the table is left with the firmware, which"
+            " reaches true 0 RPM at idle."
         ),
     ),
     WORKLOAD_GAMING: FanPreset(
         workload=WORKLOAD_GAMING,
         name="Gaming burst",
         points=WORKING_CURVE,
-        engage_c=46.0,
-        hysteresis_c=4.0,
+        engage_c=FAN_PRESET_FIRMWARE_MAX_C,
+        hysteresis_c=FAN_PRESET_HYSTERESIS_DEFAULT_C,
         description=(
-            "Bursty gaming load. Keeps the exact 7-point curve known to work"
-            " on this card (40:0, 46:21, 54:30, 64:43, 75:54, 86:68, 99:89),"
-            " which ramps promptly through the 46 to 64 C band where a burst"
-            " lands and stays less aggressive at the top than the inference"
-            " preset. No trade away from the working curve: this is the"
-            " evidence-backed baseline, not a new design."
+            "Bursty gaming load. The exact 7-point curve known to work on this"
+            " card (40:0, 46:21, 54:30, 64:43, 75:54, 86:68, 99:89), rendered"
+            " for this card's table: the two points that sat below the table's"
+            " 30 percent floor are lifted onto it, the curve opens at the 35 C"
+            " engage threshold, and everything from 54 C up is unchanged. The"
+            " table cannot hold their old 0 and 21, and the region below 35 C"
+            " is firmware-owned anyway, so the visible shape is the same and"
+            " nothing is traded away from the working curve."
         ),
     ),
     WORKLOAD_IDLE: FanPreset(
         workload=WORKLOAD_IDLE,
         name="Quiet idle",
         points=(
-            (40.0, 0.0),
-            (52.0, 0.0),
-            (58.0, 20.0),
-            (68.0, 32.0),
-            (78.0, 45.0),
-            (88.0, 62.0),
-            (92.0, 80.0),
-            (99.0, 88.0),
+            (35.0, 30.0),
+            (58.0, 30.0),
+            (72.0, 40.0),
+            (86.0, 62.0),
+            (95.0, 82.0),
         ),
-        engage_c=55.0,
-        hysteresis_c=5.0,
+        engage_c=FAN_PRESET_FIRMWARE_MAX_C,
+        hysteresis_c=FAN_PRESET_HYSTERESIS_DEFAULT_C,
         description=(
-            "Quiet idle. A later, gentler ramp for a light desktop: the"
-            " controller does not engage until 55 C, and above it the curve"
-            " stays under the working curve at low temperatures, trading a"
-            " slower temperature rise for less noise, then still meets the 80"
-            " percent floor above 90 C so a sudden load is cooled. The 0"
-            " percent points below the threshold are real values, not place"
-            " holders: a 0 in a curve commands no airflow and stops the fan on"
-            " this card, which is exactly what this preset asks for at a light"
-            " idle. Whether the fan has stopped is a reading, so the reported"
-            " RPM says what the device did; this text claims nothing about it."
+            "Quiet idle. The gentlest curve this card's table can hold: flat on"
+            " the 30 percent floor from 35 C to 58 C (30 percent is the table's"
+            " own floor; the kernel refuses anything below it, a 0 included),"
+            " then a slow ramp that stays under the working curve until the top,"
+            " where it still meets the 80 percent floor above 90 C so a sudden"
+            " load is cooled. Below the 35 C engage threshold the fan table is"
+            " left with the firmware, and that is what reaches true 0 RPM at"
+            " idle: the 0 is the firmware's, not a table point. Whether the fan"
+            " has stopped is a reading, so the reported RPM says what the device"
+            " did; this text claims nothing about it."
         ),
     ),
 }
@@ -261,8 +300,13 @@ def validate_preset(preset: FanPreset) -> tuple[str, ...]:
     known class, engage_c must be inside [0, 95] C, hysteresis_c inside
     [0, 25] C, the first curve point must not sit above the engage
     temperature (otherwise the fan never gets a chance to spin before the
-    controller engages), and the curve must reach the emergency junction
-    temperature so the fan is still commanding airflow at the hot end.
+    controller engages), every pwm must be one this card's fan table can take
+    (at least FAN_PRESET_TABLE_PWM_MIN_PCT: the table's floor is 30 % and the
+    kernel refuses a 0 point with EINVAL, so a preset may hold neither), a
+    quiet preset's engage_c must sit at or below FAN_PRESET_FIRMWARE_MAX_C
+    (the owner's 35 C no-spin threshold, below which the fan is firmware-owned),
+    and the curve must reach the emergency junction temperature so the fan is
+    still commanding airflow at the hot end.
 
     This never raises: a malformed preset is described in the returned
     problems, not thrown.
@@ -314,6 +358,32 @@ def validate_preset(preset: FanPreset) -> tuple[str, ...]:
                 f"first curve point {first_temp:g} C is above engage_c"
                 f" {float(preset.engage_c):g} C, so the fan never gets a chance"
                 " to spin before the controller engages"
+            )
+
+    if curve_pairs and preset.workload in QUIET_PRESET_WORKLOADS:
+        if _is_number(preset.engage_c) and float(preset.engage_c) > FAN_PRESET_FIRMWARE_MAX_C:
+            problems.append(
+                f"quiet preset {preset.workload!r} must not hold the fan table below"
+                f" {FAN_PRESET_FIRMWARE_MAX_C:g} C (the fan is firmware-owned there and"
+                f" reaches 0 RPM), but its engage_c is {float(preset.engage_c):g} C"
+            )
+
+    if curve_pairs:
+        # Every point has to be one this card's table can take. The table's
+        # floor is 30 % and the kernel refuses a 0 point with EINVAL, so a
+        # preset holding either could never be applied.
+        below_floor = [
+            (temp, pwm) for temp, pwm in curve_pairs if pwm < FAN_PRESET_TABLE_PWM_MIN_PCT
+        ]
+        if below_floor:
+            values = ", ".join(f"{temp:g} C at {pwm:g} %" for temp, pwm in below_floor)
+            problems.append(
+                f"every curve point must be one this card's fan table can take"
+                f" (at least {FAN_PRESET_TABLE_PWM_MIN_PCT:g} %: the table's floor is"
+                f" {FAN_PRESET_TABLE_PWM_MIN_PCT:g} % and the kernel refuses a 0 point"
+                f" with EINVAL), but this curve holds {values}; the <= "
+                f"{FAN_PRESET_FIRMWARE_MAX_C:g} C no-spin region is firmware-owned and"
+                f" needs no curve point"
             )
 
     if not curve_pairs:

@@ -847,7 +847,11 @@ def test_screenshots_of_every_page_and_every_hard_state(qtbot, daemon_thread):
         window._on_gpus_result([gpu_info_dict(g) for g in daemon_thread.driver.list_gpus()])
         QApplication.processEvents()
         assert window.connection_label.text() == "connected"
-        assert hud.readback_state() in ("fresh", "stale")
+        # The readback state comes back over the IPC round-trip (the HUD asked
+        # the daemon for a fresh state after the reconnect); give the reply a
+        # bounded window to land instead of assuming it arrives within one
+        # event-loop pass, which a loaded full-suite run can starve.
+        qtbot.waitUntil(lambda: hud.readback_state() in ("fresh", "stale"), timeout=5000)
 
         # -- Fan, verified after an apply ----------------------------------
         fan = window.fan_page

@@ -4,6 +4,7 @@ tests/fake_sysfs.py.
 
 from __future__ import annotations
 
+import errno
 import pathlib
 import time
 import typing
@@ -1115,9 +1116,12 @@ def test_od_fan_card_clamps_a_negative_curve_point_into_the_reported_range(od_fa
     ]
 
 
-def test_od_fan_card_commits_and_reads_back_a_zero_curve_point(od_fan_driver):
-    """End to end through the OD interface: a curve containing 0 is written
-    with that 0 (not floored) and the read-back reports the 0."""
+def test_od_fan_card_refuses_a_zero_curve_point_with_a_specific_message(od_fan_driver):
+    """Measured 2026-09-14: the kernel refuses an OD fan-curve write containing
+    pwm=0 with EINVAL, in any slot. So the driver refuses such a curve up
+    front - nothing is written, nothing is silently raised to the table's floor
+    - and the message names the constraint and the real route to 0 RPM (the
+    firmware-owned region below the engage threshold)."""
     od_fan_driver.list_gpus()
     fan_curve_path = od_fan_driver._handles[OD_FAN_PCI_ID].fan_curve_path
     real_write_sysfs = od_fan_driver.write_sysfs
@@ -1131,22 +1135,34 @@ def test_od_fan_card_commits_and_reads_back_a_zero_curve_point(od_fan_driver):
     od_fan_driver.write_sysfs = tracking_write
     curve = [[30, 0], [50, 35], [90, 90]]
     try:
-        state = od_fan_driver.set_fan_curve(OD_FAN_PCI_ID, curve)
+        with pytest.raises(JsonRpcError) as exc_info:
+            od_fan_driver.set_fan_curve(OD_FAN_PCI_ID, curve)
     finally:
         od_fan_driver.write_sysfs = real_write_sysfs
 
-    assert "0 30 0" in writes
-    assert writes[-1] == "c"
-    assert state.fan.mode == "curve"
-    assert state.fan.curve == [[30, 0], [50, 35], [90, 90]]
-    assert state.fan.curve[0][1] == 0.0
+    message = exc_info.value.message
+    assert exc_info.value.code == ERROR_UNSUPPORTED
+    assert "pwm 0" in message
+    assert "EINVAL" in message
+    assert "firmware" in message
+    assert "0 RPM" in message
+    # refused, not silently altered: no point, commit or reset was written
+    assert writes == []
+    # and the table was not touched at all - it still holds the firmware default
+    assert "0: 30C 20%" in od_fan_driver._read(fan_curve_path)
 
 
-def test_a_zero_curve_point_survives_every_clamp_to_the_committed_curve(od_fan_driver):
-    """One curve, every clamp on the way to the card: the project validator,
-    the card-reported range clamp, the resample to the five hardware slots, the
-    write, the commit and the read-back all hand the 0 back unchanged, even when
-    the card reports a higher floor for its own automatic mode."""
+def test_a_zero_curve_point_is_refused_not_silently_clamped(od_fan_driver):
+    """One curve, every guard on the way to the card: the project validator
+    accepts the 0 as data (a 0 is never silently raised), and the OD apply path
+    refuses it with the specific message rather than writing a floored table or
+    letting the kernel bounce it back as a raw DriverError/EINVAL.
+
+    The card-reported floor makes no difference: even with the table reporting
+    a (30, 100) pwm range, a 0 is not quietly turned into 30 - the user's value
+    is left exactly as requested and the refusal explains why it cannot go on
+    this card.
+    """
     od_fan_driver.list_gpus()
     handle = od_fan_driver._handles[OD_FAN_PCI_ID]
     handle.fan_curve_pwm_range = (30.0, 100.0)
@@ -1154,14 +1170,77 @@ def test_a_zero_curve_point_survives_every_clamp_to_the_committed_curve(od_fan_d
     curve = safety.validate_fan_curve([[30, 0], [50, 35], [70, 60], [95, 92]])
     assert curve[0] == [30.0, 0.0]
 
-    state = od_fan_driver.set_fan_curve(OD_FAN_PCI_ID, curve)
+    with pytest.raises(JsonRpcError) as exc_info:
+        od_fan_driver.set_fan_curve(OD_FAN_PCI_ID, curve)
 
-    assert state.fan.curve is not None
-    assert state.fan.curve[0] == [30.0, 0.0]
-    assert [p[1] for p in state.fan.curve] == [p[1] for p in curve]
+    assert exc_info.value.code == ERROR_UNSUPPORTED
+    assert "cannot accept pwm 0" in exc_info.value.message
+    # the refusal happened before any write: the table is still the default
+    assert "0: 30C 20%" in od_fan_driver._read(handle.fan_curve_path)
 
-    on_disk = od_fan_driver._read(handle.fan_curve_path)
-    assert "0: 30C 0%" in on_disk
+
+def test_od_fan_curve_kernel_einval_maps_to_the_specific_message(od_fan_driver):
+    """The measured kernel refusal, not just the pre-emptive guard: when the
+    write itself comes back EINVAL the apply path reports what that means on
+    this card, never the raw '[DriverError] failed writing ... [Errno 22]'
+    the owner saw as 'apply failed 1004'."""
+    od_fan_driver.list_gpus()
+    handle = od_fan_driver._handles[OD_FAN_PCI_ID]
+    handle.fan_curve_pwm_range = (30.0, 100.0)
+    real_write_sysfs = od_fan_driver.write_sysfs
+
+    def refusing_write(path, value):
+        if path == handle.fan_curve_path:
+            raise JsonRpcError(
+                ERROR_DRIVER_ERROR,
+                "failed writing /sys/.../fan_curve: [Errno 22] Invalid argument",
+            ) from OSError(errno.EINVAL, "Invalid argument")
+        return real_write_sysfs(path, value)
+
+    od_fan_driver.write_sysfs = refusing_write
+    try:
+        with pytest.raises(JsonRpcError) as exc_info:
+            od_fan_driver.set_fan_curve(OD_FAN_PCI_ID, [[30.0, 35.0], [90.0, 90.0]])
+    finally:
+        od_fan_driver.write_sysfs = real_write_sysfs
+
+    message = exc_info.value.message
+    assert exc_info.value.code == ERROR_UNSUPPORTED
+    assert "EINVAL" in message
+    assert "Errno 22" not in message
+    assert "[DriverError]" not in message
+
+
+def test_od_fan_curve_kernel_eio_names_the_anchor_requirement(od_fan_driver):
+    """Measured 2026-09-14: fewer than five points (or an irregular spacing)
+    makes the kernel answer EIO. That refusal is surfaced with what it means -
+    the table's five anchors must all be covered - instead of the raw errno."""
+    od_fan_driver.list_gpus()
+    handle = od_fan_driver._handles[OD_FAN_PCI_ID]
+    handle.fan_curve_pwm_range = (30.0, 100.0)
+    real_write_sysfs = od_fan_driver.write_sysfs
+
+    def refusing_write(path, value):
+        if path == handle.fan_curve_path:
+            raise JsonRpcError(
+                ERROR_DRIVER_ERROR,
+                "failed writing /sys/.../fan_curve: [Errno 5] Input/output error",
+            ) from OSError(errno.EIO, "Input/output error")
+        return real_write_sysfs(path, value)
+
+    od_fan_driver.write_sysfs = refusing_write
+    try:
+        with pytest.raises(JsonRpcError) as exc_info:
+            od_fan_driver.set_fan_curve(OD_FAN_PCI_ID, [[30.0, 35.0], [90.0, 90.0]])
+    finally:
+        od_fan_driver.write_sysfs = real_write_sysfs
+
+    message = exc_info.value.message
+    assert exc_info.value.code == ERROR_UNSUPPORTED
+    assert "EIO" in message
+    assert "5 anchors" in message
+    assert "nothing was committed" in message
+    assert "Errno 5" not in message
 
 
 @pytest.mark.asyncio
@@ -1175,7 +1254,8 @@ async def test_ipc_set_fan_curve_clamps_a_negative_point_before_the_write(od_fan
     fake OD card, with the card reporting a (30, 100) pwm range.
 
     A negative is clamped to the reported floor and reaches neither the device
-    verbatim nor as a 0; an exact 0 still survives untouched.
+    verbatim nor as a 0. A 0 is a different case - the card cannot take one -
+    and comes back as the specific surfaced message, not a raw errno.
     """
     od_fan_driver.list_gpus()
     handle = od_fan_driver._handles[OD_FAN_PCI_ID]
@@ -1202,12 +1282,24 @@ async def test_ipc_set_fan_curve_clamps_a_negative_point_before_the_write(od_fan
     assert "-5" not in on_disk
     assert "0: 30C 0%" not in on_disk
 
-    # Same handler, the ruling's value: a 0 is still committed and read back.
-    result = await server._h_set_fan_curve(
-        conn, {"gpu": OD_FAN_PCI_ID, "points": [[30.0, 0.0], [90.0, 90.0]]}
-    )
-    assert result["fan"]["curve"] == [[30.0, 0.0], [90.0, 90.0]]
-    assert "0: 30C 0%" in od_fan_driver._read(handle.fan_curve_path)
+    # Same handler, the measured refusal: a 0 cannot be committed on this card,
+    # so the apply path surfaces the specific message - never the raw
+    # '[DriverError] failed writing ... [Errno 22]' (the owner's 1004).
+    with pytest.raises(JsonRpcError) as exc_info:
+        await server._h_set_fan_curve(
+            conn, {"gpu": OD_FAN_PCI_ID, "points": [[30.0, 0.0], [90.0, 90.0]]}
+        )
+    message = exc_info.value.message
+    assert exc_info.value.code == ERROR_UNSUPPORTED
+    assert "pwm 0" in message
+    assert "Errno 22" not in message
+    assert "[DriverError]" not in message
+    assert "1004" not in message
+    # nothing was written: the previous, clamped curve is still what the table
+    # holds (the 0 was not silently turned into 30, and nothing was released)
+    on_disk = od_fan_driver._read(handle.fan_curve_path)
+    assert "0: 30C 30%" in on_disk
+    assert "0: 30C 0%" not in on_disk
 
 
 def test_od_fan_card_manual_pwm_unsupported_without_pwm1_enable(od_fan_driver):

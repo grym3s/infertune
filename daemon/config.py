@@ -7,6 +7,10 @@ lines ignored), matching the format the sibling r9700-tunerd daemon uses:
     EVICT_GUARD=1
     # hold the card awake once VRAM in use reaches this fraction of GTT
     EVICT_GUARD_MARGIN=0.90
+    # fan engage gate, degrees C below which the firmware keeps the fan
+    # (true 0 RPM) and at/above which the user's curve is committed
+    FAN_ENGAGE_C=35
+    FAN_HYSTERESIS_C=3
 
 The path defaults to `/etc/tunerd/tunerd.conf` and can be overridden with
 the `TUNERD_CONFIG` environment variable. A missing file, a missing key, or
@@ -36,9 +40,19 @@ CONFIG_PATH_ENV = "TUNERD_CONFIG"
 EVICT_GUARD_KEY = "EVICT_GUARD"
 #: Key setting the eviction guard's engage margin (fraction of total GTT).
 EVICT_GUARD_MARGIN_KEY = "EVICT_GUARD_MARGIN"
+#: Key setting the fan engage threshold in °C (0 disables the gate).
+FAN_ENGAGE_C_KEY = "FAN_ENGAGE_C"
+#: Key setting the fan release hysteresis in °C.
+FAN_HYSTERESIS_C_KEY = "FAN_HYSTERESIS_C"
 
 #: Documented default for EVICT_GUARD: enabled.
 EVICT_GUARD_DEFAULT_ENABLED = True
+
+#: Documented default for FAN_ENGAGE_C: the owner's 35 C (below it the fan
+#: runs to 0 because the OD table is left with the firmware).
+FAN_ENGAGE_C_DEFAULT = safety.FAN_ENGAGE_C
+#: Documented default for FAN_HYSTERESIS_C.
+FAN_HYSTERESIS_C_DEFAULT = safety.FAN_HYSTERESIS_C
 
 #: The tokens EVICT_GUARD accepts, per the sibling daemon's format.
 _TRUE_TOKENS = ("1",)
@@ -57,6 +71,11 @@ class DaemonConfig:
 
     evict_guard: bool = EVICT_GUARD_DEFAULT_ENABLED
     evict_guard_margin: float = safety.EVICT_GUARD_MARGIN_DEFAULT
+    #: Fan engage gate: at/above this junction temperature the daemon commits
+    #: the configured fan curve; below (this - hysteresis) it releases the OD
+    #: table back to the firmware, which is how the card reaches true 0 RPM.
+    fan_engage_c: float = FAN_ENGAGE_C_DEFAULT
+    fan_hysteresis_c: float = FAN_HYSTERESIS_C_DEFAULT
     problems: tuple[str, ...] = ()
 
 
@@ -102,8 +121,10 @@ def validate_daemon_config(raw: dict[str, str]) -> DaemonConfig:
 
     EVICT_GUARD accepts exactly "0" or "1" (default 1, enabled) and
     EVICT_GUARD_MARGIN must satisfy `shared.safety.validate_evict_guard_margin`.
-    Any rejected value falls back to its default and contributes one line to
-    `DaemonConfig.problems`.
+    FAN_ENGAGE_C must satisfy `shared.safety.validate_fan_engage_c` (0 disables
+    the gate and commits the curve always) and FAN_HYSTERESIS_C must satisfy
+    `shared.safety.validate_fan_hysteresis_c`. Any rejected value falls back to
+    its default and contributes one line to `DaemonConfig.problems`.
     """
     problems: list[str] = []
 
@@ -141,9 +162,53 @@ def validate_daemon_config(raw: dict[str, str]) -> DaemonConfig:
                     f"using default {safety.EVICT_GUARD_MARGIN_DEFAULT}"
                 )
 
+    # The fan engage gate (0 C disables it and commits the curve always). Both
+    # values share the shape of the margin above: a non-number or an
+    # out-of-range value falls back to the documented default and is reported.
+    fan_engage_c = FAN_ENGAGE_C_DEFAULT
+    if FAN_ENGAGE_C_KEY in raw:
+        token = raw[FAN_ENGAGE_C_KEY]
+        try:
+            candidate = float(token)
+        except ValueError:
+            problems.append(
+                f"{FAN_ENGAGE_C_KEY}={token!r} is not a valid number; "
+                f"using default {FAN_ENGAGE_C_DEFAULT:g}"
+            )
+        else:
+            try:
+                fan_engage_c = safety.validate_fan_engage_c(candidate)
+            except JsonRpcError:
+                problems.append(
+                    f"{FAN_ENGAGE_C_KEY}={token!r} is out of range "
+                    f"(must be 0.0..{safety.FAN_ENGAGE_C_MAX:g} C); "
+                    f"using default {FAN_ENGAGE_C_DEFAULT:g}"
+                )
+
+    fan_hysteresis_c = FAN_HYSTERESIS_C_DEFAULT
+    if FAN_HYSTERESIS_C_KEY in raw:
+        token = raw[FAN_HYSTERESIS_C_KEY]
+        try:
+            candidate = float(token)
+        except ValueError:
+            problems.append(
+                f"{FAN_HYSTERESIS_C_KEY}={token!r} is not a valid number; "
+                f"using default {FAN_HYSTERESIS_C_DEFAULT:g}"
+            )
+        else:
+            try:
+                fan_hysteresis_c = safety.validate_fan_hysteresis_c(candidate)
+            except JsonRpcError:
+                problems.append(
+                    f"{FAN_HYSTERESIS_C_KEY}={token!r} is out of range "
+                    f"(must be 0.0..25.0 C); using default {FAN_HYSTERESIS_C_DEFAULT:g}"
+                )
+
     return DaemonConfig(
         evict_guard=enabled,
         evict_guard_margin=margin,
+        fan_engage_c=fan_engage_c,
+        fan_hysteresis_c=fan_hysteresis_c,
         problems=tuple(problems),
     )
 

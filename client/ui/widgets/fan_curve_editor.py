@@ -22,11 +22,24 @@ exact SAFETY.md S1 rules (>= 2 points, strictly increasing temps in
 0..110C, non-decreasing pwm, >=90C points >= 80% pwm) are enforced
 identically to the daemon.
 
-A 0 in a curve is a real value in this editor: it is accepted, kept through
-every clamp, and sent as-is, because a 0 commands the fan to stop and this
-hardware honours it. Nothing here raises it to a floor, and the editor never
-claims the fan has stopped: the RPM read-back says what the device did, and
-that read-out is the only place a stopped fan is ever stated.
+A 0 in a curve is still a real value in this editor: it is accepted, kept
+through every clamp, and never silently raised, because a 0 is a deliberate
+request rather than an out-of-range number. What this page will not do is
+pretend the card can hold one: measured 2026-09-14 on this machine, the
+kernel refuses an OD fan-curve write containing pwm=0 with EINVAL and the
+table's own floor is 30 %. True 0 RPM is firmware-owned — below the engage
+threshold (FAN_ENGAGE_C, the owner's 35 C rule) the daemon leaves the fan
+table with the firmware, which is what stops the fan. So the region below the
+threshold is labelled as firmware's rather than faked as a 0 table point,
+a curve that contains a 0 is sent as-is and refused by the daemon with a
+message that says exactly that, and the editor never claims the fan has
+stopped: the RPM read-back says what the device did, and that read-out is the
+only place a stopped fan is ever stated.
+
+The curve this editor seeds follows the same mechanism: `DEFAULT_CURVE` opens
+at the engage temperature with the lowest pwm the table accepts (30 %) and
+holds no 0, because a first-time user's curve must be one the card can
+actually take.
 """
 
 from __future__ import annotations
@@ -74,17 +87,41 @@ PWM_AXIS_MIN_PCT = float(safety.FAN_PWM_MIN_PCT)
 PWM_AXIS_MAX_PCT = float(safety.FAN_PWM_MAX_PCT)
 
 #: The pwm floor this editor enforces on a curve point and on the manual
-#: control: 0. A 0 is a deliberate stop command, not a missing or unset value,
-#: and this hardware honours it, so nothing here raises it. This is
-#: deliberately NOT `Limits.fan_pwm_pct.min`: that reports a driver range for
-#: manual pwm, and adopting it as a curve floor is exactly how a 0 gets
-#: silently raised back to a floor. See `_on_limits_loaded`.
+#: control: 0. A 0 is a deliberate request, not a missing or unset value, so
+#: nothing here silently raises it. This is deliberately NOT
+#: `Limits.fan_pwm_pct.min`: that reports a driver range for manual pwm, and
+#: adopting it as a curve floor is exactly how a 0 gets silently raised back
+#: to a floor. See `_on_limits_loaded`. What the *card's table* can hold is a
+#: different fact, stated below and enforced by the daemon (which refuses a
+#: 0 point with a specific message rather than altering it).
 CURVE_PWM_MIN_PCT = float(safety.FAN_PWM_MIN_PCT)
 
+#: The temperature at or below which the fan is firmware-owned, °C: the
+#: daemon's engage threshold. Below it the fan table is left with the
+#: firmware, whose own automatic mode reaches true 0 RPM at idle; at/above it
+#: the configured curve is committed. This is the mechanism the below-35 C
+#: no-spin region is expressed with, because the card's table cannot hold a
+#: pwm of 0 (measured 2026-09-14: the kernel refuses a 0 point with EINVAL and
+#: the table's floor is 30 %).
+FIRMWARE_OWNED_MAX_C = float(safety.FAN_ENGAGE_C)
+
+#: The firmware-owned region, in the page's own words. Shown under the curve
+#: so the missing low-temperature points are explained instead of faked.
+FIRMWARE_OWNED_NOTE = (
+    f"below {FIRMWARE_OWNED_MAX_C:g} \u00b0C the firmware owns the fan: true 0 RPM at idle."
+    f" The card's table cannot hold a 0 point (the kernel refuses it), so this"
+    f" region is not a curve value \u2014 it is the table being left to the firmware"
+    f" until the junction reaches {FIRMWARE_OWNED_MAX_C:g} \u00b0C."
+)
+
 #: A curve to seed a fresh editor when the daemon has no curve on file yet
-#: (fan.mode != "curve" or fan.curve is None). Mirrors shared.profiles'
-#: "Balanced" builtin shape so a first-time user sees a sane starting point.
-DEFAULT_CURVE = [[30.0, 25.0], [50.0, 35.0], [65.0, 50.0], [80.0, 70.0], [90.0, 85.0]]
+#: (fan.mode != "curve" or fan.curve is None). Built from shared.profiles'
+#: "Balanced" shape, made committable on this card: it opens at the engage
+#: temperature (35 C) with the lowest pwm the table accepts (30 %), holds no
+#: 0 (the table cannot take one - the <=35 C no-spin region is firmware-owned),
+#: keeps Balanced's mid/top values, has strictly increasing temps and
+#: non-decreasing pwm, and its 90 C point satisfies the >=90 C/>=80 % rule.
+DEFAULT_CURVE = [[35.0, 30.0], [50.0, 35.0], [65.0, 50.0], [80.0, 70.0], [90.0, 85.0]]
 
 #: Keyboard nudge step, in curve units (deg C for temp, % for pwm).
 NUDGE_STEP = 1.0
@@ -260,8 +297,26 @@ class FanCurveEditor(QWidget):
         )
         self.plot_widget.addItem(self._current_marker)
 
+        #: The engage threshold is stated in words under the chart, not as a
+        #: chart item: a plain QLabel is the safe expression (an extra
+        #: pyqtgraph item in the scene was measured to tip this suite's Qt
+        #: lifetime into a segfault under a full run), and the chart already
+        #: shows the boundary honestly - the curve simply starts at the
+        #: threshold with the lowest pwm the table accepts, because there is no
+        #: 0 table point that region could hold.
         curve_card.body.addWidget(self.plot_widget, 1)
         layout.addWidget(curve_card, 1)
+
+        #: The mechanism behind the region the chart has no curve for: stated,
+        #: not faked as a 0 table point (see FIRMWARE_OWNED_NOTE).
+        self.firmware_note = QLabel(FIRMWARE_OWNED_NOTE)
+        self.firmware_note.setWordWrap(True)
+        self.firmware_note.setToolTip(
+            "The fan table on this card cannot hold pwm 0: the kernel refuses a 0 "
+            "fan-curve point. The daemon leaves the table with the firmware below "
+            "the engage threshold, which is how the fan actually reaches 0 RPM."
+        )
+        layout.addWidget(self.firmware_note)
 
         self.status_label = QLabel("Curve valid")
         layout.addWidget(self.status_label)
@@ -702,13 +757,17 @@ class FanCurveEditor(QWidget):
         repolish(self.ack_label)
 
     def _on_apply_error(self, message: str) -> None:
-        self.status_label.setText(f"apply failed: {message}")
         # The raw reason, unwrapped, as the failed state and the receipt.
         self.set_verification(Verification.failed(message))
         self.ack_label.setText(f"Apply failed: {message}")
         self.ack_label.setProperty("state", self.verification.state.value)
         repolish(self.ack_label)
         self._update_validity()
+        # _update_validity rewrites the status line from the curve's own
+        # validity, which would hide the failure the user just hit; the
+        # failure (e.g. the daemon's refusal to commit a pwm 0 point) is the
+        # more useful line, so it goes back on top.
+        self.status_label.setText(f"apply failed: {message}")
 
     def revert(self) -> None:
         self.mode = self._baseline_mode
