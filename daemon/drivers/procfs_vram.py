@@ -307,9 +307,13 @@ def measure_vram_in_use_bytes(
                 continue
             node_pci = resolver.pci_address(target)
             if node_pci is not None and node_pci != pci_addr:
-                # Provably another card's fd. Whatever its block does or does
-                # not say, it is not this device's client and not this
-                # device's gap.
+                # Provably another card's fd, decided by its DRM node BEFORE
+                # its fdinfo block is read. The node is what scopes a
+                # descriptor to a device, and it is checked first, so it wins
+                # over the block: a block naming this card cannot pull another
+                # card's fd back into this device's gaps. Whatever its block
+                # does or does not say, it is not this device's client and not
+                # this device's gap.
                 continue
             drm_fds_seen += 1
             try:
@@ -320,8 +324,12 @@ def measure_vram_in_use_bytes(
             blocks_parsed += 1
             pdev, client_id, kib = _parse_fdinfo_block(text)
             if pdev is not None and pdev != pci_addr:
-                # The block names another device, which beats whatever the
-                # node said (or did not say).
+                # The block names another device, so this is not this device's
+                # client either. The node check above runs first and decides
+                # device scope on its own, so this is the narrower case: a
+                # descriptor whose node resolved to this device, or did not
+                # resolve at all, while the block itself names a different
+                # one. It cannot rescue an fd the node already excluded.
                 continue
             if pdev is None or client_id is None:
                 unattributed_blocks += 1

@@ -157,9 +157,20 @@ class _GuardState:
     unknown_key: tuple | None = None
     incomplete_key: tuple | None = None
     #: When the coverage confirm last SUCCEEDED for this GPU, or None if it
-    #: never has. A failed confirm does not stamp this: it must not burn the
-    #: interval it never used.
+    #: never has. A failed confirm does not stamp this, because a failed
+    #: attempt is not a confirmation of any value and must never be published
+    #: as one. The rate limit is NOT this field: see
+    #: `last_confirm_attempt_ts`.
     last_confirm_ts: float | None = None
+    #: When the coverage confirm was last ATTEMPTED for this GPU, whether it
+    #: answered or not, or None if it never has. This is what bounds the read
+    #: rate: `mem_info_vram_used` is PM-referencing, so the interval has to
+    #: hold for an attempt that fails or raises as well as for one that
+    #: answers. Stamping only the successes would let a driver whose attribute
+    #: exists but errors be read on every poll, which at
+    #: `DEFAULT_POLL_INTERVAL_S` is the 1 Hz re-arming read the guard exists
+    #: to prevent (docs/SAFETY.md S2/S7).
+    last_confirm_attempt_ts: float | None = None
 
 
 @dataclasses.dataclass
@@ -981,8 +992,12 @@ class Watchdog:
         `complete=False` for this device is not a number the guard acts on at
         all, with one exception:
 
-        1. A lower bound that ALREADY meets the engage threshold engages the
-           hold. The truth is at least that large, so this cannot be wrong.
+        1. A measurement that does not cover the device but ALREADY meets the
+           engage threshold engages the hold. If it is a lower bound, the
+           truth is at least that large, so holding cannot be wrong; if it is
+           the larger of two disagreeing sources it is above the truth, and
+           over-holding costs a sleep cycle where releasing on a number too
+           small is the freeze.
         2. Any other incomplete measurement, in either direction, is a
            cannot-evaluate: the existing hold is kept, no new hold is
            engaged, and the guard says so (`_report_guard_incomplete`). An
@@ -991,7 +1006,7 @@ class Watchdog:
         3. An incomplete measurement OBLIGES the guard to obtain a complete
            one, which is what `_confirm_coverage` does: it reads the
            device-wide `mem_info_vram_used` when, and only when, the PM-safe
-           scan came back incomplete for this device, at most once per
+           scan came back incomplete for this device, at most one attempt per
            `GUARD_CONFIRM_INTERVAL_S`. That is the terminating path out of
            every hold: without it a hold taken over an unattributable client
            would last exactly as long as an unrelated process chose to keep
@@ -1109,13 +1124,16 @@ class Watchdog:
             return
 
         if not measurement.complete and not decision.engaged:
-            # A lower bound the confirm could not resolve. It is usable for
-            # exactly one thing, engaging (handled below, because the truth is
-            # at least this large); for everything else it is a
-            # cannot-evaluate, in BOTH directions. It may not release a hold
-            # (the card would suspend on a number known to be too small) and
-            # it may not be read as an idle card either, because the client it
-            # cannot see is precisely the 17.7 GiB kind.
+            # A measurement that does not cover the device, and that the
+            # confirm could not turn into one. It is usable for exactly one
+            # thing, engaging (handled below, because the truth is either at
+            # least this large or the published figure is the larger of two
+            # disagreeing sources and so is above the truth as well); for
+            # everything else it is a cannot-evaluate, in BOTH directions. It
+            # may not release a hold (on a lower bound the card would suspend
+            # on a number known to be too small) and it may not be read as an
+            # idle card either, because the client it cannot see is precisely
+            # the 17.7 GiB kind.
             await self._report_guard_incomplete(gpu, measurement, decision.reason, held)
             return
 
@@ -1126,7 +1144,7 @@ class Watchdog:
                 await self._log("error", f"eviction guard: failed to hold {gpu} awake: {exc}")
                 return
             state.held = True
-            coverage = "" if measurement.complete else " (on a lower-bound measurement)"
+            coverage = "" if measurement.complete else " (on a measurement that is not device-wide)"
             await self._log(
                 "warning",
                 f"eviction guard: holding {gpu} awake{coverage}; {decision.reason}",
@@ -1170,15 +1188,18 @@ class Watchdog:
     async def _report_guard_incomplete(
         self, gpu: str, measurement: VramInUseMeasurement, decision_reason: str, held: bool
     ) -> None:
-        """Report a decision an incomplete measurement was not allowed to make.
+        """Report a decision a measurement that is not device-wide was not
+        allowed to make.
 
-        A measurement whose coverage is incomplete for this device is a lower
-        bound on the VRAM actually resident, so unless it is already over the
-        engage threshold it justifies nothing: it may not drop a hold (the
-        card would be let go to sleep on a number known to be too small,
-        which is the eviction hazard itself) and it may not be read as an
-        idle card. Nothing is written and the existing hold, if any, stays
-        exactly as it was.
+        A measurement whose coverage is incomplete for this device either
+        misses clients (so the true figure is at least `bytes`) or, when the
+        device-wide confirm answered with a smaller number, is a per-client
+        sum that exceeds what is resident. Neither covers the device, so
+        unless it is already over the engage threshold it justifies nothing:
+        it may not drop a hold (on a lower bound the card would be let go to
+        sleep on a number known to be too small, which is the eviction hazard
+        itself) and it may not be read as an idle card. Nothing is written and
+        the existing hold, if any, stays exactly as it was.
 
         Rate-limited on the measurement's gap KINDS plus the hold, which are
         stable while the situation is, rather than on the rendered text,
@@ -1194,8 +1215,9 @@ class Watchdog:
         )
         await self._log(
             "warning",
-            f"eviction guard: {gpu} VRAM in use is only a lower bound ({measurement.reason}) "
-            f"and the device-wide confirm has not resolved it, so it cannot be acted on: "
+            f"eviction guard: {gpu} VRAM in use is not a device-wide figure "
+            f"({measurement.reason}) and the coverage confirm did not turn it into "
+            f"one, so it cannot be acted on: "
             f"{outcome}; the value alone would have said: {decision_reason}",
         )
 
@@ -1203,8 +1225,8 @@ class Watchdog:
         self, gpu: str, measurement: VramInUseMeasurement, state: _GuardState
     ) -> VramInUseMeasurement:
         """Obtain the device-wide `mem_info_vram_used` WHEN, AND ONLY WHEN,
-        the PM-safe scan came back incomplete for this device, at most once
-        per `GUARD_CONFIRM_INTERVAL_S`.
+        the PM-safe scan came back incomplete for this device, at most one
+        attempt per `GUARD_CONFIRM_INTERVAL_S`.
 
         Conditional, not scheduled, and not configurable. A complete scan
         returns here untouched and no device attribute is read at all, so on
@@ -1224,9 +1246,15 @@ class Watchdog:
 
         It never wakes a sleeping card: the caller only reaches here after
         `is_awake()`, and the driver re-checks and returns None on a
-        suspended card. A confirm that fails or is unsupported changes
-        nothing and does not stamp the interval it never used, so the next
-        poll may try again; the measurement stays the lower bound it was.
+        suspended card. The interval bounds ATTEMPTS, not only answers: it is
+        stamped before the read, so a confirm that fails, that is unsupported
+        or that raises cannot be retried on the next poll. That is what the
+        interval is for, since `mem_info_vram_used` is PM-referencing: a
+        driver whose attribute exists but errors would otherwise be read at
+        `DEFAULT_POLL_INTERVAL_S`, which is the 1 Hz re-arming read this guard
+        exists to prevent. Only a SUCCESSFUL confirm stamps
+        `last_confirm_ts`: a failed attempt is not a confirmation of any
+        value, changes no measurement, and is never published as one.
 
         A confirmed measurement REPLACES the PM-safe one, including when the
         PM-safe one was unknown, and says in its reason exactly which source
@@ -1236,13 +1264,34 @@ class Watchdog:
         the point: an unknown here is a ROCm/KFD client the fdinfo scan
         cannot see at all, and leaving it unknown is what would let a card
         with a 17.7 GiB model resident enter D3cold.
+
+        When the confirm answers with the same number the PM-safe scan
+        produced, or a larger one, the confirmed value is device-wide and the
+        published measurement says so (`complete=True`). When the PM-safe
+        per-client sum comes back LARGER than the device-wide figure, the
+        larger one is still what gets acted on (over-measuring costs a sleep
+        cycle, under-measuring freezes the machine), but that number is a sum
+        over clients, not a device-wide figure, so the published measurement
+        no longer claims to be one: it stays `complete=False` and keeps the
+        PM-safe scan's gap kinds. The guard then treats it as it treats every
+        other measurement that does not cover the device, usable to engage and
+        never usable to release. Withholding that release is the conservative
+        direction and it keeps the guard's single release rule intact; the
+        reason string names both figures and the disagreement.
         """
         if measurement.complete:
             return measurement
         now = self._time()
-        last = state.last_confirm_ts
-        if last is not None and (now - last) < GUARD_CONFIRM_INTERVAL_S:
+        last_attempt = state.last_confirm_attempt_ts
+        if last_attempt is not None and (now - last_attempt) < GUARD_CONFIRM_INTERVAL_S:
             return measurement
+        # Stamp the ATTEMPT, before the read, not the answer: the interval
+        # bounds how often this PM-referencing attribute may be touched at
+        # all, so it has to hold for an attempt that fails or raises exactly
+        # as it does for one that answers. `last_confirm_ts` is stamped below
+        # and only on success, so a failed attempt is still not treated as a
+        # confirmation of anything.
+        state.last_confirm_attempt_ts = now
         try:
             confirmed = await self._call_driver(self._driver.read_vram_in_use_confirm_bytes, gpu)
         except Exception:
@@ -1259,7 +1308,13 @@ class Watchdog:
             # per-client sum can exceed what is physically resident. Say so and
             # publish the larger, because over-measuring costs the card a sleep
             # cycle while under-measuring is what freezes the machine. What is
-            # NOT said is that this number is device-wide, because it is not.
+            # NOT said is that this number is device-wide, because it is not: it
+            # is a sum over clients, so the measurement stays incomplete and
+            # keeps the PM-safe scan's gap kinds. A published number that does
+            # not cover the device may engage the hold (the guard's engage rule
+            # is one-sided) and may not release it, which is the same rule every
+            # other not-device-wide measurement gets and the conservative
+            # direction for a figure the device-wide read contradicts.
             value = measurement.bytes
             detail = (
                 f"{value} bytes, the larger of two disagreeing sources: the per-client "
@@ -1268,12 +1323,16 @@ class Watchdog:
                 f"client); the larger is used because under-measurement is the direction "
                 f"that freezes the machine"
             )
-        else:
-            value = confirmed
-            detail = f"{confirmed} bytes device-wide, read from mem_info_vram_used"
+            return VramInUseMeasurement(
+                value,
+                f"{detail} because the PM-safe scan was incomplete ({measurement.reason})",
+                complete=False,
+                gaps=measurement.gaps,
+            )
         return VramInUseMeasurement(
-            value,
-            f"{detail} because the PM-safe scan was incomplete ({measurement.reason})",
+            confirmed,
+            f"{confirmed} bytes device-wide, read from mem_info_vram_used because the "
+            f"PM-safe scan was incomplete ({measurement.reason})",
             complete=True,
         )
 
