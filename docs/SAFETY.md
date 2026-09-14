@@ -13,6 +13,13 @@ drivers, the watchdog, and the GUI.
 - Fan: pwm 0–100 %; when junction temp > 60 °C the effective pwm floor is 20 %;
   a curve must have ≥ 2 points, temps strictly increasing within 0..110 °C,
   pwm non-decreasing; the last point at ≥ 90 °C must be ≥ 80 % (validated).
+  On the measured R9700 the fan table itself cannot hold a pwm of 0 (the
+  kernel refuses the write with EINVAL) and its floor is 30 %, so **true 0 RPM
+  is firmware-owned**: the daemon's fan controller commits the configured
+  curve at/above `FAN_ENGAGE_C` (35 °C) and releases the table back to the
+  firmware at or below (`FAN_ENGAGE_C` − `FAN_HYSTERESIS_C`), which is where
+  the fan reaches 0 RPM. A curve containing a 0 is refused with a message
+  naming that constraint, never silently floored.
 - Thermal emergency: junction ≥ **95 °C** (or edge ≥ 90 °C when junction is
   unavailable) → watchdog forces fan mode `auto` (firmware), voltage offset 0,
   power cap to driver default, emits `watchdog thermal_emergency`, and holds
