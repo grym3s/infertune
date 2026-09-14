@@ -1521,7 +1521,36 @@ def test_validate_config_defaults_when_absent():
     config = validate_daemon_config({})
     assert config.evict_guard is True
     assert config.evict_guard_margin == safety.EVICT_GUARD_MARGIN_DEFAULT
+    # the fan engage gate defaults to the owner's numbers: 35 C, 3 C band
+    assert config.fan_engage_c == 35.0 == safety.FAN_ENGAGE_C
+    assert config.fan_hysteresis_c == 3.0 == safety.FAN_HYSTERESIS_C
     assert config.problems == ()
+
+
+def test_validate_config_reads_the_fan_engage_keys():
+    config = validate_daemon_config({"FAN_ENGAGE_C": "46", "FAN_HYSTERESIS_C": "4.5"})
+    assert config.fan_engage_c == 46.0
+    assert config.fan_hysteresis_c == 4.5
+    assert config.problems == ()
+    # 0 is meaningful: it disables the gate (the curve is always committed)
+    assert validate_daemon_config({"FAN_ENGAGE_C": "0"}).fan_engage_c == 0.0
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        {"FAN_ENGAGE_C": "hot"},
+        {"FAN_ENGAGE_C": "96"},
+        {"FAN_ENGAGE_C": "-1"},
+        {"FAN_HYSTERESIS_C": "wide"},
+        {"FAN_HYSTERESIS_C": "26"},
+    ],
+)
+def test_validate_config_falls_back_on_bad_fan_engage_values(raw):
+    config = validate_daemon_config(raw)
+    assert config.problems
+    assert config.fan_engage_c == safety.FAN_ENGAGE_C
+    assert config.fan_hysteresis_c == safety.FAN_HYSTERESIS_C
 
 
 def test_validate_config_reads_both_keys():

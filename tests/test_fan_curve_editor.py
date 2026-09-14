@@ -306,8 +306,14 @@ def test_keyboard_nudge_moves_selected_node(qtbot, connected_bridge, daemon_thre
 
 
 # ---------------------------------------------------------------------------
-# The 0 pwm ruling: 0 is a real value, and the read-back is what speaks
+# The 0 pwm ruling, the card's floor, and the firmware-owned region
 # ---------------------------------------------------------------------------
+# A 0 in a curve is still a real value here and is never silently raised, but
+# measured 2026-09-14 the card's OD fan table cannot hold one (the kernel
+# refuses a 0 point with EINVAL, the table's floor is 30 %). So the editor
+# keeps a user's 0 as data, refuses to fake the region with a 0 table point,
+# states the region as firmware-owned, and surfaces the daemon's specific
+# refusal message when such a curve is applied.
 
 
 def _sample(gpu: str, *, rpm: float | None, pwm: float | None, junction: float = 42.0):
@@ -327,22 +333,33 @@ def _sample(gpu: str, *, rpm: float | None, pwm: float | None, junction: float =
     )
 
 
-def test_default_curve_runs_the_fan_to_zero_at_or_below_35c(
+def test_default_curve_is_committable_and_opens_at_the_engage_temperature(
     qtbot, connected_bridge, daemon_thread
 ):
-    """The shipped default holds a real 0 from 35 C down: its first point is
-    [35, 0] (the owner's rule), not a nonzero idle speed, and the daemon reads
-    that 0 back unchanged after Apply."""
-    assert DEFAULT_CURVE[0] == [35.0, 0.0]
-    # the whole default curve satisfies the project's own rules, 0 included
-    assert safety.validate_fan_curve([list(p) for p in DEFAULT_CURVE]) == [
+    """The shipped default is one the card can take: no 0 point, nothing below
+    the table's 30 % floor, its first point on the engage threshold (35 C), and
+    the daemon reads it back unchanged after Apply.
+
+    The fan-to-0-below-35-C outcome is the firmware's, not this curve's: the
+    daemon leaves the table with the firmware below the threshold, which is
+    what reaches true 0 RPM on this card. The default does not fake that with
+    a 0 point the hardware would refuse (EINVAL).
+    """
+    from shared import safety as _safety
+
+    assert DEFAULT_CURVE[0] == [35.0, 30.0]
+    assert not [point for point in DEFAULT_CURVE if point[1] == 0.0]
+    assert all(point[1] >= _safety.FAN_CURVE_TABLE_PWM_MIN_PCT for point in DEFAULT_CURVE)
+    assert len(DEFAULT_CURVE) == 5, "the table has five anchors"
+    # the whole default curve satisfies the project's own rules
+    assert _safety.validate_fan_curve([list(p) for p in DEFAULT_CURVE]) == [
         list(p) for p in DEFAULT_CURVE
     ]
 
     gpu = daemon_thread.gpu_ids[0]
     editor = FanCurveEditor(connected_bridge, gpu)
     qtbot.addWidget(editor)
-    assert editor.points[0] == [35.0, 0.0]
+    assert editor.points[0] == [35.0, 30.0]
     assert editor.is_valid
 
     expected = editor.points
@@ -353,7 +370,63 @@ def test_default_curve_runs_the_fan_to_zero_at_or_below_35c(
     assert state.fan.mode == "curve"
     got = [list(p) for p in state.fan.curve]
     assert got == expected
-    assert got[0] == [35.0, 0.0]
+    assert got[0] == [35.0, 30.0]
+
+
+def test_the_page_states_the_below_35c_region_as_firmware_owned(
+    qtbot, connected_bridge, daemon_thread
+):
+    """The no-spin region is expressed as firmware's, not as a fake 0 point:
+    the note under the curve names the firmware, the 0 RPM it reaches at idle,
+    and the threshold, and the chart carries the threshold as a boundary."""
+    gpu = daemon_thread.gpu_ids[0]
+    editor = FanCurveEditor(connected_bridge, gpu)
+    qtbot.addWidget(editor)
+
+    note = editor.firmware_note.text().lower()
+    assert "firmware" in note
+    assert "0 rpm" in note
+    assert "35" in note
+    # it explains why the region is not a curve value at all
+    assert "0 point" in note or "cannot hold" in note
+
+    assert editor._firmware_line.value() == 35.0
+    # and the curve itself holds no fabricated 0 for that region
+    assert not [p for p in editor.points if p[1] == 0.0]
+
+
+def test_a_refused_curve_surfaces_the_daemons_specific_message(
+    qtbot, connected_bridge, daemon_thread
+):
+    """When the daemon refuses a 0-containing curve, the page shows the
+    daemon's specific message (the table cannot take pwm 0; the region is
+    firmware-owned) instead of a bare '[DriverError] failed writing ...
+    [Errno 22]' - the owner's 'apply failed 1004'."""
+    gpu = daemon_thread.gpu_ids[0]
+    editor = FanCurveEditor(connected_bridge, gpu)
+    qtbot.addWidget(editor)
+
+    specific = (
+        "the fan table on this card cannot accept pwm 0: the kernel refuses a 0 "
+        "fan-curve point with EINVAL (measured on this card) and the table's own "
+        "floor is 30 % (FAN_CURVE(fan speed)). The <= 35 C no-spin region is "
+        "firmware-owned: the daemon releases the table to the firmware there, "
+        "which is how the fan reaches 0 RPM. Remove the 0 point; the curve was "
+        "not written and nothing changed"
+    )
+    editor._on_apply_error(specific)
+
+    assert specific in editor.acknowledgement_text()
+    assert "pwm 0" in editor.acknowledgement_text()
+    assert "firmware-owned" in editor.acknowledgement_text()
+    assert "Errno 22" not in editor.acknowledgement_text()
+    assert "failed to load" not in editor.status_label.text()
+    assert "pwm 0" in editor.status_label.text()
+    # the refusal is rendered as the failed state, and the user's values were
+    # not altered by it
+    assert editor.verification.state.value == "failed"
+    assert editor.points == [list(p) for p in DEFAULT_CURVE]
+
 
 
 def test_drag_to_the_bottom_keeps_a_zero_and_the_daemon_reads_it_back(

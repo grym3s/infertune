@@ -30,10 +30,13 @@ from shared.protocol import (
     WATCHDOG_EVENT_RECOVERED,
     WATCHDOG_EVENT_THERMAL_EMERGENCY,
     WATCHDOG_EVENT_WOKE,
+    ClockSample,
     FanState,
     GpuState,
     JsonRpcError,
     RuntimePmState,
+    TelemetrySample,
+    TempSample,
 )
 from tests.fake_sysfs import DISCRETE_PCI_ID, build_fake_sysfs
 
@@ -643,3 +646,345 @@ async def test_wake_reapply_writes_commits_and_confirms_the_offset_in_order(tmp_
     assert driver.get_state(gpu).voltage_offset_mv == -80
     assert _woke(notifier)[-1]["reapplied"] is True
 
+
+
+# ---------------------------------------------------------------------------
+# Fan engage / release: the fan reaches 0 RPM below the owner's 35 C
+# Fan engage / release: the gate honours the daemon config
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_fan_engage_uses_the_configured_thresholds(tmp_path):
+    """The gate's numbers come from the daemon config (the Watchdog falls back
+    to it when no explicit overrides are passed): a 46 C gate with a 3 C band
+    releases at 43 C, holds below 46 C, and commits at 46 C itself.
+
+    Crash recovery re-applies the recorded curve at daemon start, so the
+    assertions below are about what the gate does after that settle.
+    """
+    clock = _FakeClock()
+    driver = MockDriver(num_gpus=1, now_fn=clock, seed=5)
+    gpu = driver.list_gpus()[0].id
+    driver.set_test_load_override(gpu, 60.0)
+    state = DaemonState(str(tmp_path / "state"))
+    applied = driver.set_fan_curve(gpu, [[46.0, 30.0], [95.0, 90.0]])
+    state.record_applied(applied)
+
+    watchdog = Watchdog(
+        driver,
+        state,
+        _Notifier(),
+        [gpu],
+        poll_interval_s=0.01,
+        time_fn=clock,
+        telemetry_source=_AlwaysSubscribedTelemetrySource(driver),
+        guard_config=DaemonConfig(fan_engage_c=46.0, fan_hysteresis_c=3.0),
+    )
+    assert watchdog._fan_engage_c == 46.0
+    assert watchdog._fan_hysteresis_c == 3.0
+    commits = _count_calls(driver, "set_fan_curve")
+    releases = _count_calls(driver, "set_fan_mode")
+
+    driver._model(gpu).junction_c = 43.0  # release threshold for a 46/3 gate
+    await watchdog.start()
+    try:
+        await asyncio.sleep(0.05)
+        # the state on file was loaded, not written this run, so the first
+        # awake poll asserts the gate: at 43 C it releases the table to the
+        # firmware (a cooler card would reach 0 RPM) - the last call is the
+        # release
+        assert releases and releases[-1][0][1] == "auto"
+        released_at = len(releases)
+        assert driver.get_state(gpu).fan.mode == "auto"
+
+        driver._model(gpu).junction_c = 45.9  # still below the 46 C gate
+        await asyncio.sleep(0.05)
+        assert len(releases) == released_at, "released-and-cool must not re-release"
+        assert driver.get_state(gpu).fan.mode == "auto"
+
+        driver._model(gpu).junction_c = 46.0  # the gate itself engages
+        await asyncio.sleep(0.05)
+        assert driver.get_state(gpu).fan.mode == "curve"
+        assert commits[-1][0][1] == [[46.0, 30.0], [95.0, 90.0]]
+    finally:
+        await watchdog.stop()
+
+
+# ---------------------------------------------------------------------------
+# Fan engage / release: the fan reaches 0 RPM below the owner's 35 C
+# ---------------------------------------------------------------------------
+# Measured 2026-09-14 on the R9700: the OD fan table's floor is 30 % and the
+# kernel refuses a curve containing pwm=0 with EINVAL, so a committed table can
+# never stop the fan. True 0 RPM is the firmware's automatic mode, and the
+# daemon reaches it by leaving the table with the firmware below FAN_ENGAGE_C
+# (35 C, the owner's number) and committing the configured curve at or above
+# it, releasing again at or below (35 - 3 C). While released and cool the
+# controller writes nothing at all.
+
+FAN_CURVE = [[35.0, 30.0], [60.0, 55.0], [90.0, 85.0]]
+
+
+def _fan_env(tmp_path, *, fan_engage_c=None, fan_hysteresis_c=None, curve=None):
+    """Mock-driver environment for the fan engage controller: the card is held
+    awake, a curve is applied and recorded as the last known state (an apply
+    the controller did not make, which is exactly the case it must handle), the
+    clock is fake, and the eviction guard is off so only the fan paths run."""
+    clock = _FakeClock()
+    driver = MockDriver(num_gpus=1, now_fn=clock, seed=11)
+    gpu = driver.list_gpus()[0].id
+    driver.set_test_load_override(gpu, 60.0)  # stay active
+    state = DaemonState(str(tmp_path / "state"))
+    applied = driver.set_fan_curve(gpu, curve or FAN_CURVE)
+    state.record_applied(applied)
+
+    notifier = _Notifier()
+    watchdog = Watchdog(
+        driver,
+        state,
+        notifier,
+        [gpu],
+        poll_interval_s=0.01,
+        time_fn=clock,
+        telemetry_source=_AlwaysSubscribedTelemetrySource(driver),
+        guard_config=DaemonConfig(evict_guard=False),
+        fan_engage_c=fan_engage_c,
+        fan_hysteresis_c=fan_hysteresis_c,
+    )
+    return driver, gpu, state, notifier, watchdog, clock
+
+
+def test_fan_engage_defaults_to_the_owners_35c_and_the_sibling_hysteresis(tmp_path):
+    driver, gpu, state, notifier, watchdog, clock = _fan_env(tmp_path)
+    assert safety.FAN_ENGAGE_C == 35.0
+    assert safety.FAN_HYSTERESIS_C == 3.0
+    assert watchdog._fan_engage_c == 35.0
+    assert watchdog._fan_hysteresis_c == 3.0
+    # an explicit override is honoured (the config file's knob)
+    driver2, gpu2, state2, notifier2, watchdog2, clock2 = _fan_env(
+        tmp_path, fan_engage_c=46.0, fan_hysteresis_c=4.0
+    )
+    assert watchdog2._fan_engage_c == 46.0
+    assert watchdog2._fan_hysteresis_c == 4.0
+
+
+@pytest.mark.asyncio
+async def test_fan_engage_releases_below_the_threshold_and_never_rewrites(tmp_path):
+    driver, gpu, state, notifier, watchdog, clock = _fan_env(tmp_path)
+    releases = _count_calls(driver, "set_fan_mode")
+    commits = _count_calls(driver, "set_fan_curve")
+
+    driver._model(gpu).junction_c = 30.0  # cool: the firmware owns the fan
+    await watchdog._check_gpu(gpu)
+
+    # the apply committed the table; the very first cool poll releases it
+    assert len(releases) == 1
+    assert releases[0][0][1] == "auto"
+    assert driver.get_state(gpu).fan.mode == "auto"
+    assert commits == [], "a cool card must not have its curve committed"
+
+    # released and cool: no re-writes at all, however many polls go by
+    for _ in range(4):
+        await watchdog._check_gpu(gpu)
+    assert len(releases) == 1, "released-and-cool must not re-issue the release"
+    assert commits == []
+
+
+@pytest.mark.asyncio
+async def test_fan_engage_commits_at_the_threshold_and_holds(tmp_path):
+    driver, gpu, state, notifier, watchdog, clock = _fan_env(tmp_path)
+    releases = _count_calls(driver, "set_fan_mode")
+    commits = _count_calls(driver, "set_fan_curve")
+
+    driver._model(gpu).junction_c = 30.0
+    await watchdog._check_gpu(gpu)  # released
+    assert len(releases) == 1
+
+    driver._model(gpu).junction_c = 35.0  # the threshold itself engages
+    await watchdog._check_gpu(gpu)
+    assert len(commits) == 1
+    assert commits[0][0][1] == [list(p) for p in FAN_CURVE]
+    assert driver.get_state(gpu).fan.mode == "curve"
+
+    # engaged and warm: no churn, and no further release
+    for _ in range(4):
+        await watchdog._check_gpu(gpu)
+    assert len(commits) == 1
+    assert len(releases) == 1
+
+    # a hot card keeps the curve committed
+    driver._model(gpu).junction_c = 70.0
+    await watchdog._check_gpu(gpu)
+    assert len(commits) == 1
+    assert driver.get_state(gpu).fan.mode == "curve"
+
+
+@pytest.mark.asyncio
+async def test_fan_engage_release_at_the_hysteresis_boundary(tmp_path):
+    driver, gpu, state, notifier, watchdog, clock = _fan_env(tmp_path)
+    releases = _count_calls(driver, "set_fan_mode")
+    commits = _count_calls(driver, "set_fan_curve")
+
+    driver._model(gpu).junction_c = 30.0
+    await watchdog._check_gpu(gpu)  # release the table the apply committed
+    assert len(releases) == 1
+
+    driver._model(gpu).junction_c = 40.0
+    await watchdog._check_gpu(gpu)
+    assert len(commits) == 1
+
+    # inside the band (32 .. 35): the curve stays committed, no churn
+    for temp in (35.0, 34.0, 33.0, 32.1):
+        driver._model(gpu).junction_c = temp
+        await watchdog._check_gpu(gpu)
+    assert len(releases) == 1
+    assert len(commits) == 1
+    assert driver.get_state(gpu).fan.mode == "curve"
+
+    # at the boundary itself (<= engage - hysteresis) the table is released
+    driver._model(gpu).junction_c = 32.0
+    await watchdog._check_gpu(gpu)
+    assert len(releases) == 2
+    assert driver.get_state(gpu).fan.mode == "auto"
+
+    # ... and re-engages when it crosses the threshold again
+    driver._model(gpu).junction_c = 36.0
+    await watchdog._check_gpu(gpu)
+    assert len(commits) == 2
+    assert driver.get_state(gpu).fan.mode == "curve"
+
+
+@pytest.mark.asyncio
+async def test_fan_engage_resyncs_after_an_apply_it_did_not_make(tmp_path):
+    """The controller mirrors applies made elsewhere (the GUI's Apply, a
+    profile): a curve apply commits the table immediately, so the controller
+    must release it on the next cool poll - which is how the owner's fan gets
+    back to 0 after applying a curve at idle."""
+    driver, gpu, state, notifier, watchdog, clock = _fan_env(tmp_path)
+    releases = _count_calls(driver, "set_fan_mode")
+    commits = _count_calls(driver, "set_fan_curve")
+
+    driver._model(gpu).junction_c = 30.0
+    await watchdog._check_gpu(gpu)  # the apply's table is released
+    assert len(releases) == 1
+
+    # another apply happens (same values even: the revision moved, not the data)
+    applied = driver.set_fan_curve(gpu, FAN_CURVE)
+    state.record_applied(applied)
+    await watchdog._check_gpu(gpu)
+    assert len(releases) == 2, "a fresh apply must be released again while cool"
+    assert driver.get_state(gpu).fan.mode == "auto"
+
+    # a recorded fan mode that is not a curve leaves the firmware in control
+    commits_before = len(commits)
+    state.record_applied(driver.set_fan_mode(gpu, "auto"))
+    before = len(releases)
+    await watchdog._check_gpu(gpu)
+    assert len(releases) == before, "an auto-mode record needs no release"
+    assert len(commits) == commits_before, "and no commit"
+
+
+@pytest.mark.asyncio
+async def test_fan_engage_no_curve_configured_writes_nothing(tmp_path):
+    clock = _FakeClock()
+    driver = MockDriver(num_gpus=1, now_fn=clock, seed=5)
+    gpu = driver.list_gpus()[0].id
+    driver.set_test_load_override(gpu, 60.0)
+    state = DaemonState(str(tmp_path / "state"))
+    state.record_applied(driver.get_state(gpu))  # mode auto, no curve
+
+    notifier = _Notifier()
+    watchdog = Watchdog(
+        driver,
+        state,
+        notifier,
+        [gpu],
+        poll_interval_s=0.01,
+        time_fn=clock,
+        telemetry_source=_AlwaysSubscribedTelemetrySource(driver),
+        guard_config=DaemonConfig(evict_guard=False),
+    )
+    releases = _count_calls(driver, "set_fan_mode")
+    commits = _count_calls(driver, "set_fan_curve")
+
+    for temp in (30.0, 36.0, 70.0):
+        driver._model(gpu).junction_c = temp
+        await watchdog._check_gpu(gpu)
+    assert releases == []
+    assert commits == []
+
+
+@pytest.mark.asyncio
+async def test_fan_engage_never_touches_an_asleep_card(tmp_path):
+    """The controller runs on the telemetry the thermal check already has and
+    must never wake a sleeping card to gate its fan."""
+    driver, gpu, state, notifier, watchdog, clock = _fan_env(tmp_path)
+    releases = _count_calls(driver, "set_fan_mode")
+    commits = _count_calls(driver, "set_fan_curve")
+
+    driver.set_test_load_override(gpu, 0.0)  # idle: the card may stay down
+    driver._model(gpu).junction_c = 30.0
+    driver._model(gpu).awake = False
+    for _ in range(3):
+        await watchdog._check_gpu(gpu)
+    assert releases == []
+    assert commits == []
+
+    driver.set_test_load_override(gpu, 60.0)
+    driver._model(gpu).awake = True
+    await watchdog._check_gpu(gpu)
+    assert len(releases) == 1
+
+
+@pytest.mark.asyncio
+async def test_fan_engage_emergency_leaves_the_fan_on_firmware(tmp_path):
+    """A thermal emergency hands the fan to auto; the engage controller must
+    not believe (or make) the curve committed afterwards."""
+    driver, gpu, state, notifier, watchdog, clock = _fan_env(tmp_path)
+    commits = _count_calls(driver, "set_fan_curve")
+
+    driver._model(gpu).junction_c = 40.0
+    await watchdog._check_gpu(gpu)
+    assert len(commits) == 1
+
+    driver._model(gpu).junction_c = 96.0
+    await watchdog._check_gpu(gpu)
+    assert watchdog.is_locked(gpu)
+    assert driver.get_state(gpu).fan.mode == "auto"
+    assert watchdog._fan_engage[gpu].committed is False
+
+    # still locked: the controller stays out of the way
+    await watchdog._check_gpu(gpu)
+    assert len(commits) == 1
+
+
+@pytest.mark.asyncio
+async def test_fan_engage_runs_in_the_polling_loop(tmp_path):
+    """The loop, not just the method: a curve applied while cool is released by
+    the running watchdog, which is the owner's 'fan to 0 below 35 C' outcome."""
+    driver, gpu, state, notifier, watchdog, clock = _fan_env(tmp_path)
+    driver._model(gpu).junction_c = 30.0
+
+    await watchdog.start()
+    try:
+        for _ in range(30):
+            await asyncio.sleep(0.01)
+            if driver.get_state(gpu).fan.mode == "auto":
+                break
+        assert driver.get_state(gpu).fan.mode == "auto"
+
+        driver._model(gpu).junction_c = 45.0
+        for _ in range(30):
+            await asyncio.sleep(0.01)
+            if driver.get_state(gpu).fan.mode == "curve":
+                break
+        assert driver.get_state(gpu).fan.mode == "curve"
+
+        driver._model(gpu).junction_c = 30.0
+        for _ in range(30):
+            await asyncio.sleep(0.01)
+            if driver.get_state(gpu).fan.mode == "auto":
+                break
+        assert driver.get_state(gpu).fan.mode == "auto"
+    finally:
+        await watchdog.stop()

@@ -95,6 +95,12 @@ class DaemonState:
         self._applied: dict[str, GpuState] = {}
         self._auto_switch: list[AutoSwitchRule] = []
         self._reapply_history: list[dict] = []
+        #: How many times each GPU's last-applied state has been recorded in
+        #: this process. Lets a reader (the watchdog's fan controller) tell a
+        #: fresh apply from the state it already acted on: an apply wrote the
+        #: hardware, so the controller's picture of the fan table is stale the
+        #: moment the revision moves. In-process only; a restart starts at 0.
+        self._applied_revisions: dict[str, int] = {}
         self._load()
 
     def _load(self) -> None:
@@ -136,10 +142,23 @@ class DaemonState:
         """Record `state` as the last-applied state for its `gpu` identity
         and persist immediately."""
         self._applied[state.gpu] = state
+        self._applied_revisions[state.gpu] = self._applied_revisions.get(state.gpu, 0) + 1
         self._save()
 
     def last_applied(self, gpu: str) -> GpuState | None:
         return self._applied.get(gpu)
+
+    def applied_revision(self, gpu: str) -> int:
+        """How many times `gpu`'s last-applied state has been recorded in
+        this process, or 0 when it never has.
+
+        A reader that mirrors the daemon's hardware writes (the watchdog's fan
+        engage controller) keys on this: a revision it has not processed yet
+        means a write happened since it last looked, so its picture of the
+        fan table is stale. A revision loaded from disk does not count, which
+        is correct: nothing was written this run for it yet.
+        """
+        return self._applied_revisions.get(gpu, 0)
 
     def all_applied(self) -> dict[str, GpuState]:
         return dict(self._applied)

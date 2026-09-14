@@ -223,11 +223,15 @@ def test_the_junction_floor_is_a_manual_pwm_rule_and_never_a_curve_rule():
 
 
 def test_a_zero_at_35c_survives_validation_and_clamp():
-    """The owner's rule: the fan runs to 0 at or below 35 C.
+    """The ruling holds where it can: a curve point of 0 is valid *data*.
 
-    A curve point of 0 at 35 C (and anywhere below it) is accepted by the
-    curve validator and comes back as 0, never raised to a floor; and the
-    manual-pwm floor that starts above 60 C does not touch it either.
+    A 0 at 35 C (and anywhere below it) is accepted by the curve validator and
+    comes back as 0, never raised to a floor, and the manual-pwm floor that
+    starts above 60 C does not touch it either. What the measured hardware
+    does with it is a different layer: the OD fan table refuses a 0 point
+    (EINVAL), so the daemon refuses the curve with a message that says so
+    rather than silently changing the value - see the engage policy below and
+    `LinuxSysfsDriver._od_curve_refusal_message`.
     """
     curve = [[35.0, 0.0], [50.0, 20.0], [65.0, 50.0], [80.0, 70.0], [90.0, 85.0]]
     out = safety.validate_fan_curve(curve)
@@ -243,6 +247,157 @@ def test_a_zero_at_35c_survives_validation_and_clamp():
     assert safety.validate_fan_pwm_pct(0, junction_temp_c=35) == 0
     assert safety.clamp_fan_pwm_pct(0, junction_temp_c=35) == 0
     assert safety.clamp_fan_pwm_pct(-10, junction_temp_c=35) == 0
+
+
+# ---------------------------------------------------------------------------
+# Fan engage / release policy (firmware-owned 0 RPM)
+# ---------------------------------------------------------------------------
+
+
+def test_engage_constants_are_the_owners_numbers():
+    assert safety.FAN_ENGAGE_C == 35.0
+    assert safety.FAN_HYSTERESIS_C == 3.0
+    assert safety.FAN_ENGAGE_C_MAX == 95.0
+    # 0 is meaningful (it disables the gate) and past FAN_ENGAGE_C_MAX the
+    # controller would only ever engage inside the thermal emergency band
+    assert safety.validate_fan_engage_c(0) == 0.0
+    assert safety.validate_fan_engage_c(46) == 46.0
+    assert safety.validate_fan_engage_c(95.0) == 95.0
+    with pytest.raises(JsonRpcError):
+        safety.validate_fan_engage_c(-1)
+    with pytest.raises(JsonRpcError):
+        safety.validate_fan_engage_c(95.1)
+    with pytest.raises(JsonRpcError):
+        safety.validate_fan_engage_c("hot")
+    with pytest.raises(JsonRpcError):
+        safety.validate_fan_engage_c(True)
+
+
+def test_hysteresis_validation_bounds():
+    assert safety.validate_fan_hysteresis_c(0) == 0.0
+    assert safety.validate_fan_hysteresis_c(3) == 3.0
+    assert safety.validate_fan_hysteresis_c(25) == 25.0
+    with pytest.raises(JsonRpcError):
+        safety.validate_fan_hysteresis_c(-0.1)
+    with pytest.raises(JsonRpcError):
+        safety.validate_fan_hysteresis_c(25.1)
+    with pytest.raises(JsonRpcError):
+        safety.validate_fan_hysteresis_c("wide")
+
+
+def test_engage_cool_card_holds_on_firmware():
+    """Below the threshold and not engaged: no write, firmware keeps the fan -
+    that is how it reaches 0 RPM."""
+    d = safety.evaluate_fan_engage(junction_c=30.0, curve_configured=True, currently_engaged=False)
+    assert d.action == "hold"
+    assert d.engaged is False
+    assert "firmware" in d.reason
+
+
+def test_engage_crossing_the_threshold_commits():
+    d = safety.evaluate_fan_engage(junction_c=35.0, curve_configured=True, currently_engaged=False)
+    assert d.action == "commit"
+    assert d.engaged is True
+    assert "35" in d.reason
+    # above it, same commit
+    assert safety.evaluate_fan_engage(
+        junction_c=60.0, curve_configured=True, currently_engaged=False
+    ).action == "commit"
+
+
+def test_engage_release_at_or_below_engage_minus_hysteresis():
+    """<= engage - hysteresis releases, so the firmware's 0 RPM idle resumes."""
+    d = safety.evaluate_fan_engage(junction_c=32.0, curve_configured=True, currently_engaged=True)
+    assert d.action == "release"
+    assert d.engaged is False
+    assert "0 RPM" in d.reason
+    # a hair under the release threshold releases too
+    assert safety.evaluate_fan_engage(
+        junction_c=31.9, curve_configured=True, currently_engaged=True
+    ).action == "release"
+
+
+def test_engage_hysteresis_band_holds_the_committed_curve():
+    """Inside (engage - hysteresis, engage) the curve stays committed: no
+    churn, no release, no re-write."""
+    d = safety.evaluate_fan_engage(junction_c=33.5, curve_configured=True, currently_engaged=True)
+    assert d.action == "hold"
+    assert d.engaged is True
+    assert "band" in d.reason
+
+
+def test_engage_never_releases_while_cool_but_unengaged():
+    """A cool, unengaged card holds silently: released-and-cool must not
+    re-write the table every poll (or release a table it never took over)."""
+    for temp in (0.0, 20.0, 32.0, 34.9):
+        d = safety.evaluate_fan_engage(
+            junction_c=temp, curve_configured=True, currently_engaged=False
+        )
+        assert d.action == "hold"
+        assert d.engaged is False
+
+
+def test_engage_zero_threshold_disables_the_gate():
+    d = safety.evaluate_fan_engage(
+        junction_c=20.0, curve_configured=True, currently_engaged=False, engage_c=0.0
+    )
+    assert d.action == "commit"
+    assert d.engaged is True
+    # already engaged: nothing to do, and still engaged
+    d = safety.evaluate_fan_engage(
+        junction_c=20.0, curve_configured=True, currently_engaged=True, engage_c=0.0
+    )
+    assert d.action == "hold"
+    assert d.engaged is True
+
+
+def test_engage_no_curve_is_a_hold_on_firmware():
+    for engaged in (False, True):
+        d = safety.evaluate_fan_engage(
+            junction_c=30.0, curve_configured=False, currently_engaged=engaged
+        )
+        assert d.action == "hold"
+        assert d.engaged is False
+
+
+def test_engage_missing_temperature_holds_the_current_state():
+    """Never release a committed curve on a reading that does not exist."""
+    d = safety.evaluate_fan_engage(junction_c=None, curve_configured=True, currently_engaged=True)
+    assert d.action == "hold"
+    assert d.engaged is True
+    d = safety.evaluate_fan_engage(junction_c=None, curve_configured=True, currently_engaged=False)
+    assert d.action == "hold"
+    assert d.engaged is False
+
+
+def test_engage_custom_threshold_and_hysteresis_are_used():
+    # a 46 C gate with a 3 C band: releases at or below 43, engages at 46
+    assert safety.evaluate_fan_engage(
+        junction_c=43.0, curve_configured=True, currently_engaged=True, engage_c=46.0, hysteresis_c=3.0
+    ).action == "release"
+    assert safety.evaluate_fan_engage(
+        junction_c=43.1, curve_configured=True, currently_engaged=True, engage_c=46.0, hysteresis_c=3.0
+    ).action == "hold"
+    assert safety.evaluate_fan_engage(
+        junction_c=46.0, curve_configured=True, currently_engaged=False, engage_c=46.0, hysteresis_c=3.0
+    ).action == "commit"
+
+
+def test_negative_hysteresis_cannot_make_the_release_unreachable():
+    """A negative band is clamped to 0 rather than making the release
+    condition impossible: the safe direction is to keep releasing."""
+    d = safety.evaluate_fan_engage(
+        junction_c=20.0, curve_configured=True, currently_engaged=True, hysteresis_c=-5.0
+    )
+    assert d.action == "release"
+
+
+def test_od_table_floor_is_recorded_as_measured():
+    """Measured 2026-09-14: the OD fan table's FAN_CURVE(fan speed) floor is
+    30 %, and the kernel refuses a 0 point (EINVAL). The constant names the
+    table's floor; FAN_PWM_MIN_PCT (the curve data floor) stays 0."""
+    assert safety.FAN_CURVE_TABLE_PWM_MIN_PCT == 30
+    assert safety.FAN_PWM_MIN_PCT == 0
 
 
 def test_validate_fan_curve_temp_bounds():

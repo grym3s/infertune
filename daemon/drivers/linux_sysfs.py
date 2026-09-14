@@ -103,15 +103,21 @@ Unsupported on a card that only has
 this interface (curve and auto still work) -- manual pwm requires a
 `pwm1_enable` sibling.
 
-A curve point's pwm of 0 is passed through to the write untouched (see
-`_resample_curve_for_od`): a 0 stops the fan on this hardware, so it is a
-deliberate command and not a value to be raised. The committed curve is read
-back from the file afterwards, so what the firmware did with it is reported
-rather than assumed.
+A curve point's pwm of 0 cannot be committed to this interface: measured
+2026-09-14 on the R9700, the kernel rejects a fan-curve write containing
+pwm=0 with EINVAL (in any slot), and the table's own report starts at 30 %.
+`_resample_curve_for_od` still never raises a 0 to the table's floor (a 0 is a
+deliberate value, not an out-of-range one), and `_set_fan_curve_od` refuses
+such a curve up front with a message that names the constraint and the real
+route to 0 RPM (the firmware owns the region below the engage threshold)
+instead of writing it and surfacing a bare EINVAL/DriverError. The committed
+curve is read back from the file afterwards, so what the firmware did with it
+is reported rather than assumed.
 """
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import pathlib
@@ -1794,6 +1800,14 @@ class LinuxSysfsDriver(BaseDriver):
     def _set_fan_curve_od(self, gpu: str, handle: _GpuHandle, curve: list[list[float]]) -> GpuState:
         assert handle.fan_curve_path is not None
         resampled = self._resample_curve_for_od(handle, curve)
+        # A literal 0 table point is refused with a specific, explanatory
+        # message rather than silently raised to the table's floor or written
+        # and bounced back as a raw EINVAL/DriverError. Measured 2026-09-14:
+        # the kernel rejects a fan-curve write containing pwm=0 with EINVAL,
+        # and the card's own FAN_CURVE(fan speed) range starts at 30 %.
+        refusal = self._od_curve_refusal_message(handle, resampled)
+        if refusal is not None:
+            raise JsonRpcError(ERROR_UNSUPPORTED, refusal)
         snapshot = self._fan_curves.get(handle.pci_id)
         try:
             self._write_fan_curve_od(handle, resampled)
@@ -1807,10 +1821,94 @@ class LinuxSysfsDriver(BaseDriver):
             else:
                 self._fan_curves.pop(handle.pci_id, None)
             self._fan_firmware_fallback(handle)
+            mapped = self._map_od_fan_curve_kernel_refusal(handle, resampled, exc)
+            if mapped is not None:
+                raise mapped from exc
             if isinstance(exc, JsonRpcError):
                 raise
             raise JsonRpcError(ERROR_DRIVER_ERROR, f"failed to apply fan curve for {gpu}: {exc}") from exc
         return self.get_state(gpu)
+
+    @staticmethod
+    def _od_curve_refusal_message(handle: _GpuHandle, points: list[list[float]]) -> str | None:
+        """Why this card's fan table cannot take `points`, or None if it can.
+
+        Only one thing is refused here, because only one thing is known: a
+        literal pwm 0. Measured 2026-09-14 on the R9700, a fan-curve write
+        containing pwm=0 is rejected by the kernel with EINVAL, in any slot;
+        the table's own floor is `FAN_CURVE(fan speed)` 30 %. The value is
+        never silently raised, because a user's 0 is a deliberate request and
+        turning it into 30 % would be a different one. The 0-RPM region is
+        firmware-owned instead: below the engage threshold the daemon leaves
+        the table with the firmware, which is how the fan actually stops.
+        """
+        if not any(pwm == 0.0 for _temp, pwm in points):
+            return None
+        floor = (
+            float(handle.fan_curve_pwm_range[0])
+            if handle.fan_curve_pwm_range
+            else float(safety.FAN_CURVE_TABLE_PWM_MIN_PCT)
+        )
+        return (
+            f"the fan table on this card cannot accept pwm 0: the kernel refuses a 0 "
+            f"fan-curve point with EINVAL (measured on this card) and the table's own "
+            f"floor is {floor:g} % (FAN_CURVE(fan speed)). The "
+            f"<= {safety.FAN_ENGAGE_C:g} C no-spin region is firmware-owned: the daemon "
+            f"releases the table to the firmware there, which is how the fan reaches "
+            f"0 RPM. Remove the 0 point; the curve was not written and nothing changed"
+        )
+
+    def _map_od_fan_curve_kernel_refusal(
+        self, handle: _GpuHandle, points: list[list[float]], exc: BaseException
+    ) -> JsonRpcError | None:
+        """Translate a kernel refusal of an OD fan-curve write into its cause.
+
+        Measured 2026-09-14 on the R9700: EINVAL means a submitted point held
+        pwm 0 (see `_od_curve_refusal_message`, which pre-empts the common
+        case), and EIO means the table's five anchors were not all covered by
+        the submitted set (fewer than five points, or an irregular spacing).
+        Anything that is not one of those two leaves the caller to report the
+        raw driver error, because guessing a cause is worse than naming it.
+        """
+        errno_cause = None
+        current: BaseException | None = exc
+        depth = 0
+        while current is not None and depth < 5:
+            if isinstance(current, OSError) and current.errno is not None:
+                errno_cause = current
+                break
+            current = current.__cause__
+            depth += 1
+        if errno_cause is None:
+            return None
+        floor = (
+            float(handle.fan_curve_pwm_range[0])
+            if handle.fan_curve_pwm_range
+            else float(safety.FAN_CURVE_TABLE_PWM_MIN_PCT)
+        )
+        slots = max(2, handle.fan_curve_max_points)
+        if errno_cause.errno == errno.EINVAL:
+            pre_empted = self._od_curve_refusal_message(handle, points)
+            if pre_empted is not None:
+                return JsonRpcError(ERROR_UNSUPPORTED, pre_empted)
+            return JsonRpcError(
+                ERROR_UNSUPPORTED,
+                f"the fan table on this card refused the curve (the kernel answered EINVAL"
+                f", measured 2026-09-14): on this card that is the kernel's answer to a"
+                f" pwm 0 point, and this curve holds none - check every point against the"
+                f" table's own report (pwm {floor:g}..100 %, hotspot temperature inside"
+                f" FAN_CURVE(hotspot temp)). Nothing was committed",
+            )
+        if errno_cause.errno == errno.EIO:
+            return JsonRpcError(
+                ERROR_UNSUPPORTED,
+                f"the fan table on this card refused the curve (EIO): the table has "
+                f"{slots} anchors and needs all of them covered with strictly increasing "
+                f"temperatures and pwm at or above {floor:g} % - this curve resamples to "
+                f"{len(points)} point(s). Extend the curve so all {slots} anchors are "
+                f"covered; nothing was committed",
+            )
+        return None
 
     def _current_junction_temp(self, handle: _GpuHandle) -> float | None:
         t = self._read_labeled_temp(handle, "junction")

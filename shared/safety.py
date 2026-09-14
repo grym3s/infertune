@@ -48,6 +48,15 @@ FAN_CURVE_TEMP_MAX_C = 110
 FAN_CURVE_HIGH_TEMP_C = 90
 FAN_CURVE_HIGH_TEMP_MIN_PWM_PCT = 80
 
+#: The lowest pwm the OD fan table on the measured card accepts, percent.
+#: Measured 2026-09-14 on the R9700: a fan-curve write containing pwm=0 is
+#: rejected by the kernel with EINVAL, and the card's own
+#: `FAN_CURVE(fan speed)` range starts at 30 %. A curve *data* may still hold
+#: a 0 (FAN_PWM_MIN_PCT is 0 and nothing here floors it); this constant is the
+#: hardware table's floor, used to say what is committable and to explain a
+#: refusal, never to silently raise a user's value.
+FAN_CURVE_TABLE_PWM_MIN_PCT = 30
+
 #: Thermal emergency / warning thresholds, °C.
 THERMAL_EMERGENCY_JUNCTION_C = 95
 THERMAL_EMERGENCY_EDGE_FALLBACK_C = 90
@@ -226,6 +235,177 @@ def validate_fan_curve(points: list[list[float]]) -> list[list[float]]:
             )
 
     return validated
+
+
+# ---------------------------------------------------------------------------
+# Fan engage / release policy (firmware-owned 0 RPM)
+# ---------------------------------------------------------------------------
+#
+# Measured 2026-09-14 on the R9700: the fan is controlled only through
+# `gpu_od/fan_ctrl/fan_curve`, whose pwm range starts at
+# FAN_CURVE_TABLE_PWM_MIN_PCT, and the kernel refuses a curve containing pwm=0
+# with EINVAL. True 0 RPM is firmware-owned: while the OD table is released
+# (`"r"` / fan mode auto) the firmware's own automatic mode stops the fan at
+# idle, and only above the engage threshold does the daemon commit the user's
+# curve. The owner's number is 35 C: below it the fan runs to 0.
+#
+# The constants and the decision below are pure policy: no I/O, no hardware.
+# The daemon's controller (daemon.watchdog) performs the writes.
+
+#: Junction temperature at or above which the daemon commits the configured
+#: fan curve to the OD table. Below (FAN_ENGAGE_C - hysteresis) the table is
+#: released back to the firmware, which is how the fan reaches true 0 RPM.
+#: The owner's number. 0 disables the gate (the curve is then always
+#: committed, the pre-2026-09 behaviour) for cards that want that.
+FAN_ENGAGE_C = 35.0
+
+#: Release hysteresis, °C. Once engaged, the curve stays committed until the
+#: junction falls to FAN_ENGAGE_C - FAN_HYSTERESIS_C, so the table does not
+#: flap on and off around the threshold.
+FAN_HYSTERESIS_C = 3.0
+
+#: Above this the gate would only ever engage inside the thermal emergency
+#: band, which is far too late to be a fan policy.
+FAN_ENGAGE_C_MAX = 95.0
+
+
+def validate_fan_engage_c(value: float) -> float:
+    """Validate an engage threshold in °C: a real number in [0, 95].
+
+    0 is meaningful and disables the gate (always commit). Raises
+    JsonRpcError(OutOfRange) otherwise.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise _out_of_range("fan_engage_c", value, 0.0, FAN_ENGAGE_C_MAX)
+    if value < 0.0 or value > FAN_ENGAGE_C_MAX:
+        raise _out_of_range("fan_engage_c", value, 0.0, FAN_ENGAGE_C_MAX)
+    return float(value)
+
+
+def validate_fan_hysteresis_c(value: float) -> float:
+    """Validate a release hysteresis in °C: a real number in [0, 25].
+
+    Raises JsonRpcError(OutOfRange) otherwise.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise _out_of_range("fan_hysteresis_c", value, 0.0, 25.0)
+    if value < 0.0 or value > 25.0:
+        raise _out_of_range("fan_hysteresis_c", value, 0.0, 25.0)
+    return float(value)
+
+
+@dataclasses.dataclass(frozen=True)
+class FanEngageDecision:
+    """One pure evaluation of the fan engage gate.
+
+    `action` is what the controller should do with the OD table:
+      - "commit"  -> write the configured curve (`set_fan_curve`)
+      - "release" -> hand the table back to the firmware (`set_fan_mode auto`)
+      - "hold"    -> nothing to do; in particular, while released and cool the
+                     controller must not re-write the table every poll
+    `engaged` is whether the curve should be committed after this evaluation,
+    and `reason` is a human-readable sentence that is always safe to log.
+    """
+
+    action: str
+    engaged: bool
+    reason: str
+
+
+def evaluate_fan_engage(
+    *,
+    junction_c: float | None,
+    curve_configured: bool,
+    currently_engaged: bool,
+    engage_c: float = FAN_ENGAGE_C,
+    hysteresis_c: float = FAN_HYSTERESIS_C,
+) -> FanEngageDecision:
+    """Decide whether the daemon should hold the OD fan table or release it.
+
+    Rules, in order:
+      - no configured curve: hold, on the firmware (there is nothing to
+        engage; auto/manual fan modes are the user's own choice).
+      - junction temperature unavailable: hold the current state; never
+        release a committed curve on a reading that does not exist.
+      - engage_c <= 0: the gate is disabled, the curve is always committed
+        (the pre-2026-09 behaviour).
+      - engaged and junction <= engage_c - hysteresis: release, so the
+        firmware's true 0 RPM idle resumes.
+      - junction >= engage_c: commit the curve (>= is the engage side, so the
+        threshold itself engages).
+      - otherwise: hold; cool and not engaged means the firmware keeps the
+        fan, warm-but-in-the-band means the curve stays committed.
+
+    `hysteresis_c` is clamped to >= 0 here (a negative band is meaningless and
+    would make the release condition unreachable); the engage threshold itself
+    is validated by `validate_fan_engage_c` at the config boundary.
+    """
+    hyster = max(0.0, float(hysteresis_c))
+    engage = float(engage_c)
+
+    if not curve_configured:
+        return FanEngageDecision(
+            action="hold",
+            engaged=False,
+            reason="no fan curve is configured; the firmware keeps the fan",
+        )
+    if junction_c is None:
+        return FanEngageDecision(
+            action="hold",
+            engaged=currently_engaged,
+            reason="junction temperature unavailable; holding the current fan control state",
+        )
+    if engage <= 0.0:
+        if currently_engaged:
+            return FanEngageDecision(
+                action="hold",
+                engaged=True,
+                reason="engage threshold is 0 C (gate disabled) and the curve is already committed",
+            )
+        return FanEngageDecision(
+            action="commit",
+            engaged=True,
+            reason="engage threshold is 0 C (gate disabled): committing the curve unconditionally",
+        )
+    if currently_engaged and junction_c <= engage - hyster:
+        return FanEngageDecision(
+            action="release",
+            engaged=False,
+            reason=(
+                f"released to firmware: junction {junction_c:.0f} C is at or below the "
+                f"release threshold {engage - hyster:.0f} C (engage {engage:.0f} C minus "
+                f"{hyster:.0f} C hysteresis) - the firmware's true 0 RPM idle resumes"
+            ),
+        )
+    if junction_c >= engage:
+        if currently_engaged:
+            return FanEngageDecision(
+                action="hold",
+                engaged=True,
+                reason=f"holding the committed curve: junction {junction_c:.0f} C is at or above the engage threshold {engage:.0f} C",
+            )
+        return FanEngageDecision(
+            action="commit",
+            engaged=True,
+            reason=f"engaging above {engage:.0f} C (junction {junction_c:.0f} C): committing the configured curve",
+        )
+    if currently_engaged:
+        return FanEngageDecision(
+            action="hold",
+            engaged=True,
+            reason=(
+                f"holding the committed curve: junction {junction_c:.0f} C is inside the "
+                f"hysteresis band ({engage - hyster:.0f}..{engage:.0f} C)"
+            ),
+        )
+    return FanEngageDecision(
+        action="hold",
+        engaged=False,
+        reason=(
+            f"below the engage threshold {engage:.0f} C (junction {junction_c:.0f} C): "
+            "the firmware keeps the fan, which is how it reaches 0 RPM"
+        ),
+    )
 
 
 # ---------------------------------------------------------------------------

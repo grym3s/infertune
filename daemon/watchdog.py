@@ -47,6 +47,19 @@ happen exactly once per detected wake, with the card genuinely up, and a
 card that stays asleep is never woken just to be measured. It is not a
 timer and not a poll, and a failure there is logged and leaves the limits
 honestly unknown with their reason instead of taking the task down.
+
+The same loop is also the fan controller, because the daemon has no separate
+one. Measured 2026-09-14 on the R9700: the fan is controlled only through
+`gpu_od/fan_ctrl/fan_curve`, whose pwm floor is 30 %, and the kernel refuses a
+curve containing pwm=0 with EINVAL -- so a committed table can never stop the
+fan. True 0 RPM is the firmware's own automatic mode, and the daemon reaches
+it by leaving the table with the firmware while the card is cool: at/above
+`FAN_ENGAGE_C` (35 C, the owner's number) the configured curve is committed,
+and once the junction falls to `FAN_ENGAGE_C - FAN_HYSTERESIS_C` the table is
+released (`"r"` via fan mode auto) so the firmware's 0 RPM idle resumes. While
+released and cool nothing is written. The decision itself is pure
+(`shared.safety.evaluate_fan_engage`), and it runs on the telemetry this check
+already has: the controller never reads a sensor on its own account.
 """
 
 from __future__ import annotations
@@ -149,6 +162,28 @@ class _GuardState:
     last_confirm_ts: float | None = None
 
 
+@dataclasses.dataclass
+class _FanEngageState:
+    """Everything the fan engage controller remembers about one GPU.
+
+    `applied_revision` is the `DaemonState.applied_revision` the controller
+    last processed; `committed` is whether the controller believes the OD fan
+    table currently holds the configured curve; `verified` is whether that
+    belief rests on something this run actually did (a write it made, or an
+    apply it watched) rather than on the state loaded from disk; `last_action`
+    is the action it last carried out ("commit" / "release" / None), so a
+    steady state is not re-logged on every poll.
+    """
+
+    #: -1 so the first observation of any recorded state is treated as a
+    #: fresh apply (at daemon start the crash recovery has re-applied the
+    #: curve, and the controller must know that before it can release it).
+    applied_revision: int = -1
+    committed: bool = False
+    verified: bool = False
+    last_action: str | None = None
+
+
 def _is_transient_reapply_error(exc: BaseException) -> bool:
     """True when `exc`, or anything in its cause chain, carries one of the
     transient errnos a wake re-apply may retry (`EBUSY`, `EAGAIN`, `EIO`,
@@ -195,6 +230,8 @@ class Watchdog:
         guard_config: DaemonConfig | None = None,
         wake_settle_s: float = WAKE_SETTLE_S,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        fan_engage_c: float | None = None,
+        fan_hysteresis_c: float | None = None,
     ):
         self._driver = driver
         self._state = state
@@ -222,6 +259,24 @@ class Watchdog:
         #: daemon path, and most tests), it is loaded from the standard
         #: config file, whose absence simply means the documented defaults.
         self._guard = guard_config if guard_config is not None else load_daemon_config()
+        #: The fan engage gate. At/above `_fan_engage_c` the controller
+        #: commits the configured curve to the OD table; once the junction
+        #: falls to `_fan_engage_c - _fan_hysteresis_c` it releases the table
+        #: back to the firmware, which is how this card reaches true 0 RPM
+        #: (the table's pwm floor is 30 % and the kernel refuses a 0 point).
+        #: The owner's number is 35 C; both are overridable per instance and
+        #: come from the daemon config otherwise.
+        self._fan_engage_c = (
+            self._guard.fan_engage_c if fan_engage_c is None else float(fan_engage_c)
+        )
+        self._fan_hysteresis_c = (
+            self._guard.fan_hysteresis_c if fan_hysteresis_c is None else float(fan_hysteresis_c)
+        )
+        #: The controller's per-GPU memory of the fan engage gate, keyed like
+        #: `_guard_state`. See `_FanEngageState`.
+        self._fan_engage: dict[str, _FanEngageState] = {
+            gpu: _FanEngageState() for gpu in self._gpu_ids
+        }
         #: The eviction guard's entire memory of each GPU: the hold, the last
         #: measurements it saw while the card was awake (reused, never
         #: re-read, while the card is suspended, per docs/SAFETY.md S2), the
@@ -349,7 +404,21 @@ class Watchdog:
                 if last.clock_offset_mhz is not None:
                     await self._call_driver(self._driver.set_clock_offset, gpu, last.clock_offset_mhz)
                 if last.fan.mode == "curve" and last.fan.curve:
-                    await self._call_driver(self._driver.set_fan_curve, gpu, last.fan.curve)
+                    # Deliberately not committed here. The engage gate owns the
+                    # table, and the state file cannot say what the previous
+                    # process left it in, so the curve is left to the first
+                    # awake poll: it commits the curve at/above the engage
+                    # threshold and releases the table to the firmware below it
+                    # (see `_check_fan_engage`). Re-committing here would spin
+                    # the fan at an idle-desk temperature for the second or so
+                    # before that poll, which is exactly the behaviour the gate
+                    # exists to remove.
+                    await self._log(
+                        "info",
+                        f"crash recovery: {gpu}'s fan curve is left to the engage gate "
+                        f"(committed at/above {self._fan_engage_c:g} C, released to the "
+                        "firmware below it, where the fan reaches 0 RPM)",
+                    )
                 elif last.fan.mode == "manual" and last.fan.pwm_pct is not None:
                     await self._call_driver(self._driver.set_fan_mode, gpu, "manual", last.fan.pwm_pct)
                 else:
@@ -406,6 +475,130 @@ class Watchdog:
 
         if safety.is_thermal_emergency(junction, edge):
             await self._trigger_emergency(gpu)
+            return
+
+        # Fan engage gate: while the card is cool the OD table stays with the
+        # firmware (true 0 RPM); at/above the threshold the configured curve
+        # is committed. Runs on the telemetry this check already has, and
+        # never on an asleep card (returned above).
+        await self._check_fan_engage(gpu, telemetry)
+
+    # -- fan engage / release (firmware-owned 0 RPM) -------------------------
+
+    async def _check_fan_engage(self, gpu: str, telemetry) -> None:
+        """Commit or release the configured fan curve around the engage gate.
+
+        Measured 2026-09-14 on the R9700: the OD table's pwm floor is 30 % and
+        the kernel refuses a curve containing pwm=0 with EINVAL, so a
+        committed table can never stop the fan; true 0 RPM is the firmware's
+        own automatic mode. The gate is therefore: at/above
+        `_fan_engage_c` (35 C, the owner's number) commit the user's curve;
+        once the junction falls to `_fan_engage_c - _fan_hysteresis_c` release
+        the table back to the firmware (`set_fan_mode auto` -> `"r"`). While
+        released and cool the controller writes nothing: the firmware already
+        has the table, and re-writing it every poll would be pure churn.
+
+        What the controller believes the table holds comes from two places:
+        its own commit/release actions, and `DaemonState.applied_revision` -
+        an apply this process recorded (a user's set_fan_curve, a profile
+        apply, the emergency fan-auto) wrote the hardware, so the moment the
+        revision moves the controller re-syncs to what that write left behind
+        (a curve => committed, anything else => released). The decision itself
+        is pure and lives in `shared.safety.evaluate_fan_engage`.
+        """
+        state = self._fan_engage.setdefault(gpu, _FanEngageState())
+        last = self._state.last_applied(gpu)
+
+        revision = self._state.applied_revision(gpu)
+        if revision != state.applied_revision:
+            # An apply happened that the controller did not make. On this
+            # card a curve apply commits the table immediately, and any other
+            # mode (auto/manual) leaves the firmware in control. A state that
+            # was merely *loaded* at daemon start (the revision has never
+            # moved this run) says nothing about the table: the previous
+            # process may have left it committed, released, or reset by a
+            # driver reload, so that belief stays unverified until this run
+            # asserts it once, below.
+            fresh_apply = state.applied_revision >= 0
+            state.applied_revision = revision
+            state.committed = bool(
+                last is not None and last.fan.mode == "curve" and last.fan.curve
+            )
+            state.verified = fresh_apply
+            state.last_action = None
+
+        curve = (
+            [list(point) for point in last.fan.curve]
+            if last is not None and last.fan.mode == "curve" and last.fan.curve
+            else None
+        )
+        junction = telemetry.temp_c.junction
+        if junction is None:
+            junction = telemetry.temp_c.edge
+
+        decision = safety.evaluate_fan_engage(
+            junction_c=junction,
+            curve_configured=bool(curve),
+            currently_engaged=state.committed,
+            engage_c=self._fan_engage_c,
+            hysteresis_c=self._fan_hysteresis_c,
+        )
+
+        action = decision.action
+        if not state.verified and curve is not None and action == "hold":
+            # First look at a table this run has not touched: assert what the
+            # gate wants rather than trusting the state file. Warm commits the
+            # curve (an idempotent write if it was already there, which also
+            # covers a driver reload having reset it); cool releases to the
+            # firmware, which is how the fan reaches 0 RPM and also clears a
+            # table a previous run left committed. A missing reading takes the
+            # gate's engaged side: with nothing to read, the curve - not a
+            # silent table - is the safe choice.
+            if decision.engaged:
+                action = "commit"
+            else:
+                action = "release"
+            self._fan_engage[gpu].verified = True
+
+        if action == "commit" and curve is not None:
+            try:
+                await self._call_driver(self._driver.set_fan_curve, gpu, curve)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                await self._log(
+                    "warning", f"fan engage: committing the curve for {gpu} failed: {exc}"
+                )
+                return
+            state.committed = True
+            state.verified = True
+            if state.last_action != "commit":
+                await self._log("info", f"fan curve: {decision.reason}")
+                state.last_action = "commit"
+            return
+
+        if action == "release":
+            try:
+                await self._call_driver(self._driver.set_fan_mode, gpu, "auto")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                await self._log(
+                    "warning", f"fan engage: releasing {gpu} to the firmware failed: {exc}"
+                )
+                return
+            state.committed = False
+            state.verified = True
+            if state.last_action != "release":
+                await self._log("info", f"fan engage: {decision.reason}")
+                state.last_action = "release"
+            return
+
+        # hold: nothing to write. The one transition worth a line is a commit
+        # that this poll decided to keep (so a steady engaged state is not
+        # silent about it only once).
+        if decision.engaged and state.committed and state.last_action is None:
+            state.last_action = "commit"
 
     async def _get_telemetry_for_check(self, gpu: str):
         """Return the `TelemetrySample` to run the thermal check against,
@@ -469,6 +662,11 @@ class Watchdog:
         already_locked = self._locked.get(gpu, False)
         self._locked[gpu] = True
         self._recover_since[gpu] = None
+        # The emergency response hands the fan to the firmware; the engage
+        # controller must not believe the curve is still committed.
+        fan_state = self._fan_engage.setdefault(gpu, _FanEngageState())
+        fan_state.committed = False
+        fan_state.last_action = None
         try:
             await self._call_driver(self._driver.set_fan_mode, gpu, "auto")
             await self._call_driver(self._driver.set_voltage_offset, gpu, 0)
