@@ -406,6 +406,28 @@ class LinuxSysfsDriver(BaseDriver):
             infos.append(self._handle_to_gpu_info(handle))
         return infos
 
+    def known_gpu_ids(self) -> list[str] | None:
+        """The ids discovery has already found, from the cached handles.
+
+        No file is opened here: the handles were built by `list_gpus()` (the
+        daemon calls it once at startup). None while nothing has been
+        discovered yet, so the caller falls back to a real discovery pass
+        rather than reporting an empty machine.
+
+        Why this exists (docs/SAFETY.md S2): `list_gpus()` re-probes every
+        device, and on an awake card each probe reads hwmon (`temp*_label`,
+        `power1_cap*`), `pp_od_clk_voltage`, `gpu_od/fan_ctrl/fan_curve` and
+        `mem_info_vram_total`. Every one of those takes a runtime-PM
+        reference and re-arms the card's 5 s autosuspend timer, so a client
+        asking for the id list every 3 s (the GUI's daemon-status poll) kept
+        the card in D0 for as long as the app stayed open, and with it the
+        fan. A sleeping card is not woken by a probe, but a card that is
+        already awake never gets the 5 s it needs to suspend.
+        """
+        if not self._handles:
+            return None
+        return sorted(self._handles)
+
     def _probe_device(self, device_dir: pathlib.Path) -> _GpuHandle | None:
         """Identify one device and, only when it is provably active, probe
         its hwmon/OD content for capabilities and limits.

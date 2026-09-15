@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 
 import pytest
 
@@ -390,3 +391,248 @@ def test_main_falls_back_to_mock_on_permission_denied(monkeypatch, tmp_path):
     assert code == 0
     assert calls["spawn_daemon"] == 0, "must never escalate/spawn a daemon on EACCES"
     assert "--mock" in captured_argv["argv"]
+
+
+# ---------------------------------------------------------------------------
+# Item 5 (t_f9afb696): a watching client must not be the thing that holds the
+# card out of the state where the fan stops. Two measured paths did the
+# holding, both by re-arming the card's 5 s autosuspend window shorter than
+# that window: `daemon_status` re-probing hardware on the GUI's 3 s poll, and
+# the subscriber telemetry loop's 9 s idle read landing on a card that is
+# awake with its fan table released.
+# ---------------------------------------------------------------------------
+
+
+class _FakeGateWatchdog:
+    """The fan-gate answer the telemetry loop asks for, without a controller.
+
+    `IpcServer` reaches its watchdog exactly as it reaches the driver, by
+    duck typing, so a test can hand it just the answers the loop uses.
+    """
+
+    def __init__(self, quiet: bool, reason: str | None = None):
+        self.quiet = quiet
+        self.reason = reason
+        self.asked: list[str] = []
+
+    def telemetry_quiet(self, gpu: str) -> tuple[bool, str | None]:
+        self.asked.append(gpu)
+        return (self.quiet, self.reason if self.quiet else None)
+
+    def is_locked(self, gpu: str) -> bool:
+        return False
+
+
+async def _collect_notifications(socket_path: str, gpu: str, *, hz: float, want: int, timeout: float = 15.0):
+    """Connect, subscribe at `hz`, and return the first `want` telemetry
+    notifications' params. Closes the connection before returning."""
+    import json as _json
+
+    reader, writer = await asyncio.open_unix_connection(path=socket_path)
+    try:
+
+        async def _call(method, params=None, id_=1):
+            msg = {"jsonrpc": "2.0", "method": method, "params": params or {}, "id": id_}
+            writer.write((_json.dumps(msg) + "\n").encode())
+            await writer.drain()
+            while True:
+                line = await asyncio.wait_for(reader.readline(), timeout=timeout)
+                resp = _json.loads(line)
+                if resp.get("id") == id_:
+                    return resp
+
+        await _call("hello", {"client": "pytest", "version": "0"}, 1)
+        await _call("subscribe", {"gpu": gpu, "hz": hz}, 2)
+
+        notifications: list[dict] = []
+        while len(notifications) < want:
+            line = await asyncio.wait_for(reader.readline(), timeout=timeout)
+            msg = _json.loads(line)
+            if "id" not in msg and msg.get("method") == "telemetry":
+                notifications.append(msg["params"])
+        return notifications
+    finally:
+        writer.close()
+
+
+@pytest.mark.asyncio
+async def test_daemon_status_reads_no_sensor_files(tmp_path):
+    """`daemon_status` answers from what the daemon already knows.
+
+    The GUI polls it every 3 s (client/ui/main_window.py DAEMON_STATUS_POLL_MS)
+    for as long as it is open. Re-probing the card there is a burst of
+    runtime-PM-referencing sysfs reads every 3 s, which is shorter than the
+    card's 5 s autosuspend delay (measured: power/autosuspend_delay_ms=5000 on
+    the R9700), so the app by itself keeps the card in D0 and its fan running
+    for exactly as long as it stays open.
+    """
+    sysfs_root = build_fake_sysfs(tmp_path, discrete_suspended=False)
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False)
+    assert driver.list_gpus(), "the fake sysfs must expose the discrete card"
+
+    state = DaemonState(str(tmp_path / "state"))
+    server = IpcServer(driver, state, str(tmp_path / "tunerd.sock"), mock=True, platform="linux")
+
+    log: list = []
+    AccessTrackingPath.install(log, sysfs_root)
+    try:
+        handle = driver._handles[DISCRETE_PCI_ID]
+        handle.device_dir = AccessTrackingPath(str(handle.device_dir))
+        if handle.hwmon_dir is not None:
+            handle.hwmon_dir = AccessTrackingPath(str(handle.hwmon_dir))
+        result = await server._h_daemon_status(None, {})
+    finally:
+        AccessTrackingPath.uninstall()
+
+    assert DISCRETE_PCI_ID in result["gpus"]
+    assert sorted(result["gpus"]) == sorted(driver._handles), (
+        "the GPU list must come from what the daemon already discovered"
+    )
+    reads = {path for kind, path in log if kind == "read"}
+    extra = reads - _PM_SAFE_RELATIVE
+    assert not extra, f"daemon_status read hardware it did not need to: {sorted(extra)}"
+
+
+@pytest.mark.asyncio
+async def test_subscribed_released_and_cool_card_is_read_once_per_quiet_interval(tmp_path):
+    """With the fan table released and the card cool, the subscriber's
+    notification cadence is kept but the sensor reads back off to the quiet
+    interval, and every held sample says why in the daemon's own words."""
+    socket_path = str(tmp_path / "tunerd.sock")
+    driver = MockDriver(num_gpus=1, seed=5)
+    gpu = driver.list_gpus()[0].id
+    driver.set_test_load_override(gpu, 1.0)  # idle
+
+    read_calls: list[float] = []
+    original_read = driver.read_telemetry
+
+    def _counting_read(g):
+        read_calls.append(time.monotonic())
+        return original_read(g)
+
+    driver.read_telemetry = _counting_read  # type: ignore[assignment]
+
+    reason = "the fan table is with the firmware and the card is cool"
+    gate = _FakeGateWatchdog(quiet=True, reason=reason)
+    state = DaemonState(str(tmp_path / "state"))
+    server = IpcServer(
+        driver,
+        state,
+        socket_path,
+        mock=True,
+        platform="linux",
+        hz_max=2.0,
+        watchdog=gate,
+        # The idle floor is short enough to trip many times inside this test;
+        # the quiet interval cannot elapse at all, which is the point.
+        idle_sensor_interval_s=0.05,
+        quiet_sensor_interval_s=600.0,
+    )
+    await server.start()
+    try:
+        notifications = await _collect_notifications(socket_path, gpu, hz=2.0, want=8)
+    finally:
+        await server.stop()
+
+    assert gate.asked, "the loop must ask the fan gate before deciding to read"
+    assert len(read_calls) == 1, (
+        "a released, cool card must be read once for its first sample and then "
+        f"not again inside the quiet interval; got {len(read_calls)} reads"
+    )
+    assert len(notifications) == 8
+    assert all(n["stale_s"] > 0.0 for n in notifications[1:])
+    assert all(
+        n["read_deferred_reason"] and reason in n["read_deferred_reason"]
+        for n in notifications[1:]
+    ), notifications
+    assert all(n["read_deferred_reason"] is None for n in notifications[:1]), (
+        "a fresh read carries no reason for holding a reading"
+    )
+
+
+@pytest.mark.asyncio
+async def test_subscribed_idle_card_still_reads_at_the_idle_floor_when_not_quiet(tmp_path):
+    """The quiet interval is not a blanket slow-down: with the gate engaged
+    (or no gate at all) an idle subscriber still gets real reads at the idle
+    floor and never a stale sample for the whole subscription."""
+    socket_path = str(tmp_path / "tunerd.sock")
+    driver = MockDriver(num_gpus=1, seed=6)
+    gpu = driver.list_gpus()[0].id
+    driver.set_test_load_override(gpu, 1.0)
+
+    read_calls: list[int] = []
+    original_read = driver.read_telemetry
+
+    def _counting_read(g):
+        read_calls.append(1)
+        return original_read(g)
+
+    driver.read_telemetry = _counting_read  # type: ignore[assignment]
+
+    gate = _FakeGateWatchdog(quiet=False)
+    state = DaemonState(str(tmp_path / "state"))
+    server = IpcServer(
+        driver,
+        state,
+        socket_path,
+        mock=True,
+        platform="linux",
+        hz_max=2.0,
+        watchdog=gate,
+        idle_sensor_interval_s=0.05,
+        quiet_sensor_interval_s=600.0,
+    )
+    await server.start()
+    try:
+        notifications = await _collect_notifications(socket_path, gpu, hz=2.0, want=6)
+    finally:
+        await server.stop()
+
+    assert len(read_calls) >= 4, (
+        f"an idle but not-quiet card keeps reading at the idle floor; got {len(read_calls)}"
+    )
+    assert len(notifications) == 6
+
+
+@pytest.mark.asyncio
+async def test_a_held_sample_for_a_sleeping_card_carries_no_last_awake_numbers(tmp_path):
+    """The card the owner is watching is the one that just stopped.
+
+    A held sample for a card that has since suspended must not hand a view the
+    fan RPM read while the card was still awake: the fan stopped because the
+    card did, and there is no reading to take (docs/SAFETY.md S2). An active
+    card still gets the last reading, re-stamped, with `stale_s` saying how old
+    it is.
+    """
+    driver = MockDriver(num_gpus=1, seed=7)
+    gpu = driver.list_gpus()[0].id
+    state = DaemonState(str(tmp_path / "state"))
+    server = IpcServer(driver, state, str(tmp_path / "tunerd.sock"), mock=True, platform="linux")
+    awake_sample = driver.read_telemetry(gpu)
+
+    held = server._held_sample(
+        awake_sample,
+        quiet=True,
+        quiet_reason="the fan table is with the firmware",
+        awake=False,
+        stale_s=12.5,
+    )
+
+    assert held.awake is False
+    assert held.stale_s == 12.5
+    assert held.temp_c.junction is None and held.temp_c.edge is None
+    assert held.fan_rpm is None and held.fan_pwm_pct is None
+    assert held.power_w is None and held.busy_pct is None and held.vram_used_mb is None
+    assert held.voltage_mv is None
+    assert "runtime-suspended" in (held.read_deferred_reason or "")
+
+    still_awake = server._held_sample(
+        awake_sample,
+        quiet=True,
+        quiet_reason="the fan table is with the firmware",
+        awake=True,
+        stale_s=3.0,
+    )
+    assert still_awake.awake is True
+    assert still_awake.fan_rpm == awake_sample.fan_rpm
+    assert still_awake.read_deferred_reason and "firmware" in still_awake.read_deferred_reason

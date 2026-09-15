@@ -10,7 +10,12 @@ below `IDLE_BUSY_THRESHOLD_PCT`, the per-GPU telemetry task keeps notifying
 subscribers at their requested rate but only actually re-reads sensors at
 most once every `IDLE_SENSOR_INTERVAL_S` (9 s, longer than amdgpu's 5 s
 autosuspend re-arm window); the notifications in between repeat the last
-sample with `awake`/`stale_s` set so nobody sees a frozen HUD. This class
+sample with `awake`/`stale_s` set so nobody sees a frozen HUD. While the fan
+table is released and the card is cool the floor is instead
+`QUIET_SENSOR_INTERVAL_S` (30 s), because in that state the reads are not
+measuring anything the owner can act on: they are the only thing keeping the
+card out of the state where its fan stops. Each held sample carries the
+daemon's own words for why it is holding (`read_deferred_reason`). This class
 also exposes `has_subscribers()`/`latest_sample()` so `Watchdog` can
 piggy-back its own thermal check on these samples instead of reading
 sensors itself.
@@ -31,6 +36,7 @@ from typing import Any, Awaitable, Callable
 from shared.profiles import BUILTIN_PROFILE_NAMES, builtin_profiles
 from shared.protocol import (
     AutoSwitchRule,
+    ClockSample,
     DaemonInfo,
     DaemonStatus,
     ERROR_DRIVER_ERROR,
@@ -66,6 +72,8 @@ from shared.protocol import (
     NOTIFY_TELEMETRY,
     Profile,
     REQUEST_METHODS,
+    TempSample,
+    TelemetrySample,
     decode,
     encode,
     make_error,
@@ -95,6 +103,20 @@ IDLE_BUSY_THRESHOLD_PCT = 5.0
 #: idle subscriber does not itself keep the card perpetually awake
 #: (docs/SAFETY.md S2/S4).
 IDLE_SENSOR_INTERVAL_S = 9.0
+
+#: Minimum spacing between real sensor reads while the OD fan table is
+#: released and the card is cool, in seconds. In that state the fan is the
+#: firmware's and the card reaches 0 RPM only by sleeping, so the read is
+#: what has to give way: measured on the R9700, a subscriber on the idle
+#: floor still left the card in D0 for the five seconds of every nine after
+#: each read (`power/autosuspend_delay_ms = 5000`), and the fan never
+#: stopped. Thirty seconds is still 6x the autosuspend window (on the
+#: measured hardware 100 s of every 120 s the card is free to sleep), and
+#: short enough that a workload starting while the table is released gets
+#: the configured curve, and the thermal check, within half a minute. While
+#: the firmware holds the fan it is also the thing protecting the card, which
+#: is what makes the longer window safe (docs/SAFETY.md S2).
+QUIET_SENSOR_INTERVAL_S = 30.0
 
 
 class Connection:
@@ -140,6 +162,8 @@ class IpcServer:
         hz_max: float = MAX_TELEMETRY_HZ,
         on_shutdown: Callable[[], Awaitable[None]] | None = None,
         watchdog: Watchdog | None = None,
+        idle_sensor_interval_s: float = IDLE_SENSOR_INTERVAL_S,
+        quiet_sensor_interval_s: float = QUIET_SENSOR_INTERVAL_S,
     ):
         self.driver = driver
         self.state = state
@@ -149,6 +173,12 @@ class IpcServer:
         self.platform = platform
         self.hz_max = max(MIN_TELEMETRY_HZ, min(MAX_TELEMETRY_HZ, hz_max))
         self._on_shutdown = on_shutdown
+        #: The two sensor-read floors of the subscribed telemetry loop, in
+        #: seconds: the idle one, and the longer one for a released, cool card
+        #: (see the constants above). Injectable so tests do not have to wait
+        #: out real seconds, exactly like `Watchdog.poll_interval_s`.
+        self._idle_sensor_interval_s = float(idle_sensor_interval_s)
+        self._quiet_sensor_interval_s = float(quiet_sensor_interval_s)
 
         self._server: asyncio.AbstractServer | None = None
         self._connections: dict[int, Connection] = {}
@@ -380,6 +410,111 @@ class IpcServer:
             return
         self._telemetry_tasks[gpu] = asyncio.create_task(self._telemetry_loop(gpu), name=f"tunerd-telemetry-{gpu}")
 
+    def _quiet_gate(self, gpu: str) -> tuple[bool, str | None]:
+        """The watchdog's fan-gate answer for `gpu`: whether the daemon should
+        stop reading its sensors, and the reason in the daemon's own words.
+
+        Duck-typed like every other watchdog call the server makes, and
+        answered from the watchdog's in-memory gate state, so asking costs no
+        hardware read. With no watchdog (or one that does not implement it)
+        the answer is "read normally": the loop then behaves exactly as it did
+        before the quiet floor existed.
+        """
+        watchdog = self.watchdog
+        if watchdog is None:
+            return False, None
+        getter = getattr(watchdog, "telemetry_quiet", None)
+        if getter is None:
+            return False, None
+        try:
+            quiet, reason = getter(gpu)
+        except Exception:  # noqa: BLE001 - a gate that cannot answer is not a reason to stop reading
+            log.debug("fan gate did not answer for %s", gpu, exc_info=True)
+            return False, None
+        return bool(quiet), reason if quiet else None
+
+    async def _pm_safe_awake(self, gpu: str, fallback: bool) -> bool:
+        """Whether `gpu` is active right now, from the PM-safe `is_awake()`
+        check only, or `fallback` when even that cannot be answered.
+
+        Used while the loop is holding its sensor reads: the card's PM state
+        is the one thing that stays readable at any rate and at no cost to the
+        card (docs/SAFETY.md S2), so a card that has just been allowed to
+        sleep is reported asleep immediately instead of holding a stale
+        "awake" for the length of the quiet interval.
+        """
+        try:
+            return bool(await self._call_driver(self.driver.is_awake, gpu))
+        except Exception:  # noqa: BLE001 - an unreadable state keeps the last known one
+            return fallback
+
+    def _deferred_reason(
+        self, *, quiet: bool, quiet_reason: str | None, awake: bool
+    ) -> str:
+        """The daemon's own words for a sample it is holding rather than
+        re-reading. Carried to the client as `read_deferred_reason` so a view
+        can say why a number is old (docs/SAFETY.md S2, docs/PROTOCOL.md)."""
+        if quiet:
+            if not awake:
+                return (
+                    "the card is runtime-suspended, so nothing is driving the fan; the "
+                    "daemon is not waking it to read one (the fan table is with the firmware)"
+                )
+            return (
+                f"the daemon is not reading the sensors so the card can sleep: {quiet_reason}"
+            )
+        return (
+            f"the card is idle: the daemon reads its sensors at most once every "
+            f"{self._idle_sensor_interval_s:g} s so the reads do not re-arm its autosuspend"
+        )
+
+    def _held_sample(
+        self,
+        last: TelemetrySample,
+        *,
+        quiet: bool,
+        quiet_reason: str | None,
+        awake: bool,
+        stale_s: float,
+    ) -> TelemetrySample:
+        """The sample to publish while the loop is holding its sensor read.
+
+        Two shapes, and the difference matters to a viewer:
+          - the card is still active: the last real reading, re-stamped, with
+            `stale_s` saying how old it is (unchanged behaviour);
+          - the card has since gone to sleep (`quiet` only, where the loop
+            polls the PM files): a suspended card cannot be read, so this is
+            reported the way the driver reports a sleeping card, nulls and all
+            (`read_telemetry`), rather than handing a view last-awake numbers
+            as if they were current measurements (docs/SAFETY.md S2). The
+            fan reading from while the card was awake is exactly the number
+            that must not be shown as the fan's current speed.
+        """
+        reason = self._deferred_reason(quiet=quiet, quiet_reason=quiet_reason, awake=awake)
+        if quiet and not awake:
+            return TelemetrySample(
+                gpu=last.gpu,
+                ts=time.time(),
+                awake=False,
+                temp_c=TempSample(junction=None, edge=None, memory=None),
+                power_w=None,
+                fan_rpm=None,
+                fan_pwm_pct=None,
+                clock_mhz=ClockSample(gfx=None, mem=None),
+                busy_pct=None,
+                vram_used_mb=None,
+                voltage_mv=None,
+                stale_s=stale_s,
+                read_deferred_reason=reason,
+            )
+        return dataclasses.replace(
+            last,
+            ts=time.time(),
+            awake=awake,
+            stale_s=stale_s,
+            read_deferred_reason=reason,
+        )
+
     async def _telemetry_loop(self, gpu: str) -> None:
         last_sample = None
         last_read_monotonic: float | None = None
@@ -391,25 +526,33 @@ class IpcServer:
                 hz = max(c.subscriptions[gpu] for c in subscribers)
                 hz = max(MIN_TELEMETRY_HZ, min(MAX_TELEMETRY_HZ, hz, self.hz_max))
 
+                quiet, quiet_reason = self._quiet_gate(gpu)
                 now = time.monotonic()
                 # Adaptive cadence (docs/SAFETY.md S2/S4, docs body item 2):
                 # a real sensor read happens every tick while busy, but at
-                # most once per IDLE_SENSOR_INTERVAL_S while idle/unknown,
-                # since the read itself re-arms amdgpu's autosuspend.
+                # most once per IDLE_SENSOR_INTERVAL_S while idle/unknown, and
+                # at most once per QUIET_SENSOR_INTERVAL_S while the fan table
+                # is released and the card is cool, since the read itself
+                # re-arms amdgpu's autosuspend and would then be the only
+                # thing keeping the card (and so its fan) awake.
                 should_read = last_sample is None
                 if not should_read:
                     assert last_sample is not None
                     busy = last_sample.busy_pct
                     if busy is not None and busy >= IDLE_BUSY_THRESHOLD_PCT:
                         should_read = True
-                    elif last_read_monotonic is None or (now - last_read_monotonic) >= IDLE_SENSOR_INTERVAL_S:
-                        should_read = True
+                    else:
+                        floor_s = (
+                            self._quiet_sensor_interval_s if quiet else self._idle_sensor_interval_s
+                        )
+                        if last_read_monotonic is None or (now - last_read_monotonic) >= floor_s:
+                            should_read = True
 
                 sample = None
                 if should_read:
                     try:
                         fresh = await self._call_driver(self.driver.read_telemetry, gpu)
-                        sample = dataclasses.replace(fresh, stale_s=0.0)
+                        sample = dataclasses.replace(fresh, stale_s=0.0, read_deferred_reason=None)
                         last_sample = sample
                         last_read_monotonic = now
                         self._latest_samples[gpu] = (sample, now)
@@ -417,7 +560,16 @@ class IpcServer:
                         log.warning("telemetry read failed for %s: %s", gpu, exc)
                 elif last_sample is not None:
                     stale_s = now - last_read_monotonic if last_read_monotonic is not None else 0.0
-                    sample = dataclasses.replace(last_sample, ts=time.time(), stale_s=stale_s)
+                    awake = last_sample.awake
+                    if quiet:
+                        awake = await self._pm_safe_awake(gpu, last_sample.awake)
+                    sample = self._held_sample(
+                        last_sample,
+                        quiet=quiet,
+                        quiet_reason=quiet_reason,
+                        awake=awake,
+                        stale_s=stale_s,
+                    )
 
                 if sample is not None:
                     notif = make_notification(NOTIFY_TELEMETRY, sample.to_dict())
@@ -684,8 +836,33 @@ class IpcServer:
         saved = self.state.set_auto_switch(rules)
         return {"rules": [r.to_dict() for r in saved]}
 
-    async def _h_daemon_status(self, conn: Connection, params: dict) -> dict:
+    async def _gpu_ids_without_probing(self) -> list[str]:
+        """The daemon's GPU ids, asking the driver for its cached discovery
+        first and only falling back to a real discovery walk.
+
+        Why (docs/SAFETY.md S2, card t_f9afb696): the GUI polls
+        `daemon_status` every 3 s for as long as it is open, and a discovery
+        walk re-probes every card — on an awake card that is a burst of
+        runtime-PM-referencing sysfs/hwmon reads, which re-arms the card's 5 s
+        autosuspend every 3 s and so holds it in D0, and its fan on, for as
+        long as the app stays open. The id list changes only when a GPU
+        appears or disappears, so answering from the driver's own cache is
+        both cheaper and honest.
+        """
+        getter = getattr(self.driver, "known_gpu_ids", None)
+        if getter is not None:
+            try:
+                cached = getter()
+            except Exception:  # noqa: BLE001 - a driver that cannot answer is asked the other way
+                log.debug("driver could not report cached GPU ids", exc_info=True)
+                cached = None
+            if cached:
+                return list(cached)
         gpus = await self._call_driver(self.driver.list_gpus)
+        return [g.id for g in gpus]
+
+    async def _h_daemon_status(self, conn: Connection, params: dict) -> dict:
+        gpu_ids = await self._gpu_ids_without_probing()
         watchdog_state = self.watchdog.status() if self.watchdog is not None else None
         if watchdog_state is None:
             from shared.protocol import WatchdogState
@@ -695,7 +872,7 @@ class IpcServer:
             uptime_s=time.monotonic() - self._start_ts,
             connections=len(self._connections),
             driver=self.driver.name,
-            gpus=[g.id for g in gpus],
+            gpus=gpu_ids,
             watchdog=watchdog_state,
             applied=self.state.all_applied(),
         )

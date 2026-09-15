@@ -102,6 +102,25 @@ class BaseDriver(ABC):
         """
         raise NotImplementedError
 
+    def known_gpu_ids(self) -> list[str] | None:
+        """The GPU ids this driver has already discovered, without touching
+        hardware — or None when it cannot answer without a discovery walk.
+
+        This is what a caller that only needs the id list (the daemon's
+        `daemon_status`, which a GUI polls every few seconds) must use
+        instead of `list_gpus()`: a discovery walk re-probes every card, and
+        on Linux a sysfs/hwmon read takes a runtime-PM reference which
+        re-arms the card's autosuspend timer. A poll shorter than that timer
+        is therefore the app holding the card awake, and with it the fan
+        (docs/SAFETY.md S2; measured on the R9700, whose autosuspend delay is
+        5 s, with the GUI's 3 s poll).
+
+        The default is None: a driver whose ids cost nothing to re-derive
+        can stay on `list_gpus()`, and the caller falls back to it. A driver
+        that returns a list must not read hardware to produce it.
+        """
+        return None
+
     @abstractmethod
     def get_limits(self, gpu: str) -> Limits:
         """Return the hardware-reported tuning limits for `gpu`.

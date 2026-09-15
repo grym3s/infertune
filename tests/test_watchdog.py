@@ -1010,3 +1010,95 @@ async def test_fan_engage_runs_in_the_polling_loop(tmp_path):
         assert driver.get_state(gpu).fan.mode == "auto"
     finally:
         await watchdog.stop()
+
+
+# ---------------------------------------------------------------------------
+# The fan gate's answer to the telemetry loop (t_f9afb696): while the table is
+# released and the card is cool, the daemon must stop reading this card's
+# sensors, because those reads re-arm its 5 s autosuspend and are then the only
+# thing keeping it out of the state where the fan reaches 0 RPM.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_telemetry_quiet_only_while_the_table_is_released_and_cool(tmp_path):
+    driver, gpu, state, notifier, watchdog, clock = _fan_env(tmp_path)
+
+    # The apply that just happened has not been processed yet: this run has not
+    # asserted which side of the gate the table is on, so it claims nothing.
+    assert watchdog.telemetry_quiet(gpu) == (False, None)
+
+    driver._model(gpu).junction_c = 30.0
+    await watchdog._check_gpu(gpu)  # cool: releases the table to the firmware
+    quiet, reason = watchdog.telemetry_quiet(gpu)
+    assert quiet is True
+    assert reason and "release" in reason and "30" in reason
+
+    driver._model(gpu).junction_c = 40.0
+    await watchdog._check_gpu(gpu)  # warm: the configured curve is committed
+    assert watchdog.telemetry_quiet(gpu) == (False, None)
+
+    driver._model(gpu).junction_c = 33.0
+    await watchdog._check_gpu(gpu)  # inside the hysteresis band: still committed
+    assert watchdog.telemetry_quiet(gpu) == (False, None)
+
+    driver._model(gpu).junction_c = 32.0
+    await watchdog._check_gpu(gpu)  # at the release point: released again
+    quiet, reason = watchdog.telemetry_quiet(gpu)
+    assert quiet is True and reason
+
+
+@pytest.mark.asyncio
+async def test_telemetry_quiet_when_no_curve_is_configured(tmp_path):
+    """With no configured curve the daemon never commits anything, so a cool
+    card is quiet even though no apply ever told this run which side of the
+    gate the table is on (measured state of the live card: table released,
+    state fan mode auto)."""
+    clock = _FakeClock()
+    driver = MockDriver(num_gpus=1, now_fn=clock, seed=12)
+    gpu = driver.list_gpus()[0].id
+    driver.set_test_load_override(gpu, 60.0)
+    state = DaemonState(str(tmp_path / "state"))
+    watchdog = Watchdog(
+        driver,
+        state,
+        _Notifier(),
+        [gpu],
+        poll_interval_s=0.01,
+        time_fn=clock,
+        telemetry_source=_AlwaysSubscribedTelemetrySource(driver),
+        guard_config=DaemonConfig(evict_guard=False),
+    )
+
+    assert watchdog.telemetry_quiet(gpu) == (False, None), "nothing has been looked at yet"
+
+    driver._model(gpu).junction_c = 30.0
+    await watchdog._check_gpu(gpu)
+    quiet, reason = watchdog.telemetry_quiet(gpu)
+    assert quiet is True and reason
+    assert driver.get_state(gpu).fan.mode == "auto", "no curve, so nothing was committed"
+
+
+@pytest.mark.asyncio
+async def test_telemetry_quiet_is_false_while_the_junction_is_unknown(tmp_path):
+    """A reading that does not exist is never quiet: with nothing to read the
+    gate takes the engaged side, and so does this."""
+    driver, gpu, state, notifier, watchdog, clock = _fan_env(tmp_path)
+
+    async def _no_temperature(_gpu):
+        return TelemetrySample(
+            gpu=gpu,
+            ts=0.0,
+            awake=True,
+            temp_c=TempSample(junction=None, edge=None, memory=None),
+            power_w=None,
+            fan_rpm=None,
+            fan_pwm_pct=None,
+            clock_mhz=ClockSample(gfx=None, mem=None),
+            busy_pct=0.0,
+            vram_used_mb=None,
+            voltage_mv=None,
+        )
+
+    await watchdog._check_fan_engage(gpu, await _no_temperature(gpu))
+    assert watchdog.telemetry_quiet(gpu) == (False, None)

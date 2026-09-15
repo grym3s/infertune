@@ -614,6 +614,11 @@ class TelemetryHud(QWidget):
         #: while it backs its sensor reads off so the card can sleep.
         self._last_sample_stale_s: float | None = None
         self._max_stale_s: float = 0.0
+        #: The daemon's own words for why it is holding that reading
+        #: (`read_deferred_reason`), or None when it did not say. Rendered
+        #: beside the age so the reason a number is old is the daemon's
+        #: sentence, not this page's guess.
+        self._last_deferred_reason: str | None = None
 
         #: Exponential-smoothing state for the displayed numbers only.
         self._gauge_ema: dict[str, float | None] = {key: None for key in _SAMPLE_METRICS}
@@ -999,6 +1004,7 @@ class TelemetryHud(QWidget):
         self._last_sample_wall = None
         self._last_sample_stale_s = None
         self._max_stale_s = 0.0
+        self._last_deferred_reason = None
         self._awake = None
         self._power_hold = None
         self._state = None
@@ -1250,6 +1256,7 @@ class TelemetryHud(QWidget):
         self._last_sample_wall = time.monotonic()
         self._last_sample_stale_s = float(sample.stale_s)
         self._max_stale_s = max(self._max_stale_s, float(sample.stale_s))
+        self._last_deferred_reason = sample.read_deferred_reason or None
 
         raw_values = {
             "junction_c": sample.temp_c.junction,
@@ -1457,6 +1464,8 @@ class TelemetryHud(QWidget):
         text = f"{state}, last sample ts={sample.ts:.1f}"
         if sample.stale_s > 0.0:
             text += f", a reading the daemon is holding ({sample.stale_s:.0f} s old)"
+        if sample.read_deferred_reason:
+            text += f"\nwhy: {sample.read_deferred_reason}"
         self._pm_rows["telemetry"].setText(text)
 
     def _tuned_text(self) -> str:
@@ -1524,7 +1533,9 @@ class TelemetryHud(QWidget):
         """State the sampling discipline in plain words, from what actually
         arrived: the rate the bridge subscribed at, and how old the reading
         in the last sample is (the daemon's own `stale_s` plus the time
-        since it arrived)."""
+        since it arrived). When the daemon is holding a reading it says why,
+        in its own words, and those are repeated here verbatim rather than
+        re-worded by this page."""
         if self._last_sample_stale_s is None:
             self._trace_header_label.setText(
                 "no samples yet; this view never reads the sensors itself"
@@ -1534,10 +1545,13 @@ class TelemetryHud(QWidget):
         age = self._last_sample_stale_s + elapsed
         interval = self._interval_text()
         if self._last_sample_stale_s > 0.0:
-            self._trace_header_label.setText(
+            held = (
                 f"notifying {interval}, holding a {age:.0f} s old reading so the card can sleep "
                 f"(longest real gap seen: {self._max_stale_s:.0f} s)"
             )
+            if self._last_deferred_reason:
+                held += f"\n{self._last_deferred_reason}"
+            self._trace_header_label.setText(held)
             return
         self._trace_header_label.setText(
             f"notifying {interval}, last real sensor read {age:.0f} s ago"

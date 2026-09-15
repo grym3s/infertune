@@ -683,6 +683,13 @@ class TelemetrySample:
     #: off idle sensor reads (docs/SAFETY.md S2/S4). 0.0 for a fresh
     #: live/asleep read; defaults to 0.0 for any wire message that omits it.
     stale_s: float = 0.0
+    #: Optional (docs/PROTOCOL.md): the daemon's own words for why it is
+    #: holding this reading instead of taking a fresh one, or None on a fresh
+    #: read. A view shows it as the reason a number is old, so nobody has to
+    #: guess whether a quiet fan reading means "stopped" or "not looked at"
+    #: (docs/SAFETY.md S2). Unknown/absent means the client was told nothing,
+    #: which it must render as nothing rather than as a reason.
+    read_deferred_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -698,6 +705,7 @@ class TelemetrySample:
             "vram_used_mb": self.vram_used_mb,
             "voltage_mv": self.voltage_mv,
             "stale_s": self.stale_s,
+            "read_deferred_reason": self.read_deferred_reason,
         }
 
     @classmethod
@@ -720,6 +728,7 @@ class TelemetrySample:
             vram_used_mb=d["vram_used_mb"],
             voltage_mv=d["voltage_mv"],
             stale_s=float(d.get("stale_s", 0.0)),
+            read_deferred_reason=d.get("read_deferred_reason"),
         )
 
 

@@ -22,7 +22,7 @@ The client and the daemon import it; neither may hand-write a message shape.
 | `get_limits` | `{gpu: str}` | `Limits` |
 | `get_state` | `{gpu: str}` | `GpuState` |
 | `get_telemetry` | `{gpu: str}` | `TelemetrySample` |
-| `subscribe` | `{gpu: str, hz: float}` (0.5–2.0) | `{subscribed: true}` then `telemetry` notifications (adaptive cadence: sensor reads slow to at most 1 per 9 s below 5 % busy, docs/SAFETY.md S2/S4, `stale_s` marks a repeated sample) |
+| `subscribe` | `{gpu: str, hz: float}` (0.5–2.0) | `{subscribed: true}` then `telemetry` notifications (adaptive cadence: sensor reads slow to at most 1 per 9 s below 5 % busy, and to at most 1 per 30 s while the OD fan table is released and the card is cool, docs/SAFETY.md S2/S4; `stale_s` marks a repeated sample and `read_deferred_reason` carries the daemon's own words for why it is holding one) |
 | `unsubscribe` | `{gpu: str}` | `{subscribed: false}` |
 | `set_power_cap` | `{gpu, watts: float}` | `GpuState` |
 | `set_voltage_offset` | `{gpu, mv: int}` | `GpuState` |
@@ -76,7 +76,8 @@ GpuState       {gpu, power_cap_w|null, voltage_offset_mv|null, clock_offset_mhz|
                 stock:bool, ts:float, verified_at:str|null (optional, default null)}
 TelemetrySample{gpu, ts:float, awake:bool, temp_c:{junction,edge,memory}|nulls,
                 power_w, fan_rpm, fan_pwm_pct, clock_mhz:{gfx,mem}, busy_pct,
-                vram_used_mb, voltage_mv, stale_s?:float (optional, default 0.0)}
+                vram_used_mb, voltage_mv, stale_s?:float (optional, default 0.0),
+                read_deferred_reason?:str|null (optional, default null)}
 Profile        {name, description, power_cap_w|null, voltage_offset_mv|null,
                 clock_offset_mhz|null, fan:{mode, pwm_pct|null, curve|null}|null,
                 created:str, source:"user"|"builtin"|"binner"}
@@ -121,6 +122,30 @@ Client-side rendering: every stamp is shown in local time. A stamp that carries
 an offset (a `Profile.created`, for instance) is converted to local rather than
 rendered verbatim, so two timestamps on one page never name the same moment on
 two different clocks.
+
+### `TelemetrySample.read_deferred_reason`: why a reading is being held
+
+A `telemetry` notification whose `stale_s > 0` repeats the daemon's last real
+reading rather than taking a new one, to hold the subscriber's notification
+cadence while it backs its sensor reads off (docs/SAFETY.md S2). That back-off
+has more than one reason, and they mean different things to a viewer:
+
+* the card is idle: the daemon reads sensors at most every
+  `IDLE_SENSOR_INTERVAL_S` (9 s) so the reads do not re-arm the card's
+  autosuspend, and the notification rate keeps the HUD live;
+* the OD fan table is released and the card is cool: the fan is the firmware's
+  and only a sleeping card stops it, so the daemon reads sensors at most every
+  `QUIET_SENSOR_INTERVAL_S` (30 s) and holds the last reading in between. While
+  this is in force the daemon polls only the PM files, so a card that has since
+  suspended is reported immediately as `awake: false` with nulls — the same
+  shape a suspended card always has — rather than as a stale fan RPM.
+
+`read_deferred_reason` is the daemon's own sentence for the case in force, on
+the sample it applies to, so a view can say *why* a number is old instead of
+leaving a held number looking current. `null` means the daemon said nothing
+(a fresh read, or a client from before the field existed) and a view must
+render nothing rather than inventing a reason. Additive and optional: a
+payload with the key removed parses with `null`.
 
 ## Errors (JSON-RPC `error.code`)
 

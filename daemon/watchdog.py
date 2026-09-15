@@ -60,6 +60,21 @@ released (`"r"` via fan mode auto) so the firmware's 0 RPM idle resumes. While
 released and cool nothing is written. The decision itself is pure
 (`shared.safety.evaluate_fan_engage`), and it runs on the telemetry this check
 already has: the controller never reads a sensor on its own account.
+
+The same gate answers the telemetry loop (`telemetry_quiet()`): while the table
+is released and the last reading is at or below the release point, the loop's
+sensor reads are the only thing keeping the card awake — a read lands, takes a
+runtime-PM reference, and re-arms the card's 5 s autosuspend, so at the 9 s
+idle floor the card sat in D0 for five seconds of every nine and the fan (which
+stops only in D3cold) never stopped. In that state the loop is told to hold its
+reads for `QUIET_SENSOR_INTERVAL_S` and to poll only the PM files in between,
+so a card that has finally suspended is reported as asleep at once. Nothing
+here claims that a card which is cool will stay cool: the reply is recomputed
+from the last decision every poll, a workload that starts is served by the
+firmware's own curve while the table is released, and a workload that makes the
+card busy is read at the busy cadence (its own `gpu_busy_percent` is what
+decides that), which is how the configured curve comes back within half a
+minute.
 """
 
 from __future__ import annotations
@@ -193,6 +208,13 @@ class _FanEngageState:
     committed: bool = False
     verified: bool = False
     last_action: str | None = None
+    #: The junction (or edge, when the junction was unreadable) of the last
+    #: sample this controller decided on, in °C, or None when it was decided
+    #: on a reading that did not exist. It is what `telemetry_quiet()`
+    #: answers the telemetry loop with: the reads that produced it are the
+    #: ones the daemon is deliberately NOT repeating while the table is
+    #: released and this temperature is at or below the release point.
+    last_junction_c: float | None = None
 
 
 def _is_transient_reapply_error(exc: BaseException) -> bool:
@@ -546,6 +568,7 @@ class Watchdog:
         junction = telemetry.temp_c.junction
         if junction is None:
             junction = telemetry.temp_c.edge
+        state.last_junction_c = junction
 
         decision = safety.evaluate_fan_engage(
             junction_c=junction,
@@ -610,6 +633,61 @@ class Watchdog:
         # silent about it only once).
         if decision.engaged and state.committed and state.last_action is None:
             state.last_action = "commit"
+
+    def telemetry_quiet(self, gpu: str) -> tuple[bool, str | None]:
+        """Whether the daemon should stop reading this GPU's sensors, and why.
+
+        `(True, reason)` means: the OD fan table is with the firmware, this
+        run knows that, and the last temperature it read is at or below the
+        release point. In that state a sensor read is not a measurement, it is
+        the thing that keeps the card awake. Measured on the R9700
+        (2026-09-15): every hwmon/`pp_*` read takes a runtime-PM reference and
+        re-arms the card's autosuspend, whose delay is
+        `power/autosuspend_delay_ms = 5000`, so a subscriber reading on the
+        nine-second idle floor still left the card in D0 for five seconds of
+        every nine and the fan never stopped. That is the own-goal the
+        telemetry loop must not commit: while the table is released the
+        firmware owns the fan, and a card allowed to sleep stops it entirely
+        (docs/SAFETY.md S2, docs/ACCEPTANCE-RADEONTUNE.md step 4b).
+
+        `(False, None)` means "read normally", and is the answer for every
+        state this is not exactly:
+          - the curve is committed: the user's points are driving the fan and
+            the temperature is what the gate decides on;
+          - a curve is configured but this run has not yet asserted which side
+            of the gate the table is on (the next poll does that);
+          - the last decision was made on a reading that did not exist: with
+            nothing to read the gate takes the engaged side, and so does this;
+          - the card is in the thermal emergency lock: the samples that clear
+            the lock are exactly the reads this would defer.
+
+        A card with no configured curve is quiet while it is cool: the daemon
+        never commits anything in that state, so there is no gate belief it
+        needs before it can stop being the thing that wakes the card.
+        """
+        state = self._fan_engage.get(gpu)
+        if state is None:
+            return False, None
+        if self._locked.get(gpu, False):
+            return False, None
+        if state.committed:
+            return False, None
+        last = self._state.last_applied(gpu)
+        curve_configured = bool(
+            last is not None and last.fan.mode == "curve" and last.fan.curve
+        )
+        if curve_configured and not state.verified:
+            return False, None
+        junction = state.last_junction_c
+        if junction is None:
+            return False, None
+        release_c = self._fan_engage_c - self._fan_hysteresis_c
+        if junction > release_c:
+            return False, None
+        return True, (
+            f"the OD fan table is with the firmware and the last reading was "
+            f"{junction:g} C, at or below the {release_c:g} C release point"
+        )
 
     async def _get_telemetry_for_check(self, gpu: str):
         """Return the `TelemetrySample` to run the thermal check against,

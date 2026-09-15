@@ -455,3 +455,58 @@ def test_no_data_placeholder_returns_when_the_gpu_selection_changes(qtbot):
     hud.set_gpu("gpu-1")
 
     assert hud.no_data_placeholder_visible() is True
+
+
+def test_hud_repeats_the_daemons_reason_for_holding_a_reading(qtbot):
+    """When the daemon holds a reading it says why, and the HUD repeats that
+    sentence rather than re-wording it: on a released, cool card the daemon
+    deliberately stops reading the sensors so the card can sleep, and the view
+    must be able to say that instead of leaving a stale fan number looking
+    like a current measurement (docs/SAFETY.md S2)."""
+    from shared.protocol import ClockSample, TempSample, TelemetrySample
+
+    hud = TelemetryHud()
+    qtbot.addWidget(hud)
+    hud.set_gpu("gpu-0")
+
+    reason = "the card is idle: the daemon reads its sensors at most once every 9 s"
+    hud.on_telemetry(
+        TelemetrySample(
+            gpu="gpu-0",
+            ts=1.0,
+            awake=True,
+            temp_c=TempSample(junction=28.0, edge=27.0, memory=28.0),
+            power_w=13.0,
+            fan_rpm=2043.0,
+            fan_pwm_pct=29.8,
+            clock_mhz=ClockSample(gfx=100.0, mem=500.0),
+            busy_pct=0.0,
+            vram_used_mb=1024.0,
+            voltage_mv=900.0,
+            stale_s=12.0,
+            read_deferred_reason=reason,
+        )
+    )
+
+    assert reason in hud._trace_header_label.text()
+    assert reason in hud._pm_rows["telemetry"].text()
+    assert "holding a" in hud._trace_header_label.text()
+
+    # A fresh read carries no reason, and the header says nothing extra.
+    hud.on_telemetry(
+        TelemetrySample(
+            gpu="gpu-0",
+            ts=2.0,
+            awake=True,
+            temp_c=TempSample(junction=29.0, edge=28.0, memory=29.0),
+            power_w=13.0,
+            fan_rpm=2044.0,
+            fan_pwm_pct=29.8,
+            clock_mhz=ClockSample(gfx=100.0, mem=500.0),
+            busy_pct=0.0,
+            vram_used_mb=1024.0,
+            voltage_mv=900.0,
+        )
+    )
+    assert reason not in hud._trace_header_label.text()
+    assert "last real sensor read" in hud._trace_header_label.text()

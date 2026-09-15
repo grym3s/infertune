@@ -41,6 +41,28 @@ drivers, the watchdog, and the GUI.
   `awake`/`stale_s` set (docs/PROTOCOL.md). With no subscriber at all, the
   poll loop reads only the four PM files above — never hwmon/pp_*/
   gpu_busy_percent/mem_info_* — until something subscribes.
+- A released, cool card is quieter still: 9 s is longer than the autosuspend
+  window but a read landing on a card that is *already* awake re-arms it
+  every time, so on the measured R9700 a subscriber kept the card in D0 for
+  the five seconds of every nine and the fan (which only stops in D3cold)
+  never stopped. While the fan table is released **and** the last reading is
+  at or below the engage-hysteresis point, the daemon reads sensors at most
+  once every 30 s (`QUIET_SENSOR_INTERVAL_S`), keeps notifying at the
+  subscribed rate with `stale_s` plus its own `read_deferred_reason`, and
+  polls only the PM files in between so a card that has gone to sleep is
+  reported asleep at once. While that is in force the firmware owns the fan
+  and the firmware's own curve is what protects the card, which is what makes
+  the longer window acceptable; a workload starting in that window gets the
+  configured curve within half a minute. The decision is the watchdog's
+  (`Watchdog.telemetry_quiet()`, in-memory, no hardware read) and it is never
+  quiet while the curve is committed, while the emergency lock is held, or on
+  a reading that does not exist.
+- `daemon_status` never probes hardware: the GPU id list comes from the
+  driver's cached discovery (`BaseDriver.known_gpu_ids()`), never from a
+  `list_gpus()` walk. The GUI polls this every 3 s, and a walk re-probes every
+  awake card — a burst of PM-referencing reads shorter than the 5 s
+  autosuspend window, i.e. the app holding the card awake (and its fan on) for
+  as long as it is open. That was measured on the R9700 on 2026-09-15.
 - Mutations on a sleeping GPU: validate against cached limits; if the write
   requires the card awake, return `GpuAsleep` unless the request carries
   `wake: true`.

@@ -299,6 +299,65 @@ the fan spinning at that temperature: both are exactly the behaviour the owner
 asked to end. `journalctl` is the primary evidence here, because the
 sysfs readback needs root.
 
+#### 4b.1 What the daemon itself was doing to hold the card awake (t_f9afb696)
+
+The state above (released table, cool card, fan still spinning while the app is
+open) had two daemon-side causes, both of them a read landing on an awake card
+more often than the 5 s autosuspend window:
+
+* `daemon_status` re-probed every card on every call (`driver.list_gpus()`),
+  and the GUI's Daemon page polls it every 3 s for as long as the app is open
+  (`DAEMON_STATUS_POLL_MS`). A probe of an awake card reads hwmon
+  (`temp*_label`, `power1_cap*`, `power1_cap_default`), `pp_od_clk_voltage`,
+  `gpu_od/fan_ctrl/fan_curve` and `mem_info_vram_total` — every one of those
+  takes a runtime-PM reference. That is the app holding the card in D0.
+* the subscriber telemetry loop read sensors on its 9 s idle floor, which is
+  longer than the autosuspend window only for a card that is already asleep: on
+  a card that is already awake, each read re-arms it, so the card sat in D0 for
+  five seconds of every nine and the fan (which stops only in D3cold) never
+  stopped.
+
+Fixed in the daemon: `daemon_status` answers from the driver's cached
+discovery (`BaseDriver.known_gpu_ids()`), and while the OD fan table is
+released **and** the last reading is at or below the release point the
+telemetry loop reads sensors at most once every 30 s
+(`QUIET_SENSOR_INTERVAL_S`), polling only the PM files in between, and reports
+the card as asleep (nulls, `read_deferred_reason` explaining why) the moment it
+suspends. `docs/SAFETY.md` S2 carries the rule; the read sets are pinned by
+`tests/test_pm_idle_safety.py`.
+
+**Status on 2026-09-15 12:11-12:16: could not be exercised end to end on this
+machine.** The R9700 was carrying the owner's own workload (llama.cpp router
+`--models-max 1` plus a resident 26.5 GiB model, still loaded at the time of
+writing), so the daemon's **eviction guard was holding the card awake on
+purpose** (`power/control=on`, `holding: true`, 28 497 035 264 bytes held by 2
+DRM clients) and the card never suspended. Paired measurement, 25 s apart,
+150 s per window, `ss` for the socket, sysfs for the card — the fan is
+identical with the app open and with the app closed, because in both windows
+the card is awake for a reason that has nothing to do with telemetry:
+
+```
+APP OPEN (GUI pid 95864 connected)                     APP CLOSED (connection gone)
+12:11:02  2052 rpm  43 C  busy 0   control=on  active   12:13:45  2050 rpm  38 C  busy 0   control=on  active
+12:11:27  2051 rpm  42 C  busy 0   control=on  active   12:14:10  2049 rpm  35 C  busy 0   control=on  active
+12:11:52  2049 rpm  39 C  busy 0   control=on  active   12:14:35  2172 rpm  62 C  busy 100 control=on  active
+12:12:17  2116 rpm  50 C  busy 30  control=on  active   12:15:00  2662 rpm  46 C  busy 0   control=on  active
+12:12:42  2783 rpm  54 C  busy 29  control=on  active   12:15:25  2050 rpm  41 C  busy 0   control=on  active
+12:13:07  2092 rpm  43 C  busy 0   control=on  active   12:15:50  2050 rpm  37 C  busy 0   control=on  active
+power/runtime_suspended_time: 1404981 s, unchanged across both windows (>= 20 min without a single suspend)
+```
+
+To finish this step, take the reading with the card free: no client holding
+VRAM above the guard's margin (stop the model servers, or wait for the guard's
+`holding` to read false), the daemon restarted from this checkout so the fix is
+in the running process, and nothing else sampling the card
+(`pgrep -af 'amdgpu_top|radeontop|nvtop'; fuser /dev/dri/renderD128`). Then
+repeat the two windows above and expect: with the app open, `runtime_status`
+going `suspended` about 5 s after the last read and `fan1_input` unavailable in
+that state (the fan is not driven), `runtime_suspended_time` climbing; and the
+app's telemetry showing `awake: false` with the daemon's `read_deferred_reason`
+for the hold.
+
 ### Step 5: undervolt and power cap
 
 ```sh
