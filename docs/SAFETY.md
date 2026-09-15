@@ -63,9 +63,34 @@ drivers, the watchdog, and the GUI.
   awake card — a burst of PM-referencing reads shorter than the 5 s
   autosuspend window, i.e. the app holding the card awake (and its fan on) for
   as long as it is open. That was measured on the R9700 on 2026-09-15.
-- Mutations on a sleeping GPU: validate against cached limits; if the write
-  requires the card awake, return `GpuAsleep` unless the request carries
-  `wake: true`.
+- Mutations on a sleeping GPU: return `GpuAsleep` unless the request carries
+  `wake: true`, and a request that carries it **resumes the card for real**
+  before touching anything. `wake: true` used to only skip that refusal, so
+  the next hwmon/`pp_*` access failed with EBUSY on the D3cold card and the
+  error's own advice ("wake it before mutating state, or pass wake=true")
+  pointed at something that did not work.
+- The resume uses the one interface userspace has and the daemon may write:
+  `power/control=on`, which disables runtime PM for the device and makes the
+  runtime-PM core resume it (`pm_runtime_forbid()` -> `__pm_runtime_resume()`).
+  The daemon then waits for the PM-safe `power/runtime_status` to read
+  `active`, waits `WAKE_SETTLE_S` (350 ms, the measured window after a D3cold
+  exit), runs the mutation, and releases the hold by writing back the value it
+  found, so the card is left on the runtime PM it had (normally `auto`) and
+  autosuspends again. The forbidden `/dev/dri/*` open stays forbidden: a DRM
+  client is not a wake mechanism the daemon may use.
+- `power/control` has two holders with different lifetimes, reference-counted
+  per GPU (`LinuxSysfsDriver._pm_holds`): the eviction guard's long hold (S7)
+  and a `wake: true` mutation's momentary one. A release that still has a
+  holder writes nothing, and a first hold that finds the file already `on`
+  writes nothing and never releases somebody else's hold. A wake that fails
+  releases only its own hold and writes nothing else.
+- A resume the daemon cannot perform is reported as itself: `GpuAsleep`
+  naming the state it read (`power/runtime_status`, `power_state`), what the
+  resume attempt was, what the card reads now, and the one remedy left to the
+  operator (a process that opens the card, `/dev/dri/renderD*`).
+- A `wake: true` request keeps the S1 range check the sleeping path had: once
+  the wake has brought the card up it is probed, so the value is validated
+  against the **live** driver ranges rather than the cached ones.
 - Identify GPUs by vendor/device/subsystem (+ PCI address as an id string
   discovered at runtime); never by `card0`/`card1` numbers.
 
@@ -237,7 +262,9 @@ VRAM than GTT could absorb inside the resume path.
   result never drops an existing hold.
 - The guard only ever writes `power/control`; it never touches fan, voltage or
   power cap, so it can never block or suppress the S1 thermal emergency
-  response.
+  response. It shares that one file with the momentary wake hold of S2, which
+  is why both holds are reference-counted (neither release can drop the
+  other's).
 - `EVICT_GUARD` (default 1, enabled) and `EVICT_GUARD_MARGIN` (default 0.90)
   are read from the daemon's KEY=VALUE config file
   (`daemon/config.py`, default `/etc/tunerd/tunerd.conf`); an invalid value

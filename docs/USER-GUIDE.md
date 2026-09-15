@@ -99,6 +99,13 @@ radeontune-cli fan curve-set "30:20,60:40,90:85"
 Add `--mock` to any command to talk to the dev/mock endpoint instead of a
 real daemon; add `--json` for machine-readable output.
 
+The mutating commands wake a sleeping card by default: if the GPU is
+runtime-suspended, the daemon resumes it (a momentary `power/control=on`
+hold), applies the change, and releases it, and the CLI prints that it did
+(`<gpu> was runtime-suspended: tunerd resumed it ...`). Pass `--no-wake` to
+get the refusal instead, which is what you want when you are checking what
+the daemon would do to an idle card without touching its power state.
+
 ## Troubleshooting
 
 - **"cannot connect to tunerd" / exit code 2 from the CLI** — no daemon is

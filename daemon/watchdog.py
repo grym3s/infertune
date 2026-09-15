@@ -1037,9 +1037,12 @@ class Watchdog:
 
         The guard holds the card awake while VRAM in use is at or above the
         configured margin of total GTT, and drops the hold once usage falls
-        back below the release threshold. It is the only thing that writes
-        `power/control`; it never touches fan, voltage or power cap, so it
-        cannot override, block or suppress the thermal emergency response
+        back below the release threshold. It is the only policy holder of
+        `power/control`: the driver also takes a momentary hold there to resume
+        a sleeping card for a `wake=true` mutation (docs/SAFETY.md S2), and the
+        two are reference-counted so neither release can drop the other's. The
+        guard never touches fan, voltage or power cap, so it cannot override,
+        block or suppress the thermal emergency response
         above (which, if anything, wants the card awake so the fan can be
         driven).
 

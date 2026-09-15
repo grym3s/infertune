@@ -27,7 +27,9 @@ behaviour (docs/SAFETY.md S2/S4):
     the watchdog's existing wake detector, and never on a new timer or a
     periodic poll;
   - a method that needs a still-unknown limit refuses by name rather than
-    validating against a default or a fabricated range;
+    validating against a default or a fabricated range, and resumes the card
+    itself when the request carries `wake=true` (which is what makes the
+    limits readable in the first place);
   - a read failure is logged and neither the daemon nor the watchdog task
     stops serving.
 
@@ -378,46 +380,63 @@ async def test_the_wake_fill_in_is_not_a_timer_and_runs_once_per_wake(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_a_method_needing_a_still_unknown_limit_refuses_and_names_it(tmp_path):
+def test_a_method_needing_an_unknown_limit_refuses_without_wake_and_fills_it_in_with_wake(tmp_path):
     """A card discovered asleep has no known power cap range and no known OD
-    range. A mutation that needs one must refuse, naming the limit and saying
-    the card is asleep, instead of validating against a default or a
-    fabricated range (docs/SAFETY.md S1/S2)."""
+    range, so a mutation that needs one cannot validate against anything.
+
+    Without `wake` it must refuse, naming the state it read and the reason
+    (docs/SAFETY.md S1/S2), and write nothing. With `wake=true` the daemon
+    resumes the card itself, which is what makes those ranges readable at all,
+    so the same call then proceeds against live limits. The refusal was always
+    a statement about the card being down, never a verdict on the value.
+    """
     sysfs_root = build_fake_sysfs(tmp_path, discrete_suspended=True)
-    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False)
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False, wake_settle_s=0.0)
     driver.list_gpus()
 
     handle = driver._handles[DISCRETE_PCI_ID]
     assert handle.hwmon_dir is not None
     cap_path = handle.hwmon_dir / "power1_cap"
-    cap_before = cap_path.read_text()
+    # The cap attribute cannot be read while the card is down (measured:
+    # EBUSY), so compare the bytes through a plain Path, which is outside the
+    # fake's runtime-PM model.
+    cap_before = pathlib.Path(str(cap_path)).read_text()
 
     with pytest.raises(JsonRpcError) as cap_error:
-        driver.set_power_cap(DISCRETE_PCI_ID, 200.0, wake=True)
+        driver.set_power_cap(DISCRETE_PCI_ID, 200.0)
     assert cap_error.value.code == ERROR_GPU_ASLEEP
     cap_message = str(cap_error.value)
-    assert "power cap range" in cap_message
-    assert "power1_cap_min" in cap_message
-    assert "asleep" in cap_message
-    assert cap_path.read_text() == cap_before, "a refused mutation must not write anything"
+    assert "power/runtime_status reads 'suspended'" in cap_message
+    assert "hwmon and OD attributes cannot be read" in cap_message
+    assert "wake=true" in cap_message
+    assert pathlib.Path(str(cap_path)).read_text() == cap_before, "a refused mutation must not write anything"
 
     with pytest.raises(JsonRpcError) as voltage_error:
-        driver.set_voltage_offset(DISCRETE_PCI_ID, -100, wake=True)
+        driver.set_voltage_offset(DISCRETE_PCI_ID, -100)
     assert voltage_error.value.code == ERROR_GPU_ASLEEP
-    assert "voltage offset range" in str(voltage_error.value)
-    assert "asleep" in str(voltage_error.value)
+    assert "runtime-suspended" in str(voltage_error.value)
 
     with pytest.raises(JsonRpcError) as clock_error:
-        driver.set_clock_offset(DISCRETE_PCI_ID, -50, wake=True)
+        driver.set_clock_offset(DISCRETE_PCI_ID, -50)
     assert clock_error.value.code == ERROR_GPU_ASLEEP
-    assert "clock offset range" in str(clock_error.value)
-    assert "asleep" in str(clock_error.value)
+    assert "runtime-suspended" in str(clock_error.value)
 
-    # And the limits themselves stay honestly unknown, never defaulted.
+    # And the limits themselves stay honestly unknown while it sleeps, never
+    # defaulted.
     limits = driver.get_limits(DISCRETE_PCI_ID)
     assert limits.power_cap_w.min is None
     assert limits.power_cap_w.default is None
     assert limits.unknown_reasons
+
+    # With wake=true the daemon resumes the card, the probe fills the ranges
+    # in, and the mutation lands.
+    state = driver.set_power_cap(DISCRETE_PCI_ID, 200.0, wake=True)
+    assert state.power_cap_w == 200.0
+    assert driver.is_awake(DISCRETE_PCI_ID) is True
+    filled = driver.get_limits(DISCRETE_PCI_ID)
+    assert filled.power_cap_w.min is not None
+    assert filled.power_cap_w.max is not None
+    assert not filled.unknown_reasons.get("power_cap_range_w")
 
 
 def test_a_read_failure_while_active_is_logged_and_degrades_that_field(tmp_path, caplog):

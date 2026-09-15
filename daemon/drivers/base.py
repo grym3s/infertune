@@ -157,7 +157,16 @@ class BaseDriver(ABC):
     @abstractmethod
     def set_power_cap(self, gpu: str, watts: float, *, wake: bool = False) -> GpuState:
         """Set the power cap in watts. Raises OutOfRange, Unsupported (if the
-        driver reports no power-cap range), GpuAsleep, or DriverError."""
+        driver reports no power-cap range), GpuAsleep, or DriverError.
+
+        `wake` is part of every mutation's contract (docs/SAFETY.md S2): a
+        `wake=False` request on a runtime-suspended GPU raises GpuAsleep, and
+        a `wake=True` request means the driver resumes the card *itself*
+        before it writes (`LinuxSysfsDriver` holds `power/control` on for the
+        duration and releases it afterwards; the mock driver wakes its model)
+        rather than attempting a write it knows will fail. See docs/PROTOCOL.md
+        for the client-facing form of this.
+        """
         raise NotImplementedError
 
     @abstractmethod

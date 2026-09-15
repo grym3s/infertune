@@ -795,36 +795,171 @@ def test_get_state_will_not_cover_a_cached_tunable_with_a_fresh_stamp(tmp_path, 
     )
 
 
-def test_mutation_on_suspended_gpu_with_wake_true_validates_against_cache_and_writes(tmp_path):
+def test_mutation_on_suspended_gpu_with_wake_true_resumes_it_then_writes(tmp_path):
+    """docs/SAFETY.md S2: `wake=true` on a runtime-suspended card resumes the
+    card and only then mutates it.
+
+    The fake card refuses hwmon access with EBUSY while it is suspended, as
+    the hardware does, so a write that succeeds here is proof the resume
+    happened. Before this, `wake=true` only skipped the refusal, and the
+    access that followed failed with EBUSY on the D3cold card (the reported
+    defect). Without `wake` the mutation is refused, naming the state, the
+    reason and the remedies that work, and the card is left untouched.
+    """
     sysfs_root = build_fake_sysfs(tmp_path, discrete_suspended=False)
     state = DaemonState(str(tmp_path / "state"))
     warm_driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False, state=state)
     warm_driver.list_gpus()
-    warm_driver.get_limits(DISCRETE_PCI_ID)  # populate the cache while awake
+    warm_driver.get_limits(DISCRETE_PCI_ID)  # populate the range cache while awake
 
-    status_path = sysfs_root / "bus" / "pci" / "devices" / DISCRETE_PCI_ID / "power" / "runtime_status"
+    device_dir = sysfs_root / "bus" / "pci" / "devices" / DISCRETE_PCI_ID
+    status_path = device_dir / "power" / "runtime_status"
+    power_state_path = device_dir / "power_state"
+    control_path = device_dir / "power" / "control"
     status_path.write_text("suspended\n")
+    power_state_path.write_text("D3cold\n")
 
-    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False, state=state)
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False, state=state, wake_settle_s=0.0)
     driver.list_gpus()
 
-    # Without wake=True: GpuAsleep.
+    # Without wake: GpuAsleep, and nothing on the card changes.
     with pytest.raises(JsonRpcError) as exc_info:
         driver.set_power_cap(DISCRETE_PCI_ID, 220.0)
     assert exc_info.value.code == ERROR_GPU_ASLEEP
+    message = str(exc_info.value)
+    assert "power/runtime_status reads 'suspended'" in message
+    assert "D3cold" in message
+    assert "EBUSY" in message
+    assert "wake=true" in message
+    assert "initialises the card" in message
+    assert status_path.read_text().strip() == "suspended", "a refusal must not wake the card"
+    assert control_path.read_text().strip() == "auto", "and must not take a PM hold"
 
-    # Out-of-cached-range with wake=True: rejected before any write.
-    with pytest.raises(JsonRpcError):
+    # Out of the reported range with wake=True: the daemon resumes the card
+    # first, and the value is still refused against the live range.
+    with pytest.raises(JsonRpcError) as range_error:
         driver.set_power_cap(DISCRETE_PCI_ID, 5000.0, wake=True)
+    assert range_error.value.name == "OutOfRange"
+    assert status_path.read_text().strip() == "active", "the wake precedes the validation"
+    assert control_path.read_text().strip() == "auto", "the wake hold is released on failure too"
 
-    # In-range with wake=True: the write proceeds (a sysfs write wakes the
-    # real card; the fake sysfs just lets the write land regardless of the
-    # "suspended" marker, matching real amdgpu behaviour).
+    # In range with wake=True: resumed, written, read back, hold released.
+    status_path.write_text("suspended\n")  # a fresh autosuspend
+    power_state_path.write_text("D3cold\n")
     result = driver.set_power_cap(DISCRETE_PCI_ID, 220.0, wake=True)
     assert result.power_cap_w == 220.0
+    assert result.runtime_pm.status == "active"
+    assert control_path.read_text().strip() == "auto"
+    assert driver._pm_holds.get(DISCRETE_PCI_ID, 0) == 0, "no wake hold is leaked"
 
 
-def test_mutation_voltage_offset_asleep_wake_true_validates_and_writes(tmp_path):
+def test_wake_true_holds_power_control_across_the_write_then_releases_it(tmp_path, monkeypatch):
+    """The wake is a hold the daemon takes and gives back: `power/control=on`
+    before the mutation, the value it found (`auto`) after it, so the card
+    can autosuspend again and the fan can stop."""
+    sysfs_root = build_fake_sysfs(tmp_path, discrete_suspended=True)
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False, wake_settle_s=0.0)
+    driver.list_gpus()
+
+    writes: list[tuple[str, str]] = []
+    real_write = driver.write_sysfs
+
+    def recording_write(path, value):
+        writes.append((path.name, value.strip()))
+        return real_write(path, value)
+
+    monkeypatch.setattr(driver, "write_sysfs", recording_write)
+    driver.set_power_cap(DISCRETE_PCI_ID, 220.0, wake=True)
+
+    assert ("control", "on") in writes
+    assert ("control", "auto") in writes
+    assert (
+        writes.index(("control", "on"))
+        < writes.index(("power1_cap", "220000000"))
+        < writes.index(("control", "auto"))
+    ), writes
+
+
+def test_a_wake_that_does_not_resume_reports_it_and_changes_nothing(tmp_path):
+    """The honest failure: the daemon reports its own resume attempt and what
+    the card reads now, writes no attribute, and releases the hold it took.
+
+    A card whose `power/control=on` write does not bring it up (a resume the
+    runtime-PM core could not complete) is the case the error message has to
+    be true about, because that is where the old message sent the operator to
+    do the thing that does not work.
+    """
+    sysfs_root = build_fake_sysfs(tmp_path, discrete_suspended=True, control_resumes=False)
+    driver = LinuxSysfsDriver(
+        sysfs_root=sysfs_root, require_root=False, wake_settle_s=0.0, wake_timeout_s=0.0
+    )
+    driver.list_gpus()
+
+    device_dir = sysfs_root / "bus" / "pci" / "devices" / DISCRETE_PCI_ID
+    cap_file = device_dir / "hwmon" / "hwmon0" / "power1_cap"
+    control_path = device_dir / "power" / "control"
+    # Read the cap through a plain Path: the fake's PM model (which is what
+    # makes the driver's own read fail with EBUSY here) is not this test's
+    # subject, and the point is to compare the bytes afterwards.
+    cap_before = pathlib.Path(str(cap_file)).read_text()
+
+    with pytest.raises(JsonRpcError) as exc_info:
+        driver.set_power_cap(DISCRETE_PCI_ID, 220.0, wake=True)
+
+    assert exc_info.value.code == ERROR_GPU_ASLEEP
+    message = str(exc_info.value)
+    assert "could not resume it" in message
+    assert "did not bring it up" in message
+    assert "Nothing has been changed" in message
+    assert pathlib.Path(str(cap_file)).read_text() == cap_before
+    assert control_path.read_text().strip() == "auto", "the failed wake released its hold"
+    assert driver._pm_holds.get(DISCRETE_PCI_ID, 0) == 0, "no hold is leaked"
+
+
+def test_releasing_one_pm_hold_keeps_the_other_holders(tmp_path):
+    """The eviction guard's hold and a wake's hold are reference-counted, so
+    neither can release the other's (docs/SAFETY.md S7: a hold dropped while
+    a model is resident lets the card suspend, which is the freeze hazard)."""
+    sysfs_root = build_fake_sysfs(tmp_path)
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False)
+    driver.list_gpus()
+    control_path = sysfs_root / "bus" / "pci" / "devices" / DISCRETE_PCI_ID / "power" / "control"
+
+    driver.set_pm_hold(DISCRETE_PCI_ID, True)  # the eviction guard's hold
+    assert control_path.read_text().strip() == "on"
+    driver.set_pm_hold(DISCRETE_PCI_ID, True)  # a second holder
+    driver.set_pm_hold(DISCRETE_PCI_ID, False)  # that one lets go
+    assert control_path.read_text().strip() == "on", "the guard's hold must survive"
+    driver.set_pm_hold(DISCRETE_PCI_ID, False)
+    assert control_path.read_text().strip() == "auto"
+
+
+def test_a_failed_wake_never_releases_a_hold_it_did_not_take(tmp_path):
+    """`power/control` reading `on` when the first hold is taken is somebody
+    else's hold (an operator, or the sibling daemon of docs/SAFETY.md S8).
+    The release writes the value it found, so it leaves that one alone.
+
+    The card is built with `control_resumes=False` so the `on` written below
+    does not bring it up: that stands for the card being held while it is
+    still down (a suspend in flight, or a resume the runtime-PM core could not
+    complete), which is the state where the two facts have to be told apart.
+    """
+    sysfs_root = build_fake_sysfs(tmp_path, discrete_suspended=True, control_resumes=False)
+    driver = LinuxSysfsDriver(
+        sysfs_root=sysfs_root, require_root=False, wake_settle_s=0.0, wake_timeout_s=0.0
+    )
+    driver.list_gpus()
+    control_path = sysfs_root / "bus" / "pci" / "devices" / DISCRETE_PCI_ID / "power" / "control"
+    control_path.write_text("on\n")  # an existing hold, card still down
+
+    with pytest.raises(JsonRpcError) as exc_info:
+        driver.set_power_cap(DISCRETE_PCI_ID, 220.0, wake=True)
+
+    assert exc_info.value.code == ERROR_GPU_ASLEEP
+    assert control_path.read_text().strip() == "on", "somebody else's hold is not ours to release"
+
+
+def test_mutation_voltage_offset_asleep_wake_true_resumes_and_writes(tmp_path):
     sysfs_root = build_fake_sysfs(tmp_path, discrete_suspended=False)
     state = DaemonState(str(tmp_path / "state"))
     warm_driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False, state=state)
@@ -833,7 +968,7 @@ def test_mutation_voltage_offset_asleep_wake_true_validates_and_writes(tmp_path)
 
     status_path = sysfs_root / "bus" / "pci" / "devices" / DISCRETE_PCI_ID / "power" / "runtime_status"
     status_path.write_text("suspended\n")
-    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False, state=state)
+    driver = LinuxSysfsDriver(sysfs_root=sysfs_root, require_root=False, state=state, wake_settle_s=0.0)
     driver.list_gpus()
 
     with pytest.raises(JsonRpcError) as exc_info:

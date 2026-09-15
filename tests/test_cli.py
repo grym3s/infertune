@@ -213,3 +213,62 @@ async def test_cannot_connect_exit_code_2_with_launch_hint(tmp_path, capsys):
     assert code == cli.EXIT_CANNOT_CONNECT
     assert "cannot connect" in captured.err
     assert "daemon.tunerd" in captured.err
+
+
+def _pin_asleep(driver, gpu: str):
+    """Force the mock GPU into runtime-suspended and keep it there: pin the
+    simulated load below the idle threshold so the driver's own `_step()`
+    (called on every `get_state`/`set_*` round trip) does not wake it back up
+    (the pattern tests/test_oc_sliders.py uses for the same reason)."""
+    driver.set_test_load_override(gpu, 5.0)
+    model = driver._model(gpu)
+    model.awake = False
+    model.last_active_ts = model.last_step_ts - 999.0
+    return model
+
+
+@pytest.mark.asyncio
+async def test_set_power_cap_wakes_a_sleeping_card_and_says_so(daemon_env, capsys):
+    """docs/PROTOCOL.md error 1005: the client offers "wake and apply", so a
+    `set` on a runtime-suspended card succeeds, and the terminal says the
+    daemon resumed the card rather than waking it silently."""
+    server, driver, socket_path, gpu_ids, stopped = daemon_env
+    gpu = gpu_ids[0]
+    model = _pin_asleep(driver, gpu)
+
+    code = await _run_cli(["--socket", socket_path, "--gpu", gpu, "set", "power-cap", "200"], capsys)
+    out = capsys.readouterr().out
+    assert code == cli.EXIT_OK
+    assert model.awake is True, "the daemon must have resumed the card"
+    assert "was runtime-suspended" in out
+    assert "200.0" in out
+
+
+@pytest.mark.asyncio
+async def test_set_power_cap_json_stays_parseable_when_it_wakes(daemon_env, capsys):
+    server, driver, socket_path, gpu_ids, stopped = daemon_env
+    gpu = gpu_ids[0]
+    _pin_asleep(driver, gpu)
+
+    code = await _run_cli(
+        ["--socket", socket_path, "--gpu", gpu, "--json", "set", "power-cap", "200"], capsys
+    )
+    out = capsys.readouterr().out
+    assert code == cli.EXIT_OK
+    assert json.loads(out)["power_cap_w"] == 200.0
+
+
+@pytest.mark.asyncio
+async def test_set_power_cap_no_wake_refuses_with_the_gpu_asleep_error(daemon_env, capsys):
+    """`--no-wake` asks for the refusal instead, and the card stays down."""
+    server, driver, socket_path, gpu_ids, stopped = daemon_env
+    gpu = gpu_ids[0]
+    model = _pin_asleep(driver, gpu)
+
+    code = await _run_cli(
+        ["--socket", socket_path, "--gpu", gpu, "set", "power-cap", "200", "--no-wake"], capsys
+    )
+    captured = capsys.readouterr()
+    assert code == cli.EXIT_ERROR
+    assert "GpuAsleep" in captured.err
+    assert model.awake is False, "a refused mutation must not wake the card"

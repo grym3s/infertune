@@ -38,6 +38,24 @@ card is provably active; existence *checks* (`Path.exists()`/`stat()`, never
 `read_text()`) on those same files are PM-safe and used for best-effort
 capability detection on a card seen asleep before its first full probe.
 
+Waking a sleeping card (docs/SAFETY.md S2). The four PM-safe files are the
+*only* interface the daemon has to resume a card: S2 forbids opening
+`/dev/dri/*`, and reading hwmon/`pp_*` on a powered-down card does not resume
+it, it fails with `EBUSY` (measured on the R9700: `hwmon/hwmon3/power1_cap`
+returns EBUSY while `power_state` reads D3cold). `power/control` is that
+interface: writing `on` to it disables runtime PM for the device and the
+runtime-PM core resumes it (`pm_runtime_forbid()` -> `__pm_runtime_resume()`,
+`drivers/base/power/runtime.c`), which is the same write the eviction guard
+uses to hold a card awake (S7). A mutation carrying `wake: true` therefore
+takes a short hold on `power/control`, waits for `power/runtime_status` to
+read `active` (PM-safe, and reading it does not wake the card: 20 reads at
+0.5 s in D3cold left the card asleep), settles for `WAKE_SETTLE_S`, does its
+work, and releases the hold. The release writes back the value the first hold
+found, so a card is left on whatever runtime PM it had: normally `auto`, and
+it autosuspends again a few seconds later. Holds are reference-counted per
+GPU (`_pm_holds`), so this momentary hold can neither release nor be released
+by the eviction guard's hold.
+
 One exception is deliberate and documented (docs/SAFETY.md S7): the eviction
 guard's VRAM-in-use measurement does not come from `mem_info_vram_used` at
 all, because reading that attribute takes a runtime-PM reference and re-arms
@@ -117,11 +135,13 @@ is reported rather than assumed.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import logging
 import os
 import pathlib
 import re
+import threading
 import time
 from dataclasses import dataclass, field, replace as dataclasses_replace
 from typing import TYPE_CHECKING
@@ -175,6 +195,27 @@ VENDOR_PRODUCT_TABLE: dict[str, str] = {
 #: docs/SAFETY.md S2: the only files read while `power/runtime_status` is
 #: "suspended".
 _PM_SAFE_FILES = ("power/runtime_status", "power_state", "power/control", "power/runtime_suspended_time")
+
+#: How long a `wake=True` mutation waits for the `power/control=on` write to
+#: bring `power/runtime_status` to `active` before it gives up and reports the
+#: failure honestly. Five seconds is deliberately generous next to the
+#: measured cost of a D3cold exit (the watchdog's `WAKE_SETTLE_S` was measured
+#: as the usable point after a wake, and a natural wake put the card at
+#: `active` well inside a second), because the alternative to waiting is
+#: reporting a false failure on a card that is still coming up.
+WAKE_TIMEOUT_S = 5.0
+
+#: Poll interval while waiting for that resume. `power/runtime_status` is one
+#: of the four PM-safe files, so polling it is free: it neither wakes the card
+#: nor re-arms its autosuspend timer.
+WAKE_POLL_S = 0.05
+
+#: Measured on the R9700 under runtime PM: 350 ms after a D3cold exit is
+#: enough for the device to answer again, so the first hwmon/OD access after a
+#: wake waits this long. The same measurement is `watchdog.WAKE_SETTLE_S`; the
+#: value is repeated here rather than imported so the driver does not depend on
+#: the watchdog.
+WAKE_SETTLE_S = 0.35
 
 _TEMP_LABELS = ("edge", "junction", "mem")
 
@@ -289,6 +330,8 @@ class LinuxSysfsDriver(BaseDriver):
         require_root: bool = True,
         state: "DaemonState | None" = None,
         proc_root: str | os.PathLike = "/proc",
+        wake_settle_s: float = WAKE_SETTLE_S,
+        wake_timeout_s: float = WAKE_TIMEOUT_S,
     ):
         self._root = sysfs_root if isinstance(sysfs_root, pathlib.PurePath) else pathlib.Path(sysfs_root)
         self._pci_devices_dir = self._root / "bus" / "pci" / "devices"
@@ -318,6 +361,21 @@ class LinuxSysfsDriver(BaseDriver):
         #: cleared whenever the card is next seen suspended so the next
         #: wake triggers exactly one refresh (comment thread item (b)).
         self._awake_refreshed: set[str] = set()
+        #: Number of live runtime-PM holds this driver has taken per GPU, and
+        #: the `power/control` value to write back when the last one goes away.
+        #: Two callers take holds: the eviction guard (a long hold, S7) and a
+        #: `wake=True` mutation (a momentary one). Reference-counting them is
+        #: what stops either from releasing the other's hold: a released hold
+        #: that another caller still wants would let a card with a resident
+        #: model runtime-suspend, which is the freeze hazard of S7.
+        self._pm_holds: dict[str, int] = {}
+        self._pm_hold_restore: dict[str, str] = {}
+        #: Serialises the read-modify-write on `power/control`. Driver calls
+        #: run on executor threads (`IpcServer._call_driver`), so the guard's
+        #: hold and a wake can genuinely interleave.
+        self._pm_hold_lock = threading.Lock()
+        self._wake_settle_s = wake_settle_s
+        self._wake_timeout_s = wake_timeout_s
 
     # -----------------------------------------------------------------
     # Low-level sysfs I/O (every read/write funnels through these two so
@@ -1041,9 +1099,20 @@ class LinuxSysfsDriver(BaseDriver):
         return value
 
     def set_pm_hold(self, gpu: str, hold: bool) -> None:
-        """Hold `gpu` awake (`hold=True`) or restore runtime PM
-        (`hold=False`) by writing `power/control`, per docs/SAFETY.md S2 /
-        the eviction guard contract."""
+        """Take (`hold=True`) or release one hold on `gpu`'s runtime PM by
+        writing `power/control`, per docs/SAFETY.md S2 / S7 and the eviction
+        guard contract.
+
+        Holds are reference-counted per GPU (`_pm_holds`), because this
+        driver has two independent holders: the eviction guard's long hold and
+        the momentary hold a `wake=True` mutation takes to get a sleeping card
+        up. Releasing one hold leaves the other in force, and the value on
+        disk is restored only when the count returns to zero. A `hold=False`
+        for a GPU this driver holds no hold on is a no-op rather than a blind
+        write of `auto`: the value on disk may belong to an operator or to
+        another daemon (docs/SAFETY.md S8), and this driver never releases a
+        hold it did not take.
+        """
         handle = self._get_handle(gpu)
         self._require_root()
         control_path = handle.device_dir / "power" / "control"
@@ -1052,7 +1121,51 @@ class LinuxSysfsDriver(BaseDriver):
                 ERROR_UNSUPPORTED,
                 f"GPU {gpu} has no power/control attribute; cannot hold runtime PM",
             )
-        self.write_sysfs(control_path, "on" if hold else "auto")
+        with self._pm_hold_lock:
+            if hold:
+                self._pm_hold_acquire(handle, control_path)
+            else:
+                self._pm_hold_release(handle, control_path)
+
+    def _pm_hold_acquire(self, handle: _GpuHandle, control_path: pathlib.Path) -> None:
+        """Take one hold on `handle` (caller holds `_pm_hold_lock`).
+
+        The `power/control` value found at the 0 -> 1 transition is remembered
+        and is what the matching release writes back. A value that already
+        reads `on` is left alone: the card is held awake by someone else, and
+        this hold only records that it also wants the card up.
+        """
+        held = self._pm_holds.get(handle.pci_id, 0)
+        if held == 0:
+            current, _reason = self._read_optional(control_path)
+            restore = current or "auto"
+            if current != "on":
+                self.write_sysfs(control_path, "on")
+                log.info(
+                    "holding %s awake for runtime PM (power/control=on, was %r)",
+                    handle.pci_id,
+                    current,
+                )
+            self._pm_hold_restore[handle.pci_id] = restore
+        self._pm_holds[handle.pci_id] = held + 1
+
+    def _pm_hold_release(self, handle: _GpuHandle, control_path: pathlib.Path) -> None:
+        """Release one hold on `handle` (caller holds `_pm_hold_lock`)."""
+        held = self._pm_holds.get(handle.pci_id, 0)
+        if held <= 0:
+            return
+        held -= 1
+        self._pm_holds[handle.pci_id] = held
+        if held:
+            return
+        restore = self._pm_hold_restore.pop(handle.pci_id, "auto")
+        if restore == "on":
+            # The card was already held when the first hold was taken, so
+            # this is somebody else's hold and it stays: writing `auto` here
+            # would drop it behind their back.
+            return
+        self.write_sysfs(control_path, restore)
+        log.info("released the runtime-PM hold on %s (power/control=%s)", handle.pci_id, restore)
 
     # -----------------------------------------------------------------
     # Limits / state / telemetry
@@ -1494,21 +1607,142 @@ class LinuxSysfsDriver(BaseDriver):
     # on failure -> return read-back GpuState)
     # -----------------------------------------------------------------
 
-    def _assert_awake_for_mutation(self, handle: _GpuHandle, wake: bool = False) -> bool:
-        """Returns whether the GPU was awake. Raises GpuAsleep unless the
-        card is awake or the caller passed `wake=True` (docs/SAFETY.md S2:
-        "if the write path needs the card awake, raise GpuAsleep unless
-        params carry wake:true")."""
-        awake, _, _ = self._read_pm_state(handle)
-        if not awake and not wake:
-            raise JsonRpcError(ERROR_GPU_ASLEEP, f"GPU {handle.pci_id} is runtime-suspended; wake it before mutating state, or pass wake=true")
-        # Note: this driver cannot programmatically force a wake through
-        # sysfs alone (the amdgpu runtime PM core wakes the device on the
-        # next actual register access a write triggers); `wake=True` simply
-        # permits the write to proceed instead of short-circuiting here (a
-        # sysfs read/write of a hwmon attribute is itself what wakes the
-        # card).
-        return awake
+    def _pm_state_sentence(self, handle: _GpuHandle, status: str) -> str:
+        """What the PM-safe files say about a sleeping card, for an error
+        message: `power/runtime_status` (already read by the caller) plus
+        `power_state` when it is readable. Both are PM-safe (S2), so building
+        this sentence cannot wake the card or re-arm its autosuspend."""
+        power_state, _reason = self._read_optional(handle.device_dir / "power_state")
+        sentence = f"power/runtime_status reads {status!r}"
+        if power_state:
+            sentence += f", power_state reads {power_state!r}"
+        return sentence
+
+    def _asleep_message(self, handle: _GpuHandle, status: str) -> str:
+        """The refusal a mutation raises when the card is asleep and the
+        caller did not ask for a wake.
+
+        It names the state that was read, says why that state stops the
+        mutation (a hwmon/OD access on a powered-down card fails with EBUSY,
+        measured), and gives the two remedies that actually exist, in the
+        order the daemon can perform them itself. It does not tell the
+        operator to "wake it before mutating state" as though that were a
+        thing they could do to a runtime-suspended card: that sentence was
+        the defect this message exists to fix.
+        """
+        return (
+            f"GPU {handle.pci_id} is runtime-suspended ({self._pm_state_sentence(handle, status)}), so its "
+            f"hwmon and OD attributes cannot be read or written: an access to them fails with EBUSY while "
+            f"the card is down. Retry with wake=true and the daemon will resume the card itself (hold "
+            f"power/control=on, wait for active, apply, release the hold), or start a client that "
+            f"initialises the card and retry"
+        )
+
+    def _wake_failed_message(self, handle: _GpuHandle, status: str, detail: str) -> str:
+        """The refusal for a `wake=true` mutation whose resume attempt failed.
+
+        It reports the resume attempt and its outcome rather than repeating
+        the request's own advice back at the caller, and it never claims the
+        card is up: the state it names is the one it read.
+        """
+        return (
+            f"GPU {handle.pci_id} is runtime-suspended ({self._pm_state_sentence(handle, status)}) and the "
+            f"daemon could not resume it: {detail}. Nothing has been changed. Start a client that "
+            f"initialises the card (any process that opens /dev/dri/renderD*) and retry, or set the value "
+            f"with wake=false once the card is up"
+        )
+
+    def _release_wake_hold(self, handle: _GpuHandle) -> None:
+        """Drop the momentary hold a wake took, if it is still held.
+
+        A failed release is logged and never raised: it must not replace the
+        caller's own error, and a card left held is the safe direction (the
+        eviction guard's own release path is unaffected, see `set_pm_hold`).
+        """
+        try:
+            self.set_pm_hold(handle.pci_id, False)
+        except JsonRpcError as exc:
+            log.error("failed to release the runtime-PM hold on %s: %s", handle.pci_id, exc)
+
+    def _resume_for_mutation(self, handle: _GpuHandle) -> tuple[bool, str]:
+        """Resume a runtime-suspended card, for real, from the daemon.
+
+        Returns `(resumed, detail)`. The one interface userspace has for this
+        is `power/control` (see the module docstring: S2 forbids opening
+        `/dev/dri/*`, and a hwmon read on a powered-down card fails with EBUSY
+        rather than waking it), so this takes a momentary hold on it and waits
+        for `power/runtime_status` to read `active`. On success the hold is
+        left in place for the caller to release once it has done its work; on
+        every failure path the hold is released here, so a failed wake never
+        leaves a card held awake.
+        """
+        control_path = handle.device_dir / "power" / "control"
+        if not control_path.exists():
+            return False, "this GPU has no power/control attribute, so the daemon has no way to resume it"
+        try:
+            self.set_pm_hold(handle.pci_id, True)
+        except JsonRpcError as exc:
+            return False, f"the daemon could not take a runtime-PM hold on the card ({exc})"
+
+        started = time.monotonic()
+        active, status = False, "unknown"
+        while True:
+            active, status, _reason = self._pm_active_state(handle.device_dir)
+            if active or time.monotonic() - started >= self._wake_timeout_s:
+                break
+            time.sleep(WAKE_POLL_S)
+        if not active:
+            self._release_wake_hold(handle)
+            return False, (
+                f"writing power/control=on did not bring it up within {self._wake_timeout_s:g} s "
+                f"(power/runtime_status still reads {status!r})"
+            )
+
+        # The measured window after a D3cold exit before the device answers
+        # again (WAKE_SETTLE_S), then re-read: a card that dropped straight
+        # back to sleep is reported, never written to.
+        if self._wake_settle_s > 0:
+            time.sleep(self._wake_settle_s)
+        still_active, status, _reason = self._pm_active_state(handle.device_dir)
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        if not still_active:
+            self._release_wake_hold(handle)
+            return False, (
+                f"it reached 'active' and then suspended again inside the settle window "
+                f"(power/runtime_status reads {status!r})"
+            )
+        return True, f"resumed with a runtime-PM hold (power/control=on) and read 'active' after {elapsed_ms} ms"
+
+    @contextlib.contextmanager
+    def _awake_for_mutation(self, handle: _GpuHandle, wake: bool):
+        """Hold the card up for the duration of a mutation, or refuse.
+
+        docs/SAFETY.md S2: a mutation on a sleeping card is refused with
+        `GpuAsleep` unless the request carries `wake: true`. This is also
+        where `wake: true` is honoured, which is the part that was missing:
+        it used to only skip the refusal, so the next hwmon access failed with
+        EBUSY on a D3cold card and the error's own advice did not work.
+
+        Inside the block the card is up and held (a `power/control=on` hold it
+        cannot autosuspend through), so a mutation there may read and write
+        the device freely. The hold is released when the block exits,
+        including when the mutation inside it raises, so the card is left on
+        the runtime PM it had and autosuspends again normally.
+        """
+        awake, status, _reason = self._pm_active_state(handle.device_dir)
+        if awake:
+            yield
+            return
+        if not wake:
+            raise JsonRpcError(ERROR_GPU_ASLEEP, self._asleep_message(handle, status))
+        resumed, detail = self._resume_for_mutation(handle)
+        if not resumed:
+            raise JsonRpcError(ERROR_GPU_ASLEEP, self._wake_failed_message(handle, status, detail))
+        log.info("mutation on %s: %s", handle.pci_id, detail)
+        try:
+            yield
+        finally:
+            self._release_wake_hold(handle)
 
     @staticmethod
     def _limit_unknown_reason(handle: _GpuHandle, field_name: str) -> str:
@@ -1532,7 +1766,10 @@ class LinuxSysfsDriver(BaseDriver):
         reason = self._limit_unknown_reason(handle, field_name)
         if asleep:
             state_text = "the card is asleep and its limits cannot be read without waking it"
-            remedy = "Wake the card, let it be probed, then retry."
+            remedy = (
+                "Pass wake=true and the daemon will resume the card itself "
+                "(power/control=on) and probe it, then retry."
+            )
         else:
             state_text = "the card is active but that attribute could not be read"
             remedy = "Retry once it reads cleanly; nothing has been changed."
@@ -1542,19 +1779,31 @@ class LinuxSysfsDriver(BaseDriver):
             f"({reason}); {state_text}, so there is no honest range to validate against. {remedy}",
         )
 
-    def _validate_limits_for_mutation(self, gpu: str, *, awake: bool,
+    def _validate_limits_for_mutation(self, gpu: str,
                                       power_cap_w: float | None = None,
                                       voltage_offset_mv: int | None = None,
                                       clock_offset_mhz: int | None = None) -> None:
         """Check a mutation against the driver-reported limits for `gpu`.
 
-        docs/SAFETY.md S2: "Mutations on a sleeping GPU: validate against
-        cached limits". While the card is runtime-suspended there is no live
-        hardware to read, so a requested value is validated against the
-        cached `Limits`, and the write-then-read-back each mutation performs
-        is the remaining safety net. While the card is active that read-back
-        check is already the safety net, so a *known* range is not re-checked
-        here: that is the pre-existing behaviour.
+        docs/SAFETY.md S1/S2: a requested value is checked against the
+        driver-reported range whenever that range is known. While the card is
+        active the range is read live, and the write-then-read-back each
+        mutation performs is what catches a write the kernel refuses. While it
+        is runtime-suspended there is no live hardware to read, so the range
+        is the cached `Limits`, and that read-back is the only remaining
+        safety net; which state the card is in is read here, from the PM-safe
+        files, rather than taken from the caller (`_awake_for_mutation` has
+        already established the card is up for a `wake=true` mutation, and a
+        caller that runs this on a sleeping card gets the cached range and the
+        asleep-worded refusal below).
+
+        The previous rule skipped the check when the card was active, on the
+        grounds that the read-back was already the safety net. That is no
+        longer the whole story: a `wake=true` mutation on a sleeping card
+        resumes it first, so a value that used to be checked against the
+        cached range would have lost that check at the moment the card was
+        woken. S1 says the range is checked; a wake is not a reason to stop
+        checking it.
 
         What this does check on both paths is the unknown case. When the
         range a mutation needs is itself still unknown (a card that was only
@@ -1565,7 +1814,8 @@ class LinuxSysfsDriver(BaseDriver):
         reject and reports them as safe (docs/SAFETY.md S1).
         """
         handle = self._get_handle(gpu)
-        asleep = not awake
+        alive, status, _reason = self._pm_active_state(handle.device_dir)
+        asleep = not alive
         limits = self.get_limits(gpu)
         if power_cap_w is not None:
             if limits.power_cap_w.min is None or limits.power_cap_w.max is None:
@@ -1576,7 +1826,7 @@ class LinuxSysfsDriver(BaseDriver):
                     action=f"validate a power cap of {power_cap_w} W",
                     asleep=asleep,
                 )
-            elif asleep:
+            else:
                 safety.validate_power_cap_w(power_cap_w, limits.power_cap_w.min, limits.power_cap_w.max)
         if voltage_offset_mv is not None:
             if limits.voltage_offset_mv.min is None or limits.voltage_offset_mv.max is None:
@@ -1587,7 +1837,7 @@ class LinuxSysfsDriver(BaseDriver):
                     action=f"validate a voltage offset of {voltage_offset_mv} mV",
                     asleep=asleep,
                 )
-            elif asleep:
+            else:
                 safety.validate_voltage_offset_mv(
                     voltage_offset_mv, limits.voltage_offset_mv.min, limits.voltage_offset_mv.max
                 )
@@ -1602,166 +1852,183 @@ class LinuxSysfsDriver(BaseDriver):
                     action=f"validate a clock offset of {clock_offset_mhz} MHz",
                     asleep=asleep,
                 )
-            elif asleep:
+            else:
                 safety.validate_clock_offset_mhz(clock_offset_mhz, driver_min, driver_max)
 
     def set_power_cap(self, gpu: str, watts: float, *, wake: bool = False) -> GpuState:
         handle = self._get_handle(gpu)
         self._require_root()
-        awake = self._assert_awake_for_mutation(handle, wake)
-        if not handle.supports_power_cap or not handle.hwmon_dir:
-            raise JsonRpcError(ERROR_UNSUPPORTED, f"GPU {gpu} does not report a power cap range")
-        self._validate_limits_for_mutation(gpu, awake=awake, power_cap_w=watts)
+        with self._awake_for_mutation(handle, wake):
+            # A wake runs a real probe, so re-read the handle: the capability
+            # flags and cached ranges a card first seen asleep could not
+            # report are filled in by it.
+            handle = self._get_handle(gpu)
+            if not handle.supports_power_cap or not handle.hwmon_dir:
+                raise JsonRpcError(ERROR_UNSUPPORTED, f"GPU {gpu} does not report a power cap range")
+            self._validate_limits_for_mutation(gpu, power_cap_w=watts)
 
-        cap_path = handle.hwmon_dir / "power1_cap"
-        snapshot = self._read(cap_path) if cap_path.exists() else None
-        try:
-            new_uw = int(round(watts * 1_000_000))
-            readback = self.write_sysfs(cap_path, str(new_uw))
-            if abs(int(readback) - new_uw) > 1_000_000:
-                raise JsonRpcError(ERROR_DRIVER_ERROR, f"power1_cap read-back {readback} does not match requested {new_uw}")
-        except Exception as exc:
-            if snapshot is not None:
-                try:
-                    self.write_sysfs(cap_path, snapshot)
-                except Exception:
-                    pass
-            if isinstance(exc, JsonRpcError):
-                raise
-            raise JsonRpcError(ERROR_DRIVER_ERROR, f"failed to set power cap for {gpu}: {exc}") from exc
-        # A successful write while asleep+wake=True is confirmed by the
-        # driver's own read-back above, but the fake/real sysfs PM status
-        # file doesn't necessarily flip to "active" synchronously with a
-        # single register write, so get_state()'s own suspended-branch
-        # read would otherwise still answer from the *pre*-write cache.
-        # Update the in-memory cache directly so the read-back below is
-        # never stale.
-        handle.last_power_cap_w = new_uw / 1_000_000
-        return self.get_state(gpu)
+            cap_path = handle.hwmon_dir / "power1_cap"
+            snapshot = self._read(cap_path) if cap_path.exists() else None
+            try:
+                new_uw = int(round(watts * 1_000_000))
+                readback = self.write_sysfs(cap_path, str(new_uw))
+                if abs(int(readback) - new_uw) > 1_000_000:
+                    raise JsonRpcError(ERROR_DRIVER_ERROR, f"power1_cap read-back {readback} does not match requested {new_uw}")
+            except Exception as exc:
+                if snapshot is not None:
+                    try:
+                        self.write_sysfs(cap_path, snapshot)
+                    except Exception:
+                        pass
+                if isinstance(exc, JsonRpcError):
+                    raise
+                raise JsonRpcError(ERROR_DRIVER_ERROR, f"failed to set power cap for {gpu}: {exc}") from exc
+            # The read-back above is what confirms the write, and get_state()
+            # below reads the card again while it is still awake (the wake
+            # hold is released after this block exits), so nothing is taken
+            # from a pre-write cache.
+            handle.last_power_cap_w = new_uw / 1_000_000
+            return self.get_state(gpu)
 
     def set_voltage_offset(self, gpu: str, mv: int, *, wake: bool = False) -> GpuState:
         handle = self._get_handle(gpu)
         self._require_root()
-        awake = self._assert_awake_for_mutation(handle, wake)
-        if not handle.supports_voltage_offset:
-            raise JsonRpcError(ERROR_UNSUPPORTED, f"GPU {gpu} does not support a voltage offset")
-        self._validate_limits_for_mutation(gpu, awake=awake, voltage_offset_mv=mv)
+        with self._awake_for_mutation(handle, wake):
+            # A wake runs a real probe, so re-read the handle: the capability
+            # flags and cached ranges a card first seen asleep could not
+            # report are filled in by it.
+            handle = self._get_handle(gpu)
+            if not handle.supports_voltage_offset:
+                raise JsonRpcError(ERROR_UNSUPPORTED, f"GPU {gpu} does not support a voltage offset")
+            self._validate_limits_for_mutation(gpu, voltage_offset_mv=mv)
 
-        od_path = handle.device_dir / "pp_od_clk_voltage"
-        snapshot_mv = handle.last_voltage_offset_mv or 0
-        try:
-            self.write_sysfs(od_path, f"vo {int(mv)}\n")
-            self.write_sysfs(od_path, "c\n")
-            new_state = self._parse_od_clk_voltage(self._read(od_path))
-            if new_state.vddgfx_offset_mv is None or int(new_state.vddgfx_offset_mv) != int(mv):
-                raise JsonRpcError(ERROR_DRIVER_ERROR, f"pp_od_clk_voltage read-back voltage offset does not match requested {mv}mV")
-        except Exception as exc:
+            od_path = handle.device_dir / "pp_od_clk_voltage"
+            snapshot_mv = handle.last_voltage_offset_mv or 0
             try:
-                self.write_sysfs(od_path, f"vo {int(snapshot_mv)}\n")
+                self.write_sysfs(od_path, f"vo {int(mv)}\n")
                 self.write_sysfs(od_path, "c\n")
-            except Exception:
-                pass
-            if isinstance(exc, JsonRpcError):
-                raise
-            raise JsonRpcError(ERROR_DRIVER_ERROR, f"failed to set voltage offset for {gpu}: {exc}") from exc
-        handle.last_voltage_offset_mv = int(mv)
-        return self.get_state(gpu)
+                new_state = self._parse_od_clk_voltage(self._read(od_path))
+                if new_state.vddgfx_offset_mv is None or int(new_state.vddgfx_offset_mv) != int(mv):
+                    raise JsonRpcError(ERROR_DRIVER_ERROR, f"pp_od_clk_voltage read-back voltage offset does not match requested {mv}mV")
+            except Exception as exc:
+                try:
+                    self.write_sysfs(od_path, f"vo {int(snapshot_mv)}\n")
+                    self.write_sysfs(od_path, "c\n")
+                except Exception:
+                    pass
+                if isinstance(exc, JsonRpcError):
+                    raise
+                raise JsonRpcError(ERROR_DRIVER_ERROR, f"failed to set voltage offset for {gpu}: {exc}") from exc
+            handle.last_voltage_offset_mv = int(mv)
+            return self.get_state(gpu)
 
     def set_clock_offset(self, gpu: str, mhz: int, *, wake: bool = False) -> GpuState:
         handle = self._get_handle(gpu)
         self._require_root()
-        awake = self._assert_awake_for_mutation(handle, wake)
-        if not handle.supports_clock_offset:
-            raise JsonRpcError(ERROR_UNSUPPORTED, f"GPU {gpu} does not support a clock offset")
-        self._validate_limits_for_mutation(gpu, awake=awake, clock_offset_mhz=mhz)
+        with self._awake_for_mutation(handle, wake):
+            # A wake runs a real probe, so re-read the handle: the capability
+            # flags and cached ranges a card first seen asleep could not
+            # report are filled in by it.
+            handle = self._get_handle(gpu)
+            if not handle.supports_clock_offset:
+                raise JsonRpcError(ERROR_UNSUPPORTED, f"GPU {gpu} does not support a clock offset")
+            self._validate_limits_for_mutation(gpu, clock_offset_mhz=mhz)
 
-        od_path = handle.device_dir / "pp_od_clk_voltage"
-        snapshot_mhz = handle.last_clock_offset_mhz or 0
-        try:
-            self.write_sysfs(od_path, f"s 1 {int(mhz)}\n")
-            self.write_sysfs(od_path, "c\n")
-            new_state = self._parse_od_clk_voltage(self._read(od_path))
-            if new_state.sclk_offset_mhz is None or int(new_state.sclk_offset_mhz) != int(mhz):
-                raise JsonRpcError(ERROR_DRIVER_ERROR, f"pp_od_clk_voltage read-back clock offset does not match requested {mhz}MHz")
-        except Exception as exc:
+            od_path = handle.device_dir / "pp_od_clk_voltage"
+            snapshot_mhz = handle.last_clock_offset_mhz or 0
             try:
-                self.write_sysfs(od_path, f"s 1 {int(snapshot_mhz)}\n")
+                self.write_sysfs(od_path, f"s 1 {int(mhz)}\n")
                 self.write_sysfs(od_path, "c\n")
-            except Exception:
-                pass
-            if isinstance(exc, JsonRpcError):
-                raise
-            raise JsonRpcError(ERROR_DRIVER_ERROR, f"failed to set clock offset for {gpu}: {exc}") from exc
-        handle.last_clock_offset_mhz = int(mhz)
-        return self.get_state(gpu)
+                new_state = self._parse_od_clk_voltage(self._read(od_path))
+                if new_state.sclk_offset_mhz is None or int(new_state.sclk_offset_mhz) != int(mhz):
+                    raise JsonRpcError(ERROR_DRIVER_ERROR, f"pp_od_clk_voltage read-back clock offset does not match requested {mhz}MHz")
+            except Exception as exc:
+                try:
+                    self.write_sysfs(od_path, f"s 1 {int(snapshot_mhz)}\n")
+                    self.write_sysfs(od_path, "c\n")
+                except Exception:
+                    pass
+                if isinstance(exc, JsonRpcError):
+                    raise
+                raise JsonRpcError(ERROR_DRIVER_ERROR, f"failed to set clock offset for {gpu}: {exc}") from exc
+            handle.last_clock_offset_mhz = int(mhz)
+            return self.get_state(gpu)
 
     def set_fan_mode(self, gpu: str, mode: str, pwm_pct: int | None = None, *, wake: bool = False) -> GpuState:
         handle = self._get_handle(gpu)
         self._require_root()
-        self._assert_awake_for_mutation(handle, wake)
-        if not handle.supports_fan_control:
-            raise JsonRpcError(ERROR_UNSUPPORTED, f"GPU {gpu} does not support fan control")
-
-        if mode == "auto":
-            self._fan_curves.pop(handle.pci_id, None)
-            self._fan_firmware_fallback(handle)
-        elif mode == "manual":
-            if pwm_pct is None:
-                raise JsonRpcError(ERROR_DRIVER_ERROR, "set_fan_mode(mode='manual') requires pwm_pct")
-            # docs card body item 2: `fan_minimum_pwm` under gpu_od/fan_ctrl
-            # is NOT a manual-mode control; a genuine manual pwm write is
-            # only possible through legacy `pwm1_enable`. A card with the
-            # OD fan-curve interface and no `pwm1_enable` sibling cannot do
-            # manual pwm at all -> Unsupported (curve and auto still work).
-            has_pwm1_enable = bool(handle.hwmon_dir and (handle.hwmon_dir / "pwm1_enable").exists())
-            if handle.fan_curve_path is not None and not has_pwm1_enable:
-                raise JsonRpcError(
-                    ERROR_UNSUPPORTED,
-                    f"GPU {gpu} exposes only gpu_od/fan_ctrl/fan_curve for fan control; "
-                    "manual pwm is not supported on this interface (use curve or auto)",
-                )
-            if not handle.hwmon_dir:
+        with self._awake_for_mutation(handle, wake):
+            # A wake runs a real probe, so re-read the handle: the capability
+            # flags and cached ranges a card first seen asleep could not
+            # report are filled in by it.
+            handle = self._get_handle(gpu)
+            if not handle.supports_fan_control:
                 raise JsonRpcError(ERROR_UNSUPPORTED, f"GPU {gpu} does not support fan control")
-            self._fan_curves.pop(handle.pci_id, None)
-            self._set_fan_manual(handle, pwm_pct)
-        elif mode == "curve":
-            curve = self._fan_curves.get(handle.pci_id)
-            if curve is None:
-                raise JsonRpcError(ERROR_DRIVER_ERROR, f"GPU {gpu} has no fan curve configured; call set_fan_curve first")
-            if handle.fan_curve_path is not None:
-                return self._set_fan_curve_od(gpu, handle, curve)
-            self._set_fan_manual_enable(handle)
-            self._apply_fan_curve(handle, self._current_junction_temp(handle))
-        else:
-            raise JsonRpcError(ERROR_DRIVER_ERROR, f"unknown fan mode {mode!r}")
-        return self.get_state(gpu)
+
+            if mode == "auto":
+                self._fan_curves.pop(handle.pci_id, None)
+                self._fan_firmware_fallback(handle)
+            elif mode == "manual":
+                if pwm_pct is None:
+                    raise JsonRpcError(ERROR_DRIVER_ERROR, "set_fan_mode(mode='manual') requires pwm_pct")
+                # docs card body item 2: `fan_minimum_pwm` under gpu_od/fan_ctrl
+                # is NOT a manual-mode control; a genuine manual pwm write is
+                # only possible through legacy `pwm1_enable`. A card with the
+                # OD fan-curve interface and no `pwm1_enable` sibling cannot do
+                # manual pwm at all -> Unsupported (curve and auto still work).
+                has_pwm1_enable = bool(handle.hwmon_dir and (handle.hwmon_dir / "pwm1_enable").exists())
+                if handle.fan_curve_path is not None and not has_pwm1_enable:
+                    raise JsonRpcError(
+                        ERROR_UNSUPPORTED,
+                        f"GPU {gpu} exposes only gpu_od/fan_ctrl/fan_curve for fan control; "
+                        "manual pwm is not supported on this interface (use curve or auto)",
+                    )
+                if not handle.hwmon_dir:
+                    raise JsonRpcError(ERROR_UNSUPPORTED, f"GPU {gpu} does not support fan control")
+                self._fan_curves.pop(handle.pci_id, None)
+                self._set_fan_manual(handle, pwm_pct)
+            elif mode == "curve":
+                curve = self._fan_curves.get(handle.pci_id)
+                if curve is None:
+                    raise JsonRpcError(ERROR_DRIVER_ERROR, f"GPU {gpu} has no fan curve configured; call set_fan_curve first")
+                if handle.fan_curve_path is not None:
+                    return self._set_fan_curve_od(gpu, handle, curve)
+                self._set_fan_manual_enable(handle)
+                self._apply_fan_curve(handle, self._current_junction_temp(handle))
+            else:
+                raise JsonRpcError(ERROR_DRIVER_ERROR, f"unknown fan mode {mode!r}")
+            return self.get_state(gpu)
 
     def set_fan_curve(self, gpu: str, points: list[list[float]], *, wake: bool = False) -> GpuState:
         handle = self._get_handle(gpu)
         self._require_root()
-        self._assert_awake_for_mutation(handle, wake)
-        if not handle.supports_fan_control:
-            raise JsonRpcError(ERROR_UNSUPPORTED, f"GPU {gpu} does not support fan control")
-        if not points or len(points) < 2:
-            raise JsonRpcError(ERROR_DRIVER_ERROR, "fan curve requires at least 2 points")
+        with self._awake_for_mutation(handle, wake):
+            # A wake runs a real probe, so re-read the handle: the capability
+            # flags and cached ranges a card first seen asleep could not
+            # report are filled in by it.
+            handle = self._get_handle(gpu)
+            if not handle.supports_fan_control:
+                raise JsonRpcError(ERROR_UNSUPPORTED, f"GPU {gpu} does not support fan control")
+            if not points or len(points) < 2:
+                raise JsonRpcError(ERROR_DRIVER_ERROR, "fan curve requires at least 2 points")
 
-        curve = [[float(t), float(p)] for t, p in points]
-        if handle.fan_curve_path is not None:
-            return self._set_fan_curve_od(gpu, handle, curve)
+            curve = [[float(t), float(p)] for t, p in points]
+            if handle.fan_curve_path is not None:
+                return self._set_fan_curve_od(gpu, handle, curve)
 
-        if not handle.hwmon_dir:
-            raise JsonRpcError(ERROR_UNSUPPORTED, f"GPU {gpu} does not support fan control")
-        try:
-            self._set_fan_manual_enable(handle)
-            self._fan_curves[handle.pci_id] = curve
-            self._apply_fan_curve(handle, self._current_junction_temp(handle))
-        except Exception as exc:
-            self._fan_curves.pop(handle.pci_id, None)
-            self._fan_firmware_fallback(handle)
-            if isinstance(exc, JsonRpcError):
-                raise
-            raise JsonRpcError(ERROR_DRIVER_ERROR, f"failed to apply fan curve for {gpu}: {exc}") from exc
-        return self.get_state(gpu)
+            if not handle.hwmon_dir:
+                raise JsonRpcError(ERROR_UNSUPPORTED, f"GPU {gpu} does not support fan control")
+            try:
+                self._set_fan_manual_enable(handle)
+                self._fan_curves[handle.pci_id] = curve
+                self._apply_fan_curve(handle, self._current_junction_temp(handle))
+            except Exception as exc:
+                self._fan_curves.pop(handle.pci_id, None)
+                self._fan_firmware_fallback(handle)
+                if isinstance(exc, JsonRpcError):
+                    raise
+                raise JsonRpcError(ERROR_DRIVER_ERROR, f"failed to apply fan curve for {gpu}: {exc}") from exc
+            return self.get_state(gpu)
 
     def _resample_curve_for_od(self, handle: _GpuHandle, curve: list[list[float]]) -> list[list[float]]:
         """Clamp `curve` (already validated by `shared.safety.validate_fan_curve`)
@@ -1985,23 +2252,26 @@ class LinuxSysfsDriver(BaseDriver):
     def reset_defaults(self, gpu: str, *, wake: bool = False) -> GpuState:
         handle = self._get_handle(gpu)
         self._require_root()
-        self._assert_awake_for_mutation(handle, wake)
-
-        if handle.supports_power_cap and handle.hwmon_dir and handle.power_cap_range_w:
-            cap_path = handle.hwmon_dir / "power1_cap"
-            default_uw = int(round(handle.power_cap_range_w[2] * 1_000_000))
-            self.write_sysfs(cap_path, str(default_uw))
-        if handle.supports_voltage_offset:
-            od_path = handle.device_dir / "pp_od_clk_voltage"
-            self.write_sysfs(od_path, "vo 0\n")
-            self.write_sysfs(od_path, "c\n")
-        if handle.supports_clock_offset:
-            od_path = handle.device_dir / "pp_od_clk_voltage"
-            self.write_sysfs(od_path, "s 1 0\n")
-            self.write_sysfs(od_path, "c\n")
-        if handle.supports_fan_control:
-            self._fan_firmware_fallback(handle)
-        return self.get_state(gpu)
+        with self._awake_for_mutation(handle, wake):
+            # A wake runs a real probe, so re-read the handle: the capability
+            # flags and cached ranges a card first seen asleep could not
+            # report are filled in by it.
+            handle = self._get_handle(gpu)
+            if handle.supports_power_cap and handle.hwmon_dir and handle.power_cap_range_w:
+                cap_path = handle.hwmon_dir / "power1_cap"
+                default_uw = int(round(handle.power_cap_range_w[2] * 1_000_000))
+                self.write_sysfs(cap_path, str(default_uw))
+            if handle.supports_voltage_offset:
+                od_path = handle.device_dir / "pp_od_clk_voltage"
+                self.write_sysfs(od_path, "vo 0\n")
+                self.write_sysfs(od_path, "c\n")
+            if handle.supports_clock_offset:
+                od_path = handle.device_dir / "pp_od_clk_voltage"
+                self.write_sysfs(od_path, "s 1 0\n")
+                self.write_sysfs(od_path, "c\n")
+            if handle.supports_fan_control:
+                self._fan_firmware_fallback(handle)
+            return self.get_state(gpu)
 
     def shutdown(self) -> None:
         """Force every awake, driver-managed GPU back to firmware fan

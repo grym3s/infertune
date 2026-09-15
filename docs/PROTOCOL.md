@@ -24,13 +24,13 @@ The client and the daemon import it; neither may hand-write a message shape.
 | `get_telemetry` | `{gpu: str}` | `TelemetrySample` |
 | `subscribe` | `{gpu: str, hz: float}` (0.5–2.0) | `{subscribed: true}` then `telemetry` notifications (adaptive cadence: sensor reads slow to at most 1 per 9 s below 5 % busy, and to at most 1 per 30 s while the OD fan table is released and the card is cool, docs/SAFETY.md S2/S4; `stale_s` marks a repeated sample and `read_deferred_reason` carries the daemon's own words for why it is holding one) |
 | `unsubscribe` | `{gpu: str}` | `{subscribed: false}` |
-| `set_power_cap` | `{gpu, watts: float}` | `GpuState` |
-| `set_voltage_offset` | `{gpu, mv: int}` | `GpuState` |
-| `set_clock_offset` | `{gpu, mhz: int}` | `GpuState` |
-| `set_fan_mode` | `{gpu, mode: "auto"\|"manual"\|"curve", pwm_pct?: int}` | `GpuState` |
-| `set_fan_curve` | `{gpu, points: [[temp_c, pwm_pct], ...]}` | `GpuState` |
-| `apply_profile` | `{gpu, profile: Profile}` | `GpuState` |
-| `reset_defaults` | `{gpu}` | `GpuState` |
+| `set_power_cap` | `{gpu, watts: float, wake?: bool}` | `GpuState` |
+| `set_voltage_offset` | `{gpu, mv: int, wake?: bool}` | `GpuState` |
+| `set_clock_offset` | `{gpu, mhz: int, wake?: bool}` | `GpuState` |
+| `set_fan_mode` | `{gpu, mode: "auto"\|"manual"\|"curve", pwm_pct?: int, wake?: bool}` | `GpuState` |
+| `set_fan_curve` | `{gpu, points: [[temp_c, pwm_pct], ...], wake?: bool}` | `GpuState` |
+| `apply_profile` | `{gpu, profile: Profile, wake?: bool}` | `GpuState` |
+| `reset_defaults` | `{gpu, wake?: bool}` | `GpuState` |
 | `list_profiles` | `{}` | `[Profile]` (daemon-side store) |
 | `save_profile` | `{profile: Profile}` | `Profile` |
 | `delete_profile` | `{name: str}` | `{deleted: true}` |
@@ -49,6 +49,30 @@ Every mutating call is validated against `Limits` **and** `shared/safety.py`
 before it touches hardware, is applied atomically (all-or-nothing, previous
 values restored on any failure), and read back from the driver; the returned
 `GpuState` is the read-back, never the requested value.
+
+### `wake` (optional on every mutating call, default `false`)
+
+Whether the daemon may resume a **runtime-suspended** GPU to apply the change.
+A suspended card serves no hwmon/OD attribute: an access to one fails with
+EBUSY, so `wake: false` on a sleeping card is refused with `1005 GpuAsleep`
+rather than attempted. `wake: true` means the daemon resumes the card **itself**
+before it writes anything: it takes a momentary hold on `power/control=on`
+(disabling runtime PM is what makes the runtime-PM core resume the device),
+waits for the PM-safe `power/runtime_status` to read `active`, waits
+`WAKE_SETTLE_S` (350 ms), applies and reads back, then releases the hold by
+writing back the value it found, so the card returns to `auto` and its normal
+autosuspend. The response is the read-back `GpuState` with
+`runtime_pm.status == "active"`.
+
+The daemon never opens `/dev/dri/*` (docs/SAFETY.md S2), so a card it cannot
+resume this way is reported as `1005` naming the state it read, the resume
+attempt and its outcome, and the one remedy left to a human: a process that
+opens the card (`/dev/dri/renderD*`), after which the same call succeeds with
+or without `wake`. Nothing is written when the resume fails.
+
+`wake: true` also keeps the range check: once the card is up it is probed, so
+the requested value is validated against the live driver ranges rather than
+the cached ones (docs/SAFETY.md S1/S2).
 
 ## Notifications (daemon → client, no `id`)
 
@@ -157,7 +181,7 @@ payload with the key removed parses with `null`.
 | 1002 | OutOfRange | value outside `Limits` or `safety.py` hard limits (data: `{field, value, min, max}`) |
 | 1003 | Unsupported | driver lacks the capability |
 | 1004 | DriverError | sysfs/ADLX failure (data: `{detail}`); state restored |
-| 1005 | GpuAsleep | the GPU is runtime-suspended and the operation would wake it; the client must offer "wake and apply" |
+| 1005 | GpuAsleep | the GPU is runtime-suspended, so its hwmon/OD attributes cannot be read or written (they fail with EBUSY while it is down). `wake: true` resumes it first (see above) and the mutation proceeds; without it, or when the resume itself fails, the message names the state that was read, the resume attempt and its outcome, and the remedy left to a client that opens the card |
 | 1006 | Locked | watchdog holds the GPU in emergency state |
 | 1007 | Unauthorized | `shutdown` from another user |
 

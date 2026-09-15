@@ -45,6 +45,22 @@ EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_CANNOT_CONNECT = 2
 
+#: docs/PROTOCOL.md error 1005: a mutation on a runtime-suspended GPU is
+#: refused unless the request offers to wake it. The CLI offers that by
+#: default (the operator typed the command), and `--no-wake` asks for the
+#: refusal instead. The daemon does the resuming itself; this client only
+#: asks for it, and reports what happened.
+_NO_WAKE_FLAG = "--no-wake"
+_NO_WAKE_HELP = (
+    "refuse instead of resuming a runtime-suspended GPU: without this flag the "
+    "daemon resumes the card itself (power/control=on) to apply the change, then "
+    "releases the hold so it can suspend again"
+)
+_WOKE_NOTE = (
+    "{gpu} was runtime-suspended: tunerd resumed it (power/control=on), applied this "
+    "change, and released the hold so the card can suspend again"
+)
+
 
 def _launch_hint(socket_path: str, mock: bool) -> str:
     mode = "--mock" if mock else ""
@@ -82,6 +98,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_set_fanmode = set_sub.add_parser("fan-mode", help="set the fan mode")
     p_set_fanmode.add_argument("mode", choices=["auto", "manual", "curve"])
     p_set_fanmode.add_argument("--pwm", type=int, default=None, help="manual pwm percent (mode=manual)")
+    # Every `set` target mutates hardware, so every one of them carries the
+    # wake option (docs/PROTOCOL.md 1005: the client must offer "wake and
+    # apply"); the flag goes on the target parser so it can be written after
+    # the value, e.g. `set power-cap 230 --no-wake`.
+    for _target in (p_set_power, p_set_volt, p_set_clock, p_set_fanmode):
+        _target.add_argument(_NO_WAKE_FLAG, dest="no_wake", action="store_true", help=_NO_WAKE_HELP)
 
     p_fan = sub.add_parser("fan", help="fan curve operations")
     fan_sub = p_fan.add_subparsers(dest="fan_action", required=True)
@@ -90,6 +112,7 @@ def build_parser() -> argparse.ArgumentParser:
         "points",
         help="fan curve as temp:pwm pairs, comma-separated, e.g. '30:20,60:40,90:85'",
     )
+    p_fan_set.add_argument(_NO_WAKE_FLAG, dest="no_wake", action="store_true", help=_NO_WAKE_HELP)
     fan_sub.add_parser("curve-show", help="show the current fan state")
 
     p_profile = sub.add_parser("profile", help="profile operations")
@@ -97,6 +120,7 @@ def build_parser() -> argparse.ArgumentParser:
     profile_sub.add_parser("list", help="list builtin and saved profiles")
     p_profile_apply = profile_sub.add_parser("apply", help="apply a profile by name")
     p_profile_apply.add_argument("name")
+    p_profile_apply.add_argument(_NO_WAKE_FLAG, dest="no_wake", action="store_true", help=_NO_WAKE_HELP)
     p_profile_save = profile_sub.add_parser("save", help="save the current GPU state as a named profile")
     p_profile_save.add_argument("name")
     p_profile_save.add_argument("--description", default="")
@@ -151,6 +175,28 @@ def _print_state(state: dict, as_json: bool) -> None:
     print(f"profile:          {state['profile']}")
     print(f"runtime_pm:       {state['runtime_pm']['status']}")
     print(f"stock:            {state['stock']}")
+
+
+async def _was_asleep(client: AsyncIpcClient, gpu: str) -> bool:
+    """Whether the daemon reports `gpu` runtime-suspended right now.
+
+    Read-only, and PM-safe on the daemon side (a sleeping card is answered
+    from its PM files without touching hwmon), so this cannot wake the card
+    itself. It exists so a mutation that had to resume the card can say so on
+    the terminal instead of waking the card silently: the daemon's own report
+    of the wake is its log line, and this is the client's.
+    """
+    try:
+        state = await client.request(METHOD_GET_STATE, {"gpu": gpu})
+    except JsonRpcError:
+        return False
+    return (state.get("runtime_pm") or {}).get("status") == "suspended"
+
+
+def _report_wake(gpu: str, was_asleep: bool, as_json: bool) -> None:
+    """Print the wake note, only for human output: `--json` must stay parseable."""
+    if was_asleep and not as_json:
+        print(_WOKE_NOTE.format(gpu=gpu))
 
 
 async def _cmd_status(client: AsyncIpcClient, args: argparse.Namespace) -> int:
@@ -221,20 +267,25 @@ async def _cmd_telemetry(client: AsyncIpcClient, args: argparse.Namespace) -> in
 
 async def _cmd_set(client: AsyncIpcClient, args: argparse.Namespace) -> int:
     gpu = await _resolve_gpu(client, args)
+    # docs/PROTOCOL.md 1005: offer the wake the daemon needs, unless the
+    # operator asked for the refusal with --no-wake.
+    wake = not args.no_wake
+    was_asleep = await _was_asleep(client, gpu) if wake else False
     if args.set_target == "power-cap":
-        state = await client.request(METHOD_SET_POWER_CAP, {"gpu": gpu, "watts": args.watts})
+        state = await client.request(METHOD_SET_POWER_CAP, {"gpu": gpu, "watts": args.watts, "wake": wake})
     elif args.set_target == "voltage-offset":
-        state = await client.request(METHOD_SET_VOLTAGE_OFFSET, {"gpu": gpu, "mv": args.mv})
+        state = await client.request(METHOD_SET_VOLTAGE_OFFSET, {"gpu": gpu, "mv": args.mv, "wake": wake})
     elif args.set_target == "clock-offset":
-        state = await client.request(METHOD_SET_CLOCK_OFFSET, {"gpu": gpu, "mhz": args.mhz})
+        state = await client.request(METHOD_SET_CLOCK_OFFSET, {"gpu": gpu, "mhz": args.mhz, "wake": wake})
     elif args.set_target == "fan-mode":
-        params: dict[str, Any] = {"gpu": gpu, "mode": args.mode}
+        params: dict[str, Any] = {"gpu": gpu, "mode": args.mode, "wake": wake}
         if args.pwm is not None:
             params["pwm_pct"] = args.pwm
         state = await client.request(METHOD_SET_FAN_MODE, params)
     else:
         raise AssertionError(f"unhandled set target {args.set_target!r}")
     _print_state(state, args.json)
+    _report_wake(gpu, was_asleep, args.json)
     return EXIT_OK
 
 
@@ -253,8 +304,11 @@ async def _cmd_fan(client: AsyncIpcClient, args: argparse.Namespace) -> int:
     gpu = await _resolve_gpu(client, args)
     if args.fan_action == "curve-set":
         points = _parse_curve(args.points)
-        state = await client.request(METHOD_SET_FAN_CURVE, {"gpu": gpu, "points": points})
+        wake = not args.no_wake
+        was_asleep = await _was_asleep(client, gpu) if wake else False
+        state = await client.request(METHOD_SET_FAN_CURVE, {"gpu": gpu, "points": points, "wake": wake})
         _print_state(state, args.json)
+        _report_wake(gpu, was_asleep, args.json)
     elif args.fan_action == "curve-show":
         state = await client.request(METHOD_GET_STATE, {"gpu": gpu})
         if args.json:
@@ -286,8 +340,11 @@ async def _cmd_profile(client: AsyncIpcClient, args: argparse.Namespace) -> int:
         if match is None:
             print(f"no such profile: {args.name!r}", file=sys.stderr)
             return EXIT_ERROR
-        state = await client.request(METHOD_APPLY_PROFILE, {"gpu": gpu, "profile": match})
+        wake = not args.no_wake
+        was_asleep = await _was_asleep(client, gpu) if wake else False
+        state = await client.request(METHOD_APPLY_PROFILE, {"gpu": gpu, "profile": match, "wake": wake})
         _print_state(state, args.json)
+        _report_wake(gpu, was_asleep, args.json)
         return EXIT_OK
 
     if args.profile_action == "save":

@@ -194,6 +194,12 @@ daemon status
 daemon shutdown
 ```
 
+The mutating commands (`set …`, `fan curve-set`, `profile apply`) carry
+`--no-wake`: by default the daemon resumes a runtime-suspended card itself to
+apply the change and the CLI says it did, and `--no-wake` asks for the refusal
+instead (exit 1 with `GpuAsleep`, docs/PROTOCOL.md 1005). Either way the daemon
+does the waking, never the client.
+
 Exit codes: `0` success, `1` the daemon rejected the request (or bad
 input), `2` could not connect (a launch hint is printed to stderr).
 
@@ -214,7 +220,10 @@ Full contract in `docs/SAFETY.md`. In short:
   displays a value the daemon hasn't confirmed.
 - **Runtime PM safety** (Linux): while a GPU is runtime-suspended, the
   driver reads only PM status files — never hwmon/pp_*/gpu_busy_percent —
-  so tuning never blocks the card from autosuspending.
+  so tuning never blocks the card from autosuspending. A change that needs
+  the card up (`wake: true`, which the CLI and the GUI's "Wake and apply"
+  send) makes the daemon resume it itself with a momentary `power/control=on`
+  hold, apply, and release the hold, so the card autosuspends again.
 - **Privilege separation**: only `tunerd` touches hardware, even in
   `--mock` mode the client never does; the production socket is
   `0660 root:tunerd`.
