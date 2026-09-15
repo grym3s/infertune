@@ -197,41 +197,41 @@ radeontune-cli telemetry --follow     # note junction_c and fan_rpm
 sudo cat /sys/bus/pci/devices/0000:c7:00.0/gpu_od/fan_ctrl/fan_curve
 ```
 
-Expected: the file is in its firmware/auto form (not your point list), the card
-is asleep (`runtime_status=suspended`, `power_state=D3cold`), and the daemon
+Expected: the file is in its firmware/auto form (not your point list), **RPM is
+0** (the firmware's own automatic mode stops the fan at idle), and the daemon
 journal shows the release, not a commit:
 
 ```sh
 journalctl -u tunerd --since "-10 min" | grep -iE "fan|engage|release"
 ```
 
-Measured on this machine, 2026-09-14 21:39-21:40, with `power/control=auto` and
-the table released, nothing else touching the card (R9700 = `0000:c7:00.0`):
+The card also reaches 0 RPM by a second, separate mechanism: suspending into
+D3cold stops the fan, because a suspended card is not driving it. Measured on
+this machine 2026-09-14 21:39-21:40, `power/control=auto`, table released,
+nothing else touching the card (R9700 = `0000:c7:00.0`):
 
 ```
 21:39:27  suspended  D3cold   fan n/a      (asleep)
-21:39:57  suspended  D3cold   fan n/a
 21:40:12  active     D0       fan 223 rpm  temp 29 C  pwm 76   (waking)
-21:40:27  suspended  D3cold   fan n/a
-21:40:42  suspended  D3cold   fan n/a      suspended_ms 303724 and climbing
+21:40:42  suspended  D3cold   fan n/a
 ```
 
-So the fan does reach 0, but **only in the suspend path**: it read 0 (hwmon
-absent) for as long as the card stayed asleep, and while the card is awake in D0
-the fan sits at ~2020 rpm (pwm 76) even at 29 C with the table released, because
-the OD floor is 30 % and every other lever is refused (pwm=0 in a curve EINVAL,
-`fan_minimum_pwm` below 30 EINVAL, `fan_zero_rpm_enable` ENOTSUPP, manual pwm
-unsupported).
+That is a property of the POWER STATE, not of the fan policy. It is not the
+acceptance criterion and it must not be substituted for it: a released table
+that only stops the fan once the card suspends is a fail of (a), not a pass.
+`amdgpu` reaches that state on its own with no `power/control` pin, so the two
+are easy to mistake for each other.
 
 Reading `hwmon` is itself a wake event on this card, so take ONE reading after
-the card is asleep rather than polling. A poll loop, `radeontop` or
-`amdgpu_top` will hold it awake and the RPM will never read 0.
+the card has settled rather than polling; a poll loop, `radeontop` or
+`amdgpu_top` will hold it awake.
 
-PASS (a): while the machine is idle the card reaches `suspended`/`D3cold`, the
-curve file is in its firmware form, the log shows a release, and a single read
-of `fan1_input` at that moment gives 0 or finds the file absent because the card
-is asleep. An RPM of ~2000 with the card awake is NOT a FAIL of this step; it is
-the hardware floor and is expected while anything uses the GPU.
+OPEN, measured 2026-09-15: with the daemon in `fan mode auto`, the table released
+(`0: 0C 0%`) and the card awake in D0 at 27-28 C, the fan read 2043 rpm / pwm 76
+and did not move for 75 s. Per the documented behaviour above that is a FAIL of
+(a): the release path, or whatever holds this card out of its idle state, is not
+doing what this step assumes. Do not record a PASS here until a released, awake
+card reads 0.
 
 PASS / FAIL: ______
 
@@ -249,8 +249,9 @@ its firmware form, and RPM falls back to 0.
 PASS / FAIL: ______
 
 A committed table that keeps the fan above 0 RPM while the junction sits below
-the engage gate is a FAIL for this step: that is exactly the behaviour the
-owner asked to end. `journalctl` is the primary evidence here, because the
+the engage gate is a FAIL for this step, and so is a *released* table that keeps
+the fan spinning at that temperature: both are exactly the behaviour the owner
+asked to end. `journalctl` is the primary evidence here, because the
 sysfs readback needs root.
 
 ### Step 5: undervolt and power cap
