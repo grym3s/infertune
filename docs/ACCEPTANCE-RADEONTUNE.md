@@ -224,7 +224,14 @@ are easy to mistake for each other.
 
 Reading `hwmon` is itself a wake event on this card, so take ONE reading after
 the card has settled rather than polling; a poll loop, `radeontop` or
-`amdgpu_top` will hold it awake.
+`amdgpu_top` will hold it awake. Check that nothing is polling before you take
+the reading, because the monitor you opened to watch the fan is the thing
+keeping the fan from stopping:
+
+```sh
+pgrep -af 'amdgpu_top|radeontop|lact|nvtop|missioncenter|btop'
+fuser /dev/dri/renderD128          # who has the card open at all
+```
 
 Observed 2026-09-15 ~11:2x, at the machine, by the owner: with the daemon in
 `fan mode auto` (table released, `0: 0C 0%`), junction 27-29 C and the card
