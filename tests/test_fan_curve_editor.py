@@ -13,16 +13,19 @@ says (0 or otherwise) instead of claiming the fan has stopped.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import threading
+import time
 
 import pytest
 
 pytest.importorskip("pytestqt")
 
 from PySide6.QtCore import QPoint, Qt
-from PySide6.QtWidgets import QLabel
+from PySide6.QtWidgets import QLabel, QPushButton
 
 from client.ipc_client import IpcBridge
+from client.ui import tokens
 from client.ui.widgets.fan_curve_editor import (
     DEFAULT_CURVE,
     FIRMWARE_OWNED_MAX_C,
@@ -33,7 +36,20 @@ from daemon.ipc_server import IpcServer
 from daemon.state import DaemonState
 from daemon.watchdog import Watchdog
 from shared import safety
-from shared.protocol import ClockSample, TelemetrySample, TempSample
+from shared.protocol import (
+    FAN_CONTROL_CURVE,
+    FAN_CONTROL_FIRMWARE,
+    METHOD_RESET_DEFAULTS,
+    METHOD_SET_FAN_CURVE,
+    METHOD_SET_FAN_MODE,
+    ClockSample,
+    FanState,
+    GpuState,
+    RuntimePmState,
+    TelemetrySample,
+    TempSample,
+    verification_stamp,
+)
 
 
 class _DaemonThread:
@@ -546,3 +562,286 @@ def test_the_rpm_readout_reports_the_device_not_the_curve(
     blob = " ".join(label.text() for label in editor.findChildren(QLabel)).lower()
     assert blob.strip()
     assert "stopped" not in blob
+
+
+# ---------------------------------------------------------------------------
+# An idle card: Apply wakes it, and no raw RPC text reaches the page
+# ---------------------------------------------------------------------------
+# Seen 2026-09-15 in the running app on the idle card (card t_204d004a): Apply
+# dead-ended on 'failed: [1005] GPU 0000:c7:00.0 is runtime-suspended; wake it
+# before mutating state, or pass wake=true' - a code, a PCI address and an
+# instruction this page has no way to follow. The daemon's wake path now
+# resumes the card for real (t_07122b87), so the page asks for the wake, says
+# on the button that it will, and shows product words for any refusal it does
+# render, keeping the code in a tooltip.
+
+
+def _sleep_the_card(daemon_thread, gpu: str):
+    """Put the mock card in the state the defect was seen in: runtime
+    suspended and held there. The idle load override stops the simulator's own
+    step from waking it back up on the next round trip."""
+    daemon_thread.driver.set_test_load_override(gpu, 5.0)
+    model = daemon_thread.driver._model(gpu)
+    model.awake = False
+    model.last_active_ts = model.last_step_ts - 999.0
+    return model
+
+
+def _page_texts(editor: FanCurveEditor) -> list[str]:
+    """Every string a user can read on the page. Tooltips are deliberately not
+    included: a tooltip is a details slot, not text on the surface."""
+    texts = [label.text() for label in editor.findChildren(QLabel)]
+    texts += [button.text() for button in editor.findChildren(QPushButton)]
+    return texts
+
+
+def _refusal_message(qtbot, bridge, gpu: str) -> str:
+    """The exact string the daemon sends for a fan mutation on a suspended
+    card with no wake flag: the '[1005] ... pass wake=true' text of the
+    defect, taken from the daemon rather than written into the test."""
+    box: dict = {}
+
+    def on_error(message: str) -> None:
+        box["error"] = message
+
+    bridge.call(METHOD_SET_FAN_MODE, {"gpu": gpu, "mode": "curve"}, None, on_error)
+
+    def _answered() -> None:
+        assert "error" in box
+
+    qtbot.waitUntil(_answered, timeout=5000)
+    return box["error"]
+
+
+def _telemetry_from_daemon(qtbot, bridge, gpu: str) -> dict:
+    """One `get_telemetry` round trip, so a test asserts on the daemon's own
+    payload rather than on a sample the test composed itself."""
+    box: dict = {}
+
+    def on_result(payload: dict) -> None:
+        box["result"] = payload
+
+    def on_error(message: str) -> None:
+        box["error"] = message
+
+    bridge.call("get_telemetry", {"gpu": gpu}, on_result, on_error)
+
+    def _answered() -> None:
+        assert "result" in box or "error" in box
+
+    qtbot.waitUntil(_answered, timeout=5000)
+    assert "error" not in box, box.get("error")
+    return box["result"]
+
+
+def _state_dict(gpu: str, *, suspended: bool, mode: str = "curve") -> dict:
+    """A daemon `GpuState` payload, for the widget-level tests that need the
+    page to react to a state the daemon reported."""
+    return GpuState(
+        gpu=gpu,
+        power_cap_w=210.0,
+        voltage_offset_mv=-50,
+        clock_offset_mhz=0,
+        fan=FanState(mode=mode, pwm_pct=None, curve=[list(p) for p in DEFAULT_CURVE]),
+        profile=None,
+        runtime_pm=RuntimePmState(
+            status="suspended" if suspended else "active", control="auto"
+        ),
+        stock=False,
+        ts=100.0,
+        verified_at=verification_stamp(time.time()),
+    ).to_dict()
+
+
+def _asleep_sample(gpu: str, *, fan_control: str | None) -> TelemetrySample:
+    """The shape the daemon sends for a suspended card: nulls for everything
+    that would need a sensor read, plus its own word on who owns the fan."""
+    return TelemetrySample(
+        gpu=gpu,
+        ts=100.0,
+        awake=False,
+        temp_c=TempSample(junction=None, edge=None, memory=None),
+        power_w=None,
+        fan_rpm=None,
+        fan_pwm_pct=None,
+        clock_mhz=ClockSample(gfx=None, mem=None),
+        busy_pct=None,
+        vram_used_mb=None,
+        voltage_mv=None,
+        fan_control=fan_control,
+    )
+
+
+class _RecordingBridge:
+    """A bridge that records requests instead of sending them: the one thing a
+    live daemon cannot show a test is what the request itself carries."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict]] = []
+
+    def call(self, method, params=None, on_result=None, on_error=None) -> None:  # noqa: ANN001
+        self.calls.append((method, dict(params or {})))
+
+
+def test_apply_asks_the_daemon_to_wake_the_card(qtbot):
+    """Apply on an idle card is a wake-and-apply, not a request the daemon can
+    only refuse: every mutation the page sends carries `wake: true`."""
+    bridge = _RecordingBridge()
+    editor = FanCurveEditor(bridge, "gpu-0")
+    qtbot.addWidget(editor)
+
+    editor.apply()
+    assert bridge.calls, "apply() must send the curve"
+    method, params = bridge.calls[0]
+    assert method == METHOD_SET_FAN_CURVE
+    assert params["wake"] is True
+
+    editor.mode = "manual"
+    editor._apply_fan_mode()
+    method, params = bridge.calls[-1]
+    assert method == METHOD_SET_FAN_MODE
+    assert params["wake"] is True
+
+    editor.reset_to_firmware()
+    method, params = bridge.calls[-1]
+    assert method == METHOD_RESET_DEFAULTS
+    assert params["wake"] is True
+
+
+def test_apply_on_an_idle_card_wakes_it_and_applies(
+    qtbot, connected_bridge, daemon_thread
+):
+    """End to end on a suspended card: Apply wakes it, applies the curve and
+    reports the read-back, with no raw RPC text anywhere on the page."""
+    gpu = daemon_thread.gpu_ids[0]
+    model = _sleep_the_card(daemon_thread, gpu)
+    editor = FanCurveEditor(connected_bridge, gpu)
+    qtbot.addWidget(editor)
+    expected = editor.points
+
+    with qtbot.waitSignal(editor.applied, timeout=5000) as blocker:
+        editor.apply()
+
+    assert model.awake is True, "the daemon woke the card for the apply"
+    state = blocker.args[0]
+    assert state.fan.mode == "curve"
+    assert [list(p) for p in state.fan.curve] == expected
+    assert "Saved. Read back" in editor.acknowledgement_text()
+
+    page = " ".join(_page_texts(editor)).lower()
+    assert "[1005]" not in page
+    assert "wake=true" not in page
+    assert "failed" not in editor.verification_text().lower()
+
+
+def test_the_apply_button_says_it_will_wake_the_card(
+    qtbot, connected_bridge, daemon_thread
+):
+    """The page states what it is about to do: on a card the daemon reports
+    suspended, the button offers the wake, and it goes back to `Apply` once
+    the card is awake. No dead-end, no instruction the page cannot follow."""
+    gpu = daemon_thread.gpu_ids[0]
+    editor = FanCurveEditor(connected_bridge, gpu)
+    qtbot.addWidget(editor)
+
+    editor._absorb_state(_state_dict(gpu, suspended=True))
+    assert editor.apply_button.text() == "Wake and apply"
+    assert "wake" in editor.apply_button.toolTip().lower()
+
+    editor._absorb_state(_state_dict(gpu, suspended=False))
+    assert editor.apply_button.text() == "Apply"
+
+
+def test_the_asleep_refusal_is_never_rendered_as_raw_rpc_text(
+    qtbot, connected_bridge, daemon_thread
+):
+    """The daemon's GpuAsleep refusal carries a code, a PCI address and 'pass
+    wake=true'. None of that reaches the page: the surface says what happened
+    in product words, and the raw text - code included - lives in the tooltip
+    for whoever needs the detail."""
+    gpu = daemon_thread.gpu_ids[0]
+    _sleep_the_card(daemon_thread, gpu)
+    editor = FanCurveEditor(connected_bridge, gpu)
+    qtbot.addWidget(editor)
+
+    raw = _refusal_message(qtbot, connected_bridge, gpu)
+    assert "[1005]" in raw and "wake=true" in raw, (
+        "the daemon must still be the source of this text, or the test proves nothing"
+    )
+
+    editor._on_apply_error(raw)
+
+    page = " ".join(_page_texts(editor)).lower()
+    assert "[1005]" not in page
+    assert "wake=true" not in page
+    assert "1005" not in page
+    assert "asleep" in editor.acknowledgement_text().lower()
+    # the detail is kept, in the place a details slot belongs
+    assert raw in editor.ack_label.toolTip()
+    assert raw in editor.verify_label.toolTip()
+
+
+def test_the_fan_tile_tells_a_stopped_fan_from_an_unknown_one(
+    qtbot, connected_bridge, daemon_thread
+):
+    """'no reading' and 'the fan is stopped' are different facts. On this card
+    the fan is stopped whenever the card is asleep and the table is with the
+    firmware, and the daemon says which; with nothing said, the tile stays
+    unknown rather than inventing a stop."""
+    gpu = daemon_thread.gpu_ids[0]
+    editor = FanCurveEditor(connected_bridge, gpu)
+    qtbot.addWidget(editor)
+
+    # nothing said about the fan table: unknown stays unknown
+    editor.update_telemetry(_asleep_sample(gpu, fan_control=None))
+    assert editor.rpm_hero.text() == tokens.UNKNOWN_TEXT
+    assert "asleep" in editor.rpm_hero.verification_label.text()
+
+    # the card is asleep and the firmware owns the table: the fan is stopped
+    editor.update_telemetry(_asleep_sample(gpu, fan_control=FAN_CONTROL_FIRMWARE))
+    assert editor.rpm_hero.text().lower() == "stopped"
+    caption = editor.rpm_hero.verification_label.text().lower()
+    assert "asleep" in caption and "firmware" in caption
+
+    # and the same tile still reports a measurement when there is one
+    editor.update_telemetry(_sample(gpu, rpm=1240.0, pwm=38.0))
+    assert editor.rpm_hero.text() == "1240"
+
+
+def test_the_mode_row_says_who_is_driving_the_fan(
+    qtbot, connected_bridge, daemon_thread
+):
+    """The configured mode is not the live state: the row names the live one
+    too, so 'is my curve driving the fan or is the firmware?' is answerable
+    from the page.
+
+    The daemon's fan controller decides on telemetry, so the test subscribes
+    the way the app's HUD does (a subscriber is what gives it samples to decide
+    on) and waits for the gate to assert a side rather than assuming a cadence.
+    """
+    gpu = daemon_thread.gpu_ids[0]
+    # warm and busy: the gate's commit side, deterministically
+    daemon_thread.driver.set_test_load_override(gpu, 60.0)
+    daemon_thread.driver._model(gpu).junction_c = 60.0
+    editor = FanCurveEditor(connected_bridge, gpu)
+    qtbot.addWidget(editor)
+    connected_bridge.subscribe(gpu, 2.0)
+
+    with qtbot.waitSignal(editor.applied, timeout=5000):
+        editor.apply()
+
+    def _gate_asserted_the_curve() -> None:
+        payload = _telemetry_from_daemon(qtbot, connected_bridge, gpu)
+        assert payload["fan_control"] == FAN_CONTROL_CURVE, payload["fan_control"]
+
+    qtbot.waitUntil(_gate_asserted_the_curve, timeout=20000)
+
+    sample = TelemetrySample.from_dict(_telemetry_from_daemon(qtbot, connected_bridge, gpu))
+    editor.update_telemetry(sample)
+    assert editor.mode_row.text() == "curve - driving the fan"
+
+    # the released side of the gate reads as the firmware's
+    editor.update_telemetry(
+        dataclasses.replace(sample, fan_control=FAN_CONTROL_FIRMWARE)
+    )
+    assert "firmware in control" in editor.mode_row.text()

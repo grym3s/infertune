@@ -261,6 +261,19 @@ class Verification:
         return cls(VerificationState.ASLEEP, "card asleep - no read-back yet")
 
     @classmethod
+    def asleep_stopped(cls, text: str) -> "Verification":
+        """The card is asleep and the thing it would have measured is not
+        running: a state the page can state rather than a reading it lacks.
+
+        Same non-alarming ASLEEP tone as `asleep()` - nothing failed here, the
+        product is working - but the words come from the caller, because only
+        the caller knows what is stopped (a fan whose table is with the
+        firmware, for instance), and "card asleep - last verified ..." would
+        describe a reading that was never taken.
+        """
+        return cls(VerificationState.ASLEEP, text)
+
+    @classmethod
     def from_stamp(
         cls,
         stamp: str | None,
@@ -459,6 +472,7 @@ class HeroValue(QWidget):
 
     def set_value(self, value: float | None, *, decimals: int = 1) -> None:
         """Render `value`, or the dash placeholder when it is None."""
+        self.unit_label.setVisible(True)
         if value is None:
             self.value_label.setText(tokens.UNKNOWN_TEXT)
             if self.bar is not None:
@@ -470,6 +484,26 @@ class HeroValue(QWidget):
             frac = 0.0 if span <= 0 else (value - self._min) / span
             frac = max(0.0, min(1.0, frac))
             self.bar.setValue(int(round(frac * 1000)))
+
+    def set_state_text(self, text: str) -> None:
+        """Render a *stated state* in place of the number, e.g. `stopped`.
+
+        Some things this page knows are not measurements: on this card the fan
+        is stopped whenever the card is asleep and the fan table is with the
+        firmware, and that is a fact about the power state rather than a
+        reading of 0 rpm. Showing it as the dash placeholder would make it
+        indistinguishable from "nothing was read", which is the defect this
+        exists to fix, and showing a numeral would claim a measurement that
+        did not happen.
+
+        The unit goes with the number: a state word is not measured in rpm, so
+        the unit is hidden until the next `set_value` (which always restores
+        it, so a tile cannot get stuck unit-less).
+        """
+        self.value_label.setText(text)
+        self.unit_label.setVisible(False)
+        if self.bar is not None:
+            self.bar.setValue(0)
 
     def set_verification(self, verification: Verification) -> None:
         """Render the sec 4 treatment for this value."""

@@ -32,9 +32,13 @@ threshold (FAN_ENGAGE_C, the owner's 35 C rule) the daemon leaves the fan
 table with the firmware, which is what stops the fan. So the region below the
 threshold is labelled as firmware's rather than faked as a 0 table point,
 a curve that contains a 0 is sent as-is and refused by the daemon with a
-message that says exactly that, and the editor never claims the fan has
-stopped: the RPM read-back says what the device did, and that read-out is the
-only place a stopped fan is ever stated.
+message that says exactly that, and the editor does not infer a stopped fan
+from a curve: the RPM read-back says what the device did. The one place a
+stopped fan is stated is when the daemon accounts for it - the card is
+runtime-suspended and its fan gate reports the OD table with the firmware - and
+then it is stated as that state ("stopped", with the reason), never as a
+fabricated 0 rpm reading and never as the dash placeholder that means "nothing
+was read".
 
 The curve this editor seeds follows the same mechanism: `DEFAULT_CURVE` opens
 at the engage temperature with the lowest pwm the table accepts (30 %) and
@@ -61,6 +65,8 @@ from PySide6.QtWidgets import (
 
 from shared import safety
 from shared.protocol import (
+    FAN_CONTROL_CURVE,
+    FAN_CONTROL_FIRMWARE,
     GpuState,
     JsonRpcError,
     METHOD_GET_LIMITS,
@@ -75,6 +81,7 @@ from shared.protocol import (
 
 from ...ipc_client import IpcBridge
 from .. import tokens
+from ..errors import describe_failure
 from ..primitives import Card, HeroValue, KeyRow, Verification, acknowledgement_line, repolish
 
 log = logging.getLogger("client.ui.fan_curve_editor")
@@ -145,6 +152,40 @@ _CURRENT_MARKER_BRUSH = pg.mkBrush(183, 188, 199, 140)
 #: A floor on the curve canvas' height, so a short window scrolls or squeezes
 #: the surrounding controls rather than collapsing the thing being edited.
 MIN_CURVE_HEIGHT = 140
+
+#: The fan, when the card is asleep and the OD fan table is with the firmware.
+#: On this card that means the fan is stopped, and the page can say so: it is a
+#: fact about the power state, not a reading. It is stated as a word rather
+#: than as a 0 rpm reading, because nothing was read, and it is stated at all
+#: because the one state this page exists to show - the fan stopped - used to
+#: render as the same dash placeholder as "no reading" (card t_204d004a).
+FAN_STOPPED_WORD = "stopped"
+FAN_STOPPED_CAPTION = "card asleep - the fan table is with the firmware"
+FAN_STOPPED_TOOLTIP = (
+    "The card is runtime-suspended and the daemon has released the OD fan "
+    "table to the firmware, so nothing here is driving the fan and it is "
+    "stopped. The fan's speed is not read while the card is down: stopped is "
+    "the state, not a measurement of 0 rpm."
+)
+
+#: The live state, shown beside the configured mode (card comment 2026-09-15:
+#: "the app is reporting the configured mode, not what the card is doing right
+#: now"). The configured mode answers "what did I ask for"; these answer "who
+#: is driving the fan at this moment", which is the question the mode row is
+#: read for.
+MODE_LIVE_DRIVING = "driving the fan"
+MODE_LIVE_RELEASED = (
+    f"released below {FIRMWARE_OWNED_MAX_C:g} \u00b0C (firmware in control)"
+)
+
+#: What the Apply button says when the card is asleep. The page really does
+#: wake the card for the write (the daemon resumes it and lets it sleep again),
+#: so the button is not asking a question: it is saying what pressing it does.
+APPLY_WAKE_TEXT = "Wake and apply"
+APPLY_WAKE_TOOLTIP = (
+    "The card is asleep. This wakes it to apply the change, then lets it "
+    "sleep again."
+)
 
 #: The cut chart chrome (spec sec 6): two Y labels instead of ten, X labels
 #: only at the actual control points. `%` and `°C` move onto the tick labels,
@@ -221,6 +262,15 @@ class FanCurveEditor(QWidget):
         self.verification = Verification.unverified()
         #: The last daemon-confirmed state, or None before the first one.
         self._last_state: GpuState | None = None
+        #: Whether the daemon last reported the card runtime-suspended. Drives
+        #: the Apply button's words, so the page says it will wake the card
+        #: instead of letting the user find out from a refusal.
+        self._asleep = False
+        #: Who the daemon says is driving the fan right now (`fan_control` on
+        #: its telemetry), or None when it has not said. The configured mode
+        #: alone cannot answer that question, which is what the mode row is
+        #: read for.
+        self._fan_control: str | None = None
 
         self._build_ui()
         self._rebuild_nodes()
@@ -403,12 +453,48 @@ class FanCurveEditor(QWidget):
         )
 
     def _update_summary(self) -> None:
-        """The mode in force and the curve's point count, as key rows."""
-        self.mode_row.set_text(self.mode)
+        """The mode in force, the live fan state beside it, and the curve's
+        point count, as key rows."""
+        self.mode_row.set_text(self._mode_text())
         count = len(self._points)
         plural = "point" if count == 1 else "points"
         state = "valid" if self.is_valid else "invalid"
         self.curve_row.set_text(f"{count} {plural}, {state}")
+
+    def _mode_text(self) -> str:
+        """The configured mode, and - in curve mode - who is driving the fan.
+
+        The configured mode alone is the answer to "what did I ask for", not to
+        "is my curve driving the fan or is the firmware?", which is the question
+        this row gets read for. While a curve is configured the daemon reports
+        which side of the engage gate the fan table is on, and the row carries
+        it; in auto and manual mode there is no gate to report (the configured
+        mode is what the card is doing), so the row stays as it was. Nothing is
+        appended when the daemon has not said: an unstated live state is left
+        off rather than guessed at.
+        """
+        if self.mode != "curve":
+            return self.mode
+        if self._fan_control == FAN_CONTROL_CURVE:
+            return f"{self.mode} - {MODE_LIVE_DRIVING}"
+        if self._fan_control == FAN_CONTROL_FIRMWARE:
+            return f"{self.mode} - {MODE_LIVE_RELEASED}"
+        return self.mode
+
+    def _sync_apply_button(self) -> None:
+        """Say on the button what Apply is about to do to a sleeping card.
+
+        Every request this page sends asks the daemon to wake the card
+        (`_mutation_params`), so on a card the daemon reports suspended the
+        button says so. It is not a second confirmation step, and the apply is
+        not withheld: the page does exactly what the button says.
+        """
+        if self._asleep:
+            self.apply_button.setText(APPLY_WAKE_TEXT)
+            self.apply_button.setToolTip(APPLY_WAKE_TOOLTIP)
+            return
+        self.apply_button.setText("Apply")
+        self.apply_button.setToolTip("")
 
     # -- model <-> daemon ----------------------------------------------
 
@@ -490,6 +576,9 @@ class FanCurveEditor(QWidget):
                 asleep=state.runtime_pm.status == RUNTIME_PM_SUSPENDED,
             )
         )
+        #: A suspended card is a wake-and-apply, and the button says so.
+        self._asleep = state.runtime_pm.status == RUNTIME_PM_SUSPENDED
+        self._sync_apply_button()
         #: The last daemon-confirmed state, so a receipt can name what the
         #: device actually reported rather than what was requested.
         self._last_state = state
@@ -524,21 +613,52 @@ class FanCurveEditor(QWidget):
         pwm = sample.fan_pwm_pct
         rpm = sample.fan_rpm
         junction = sample.temp_c.junction
+        #: Who is driving the fan right now, and whether the card is down:
+        #: both drive the page's words rather than any number.
+        self._fan_control = sample.fan_control
+        self._asleep = not sample.awake
         # These are read-outs, not claims. A curve containing a 0 asks the fan
         # to stop, and the RPM below is the only thing that says whether it
         # did: 0 renders as a measured 0, anything else renders as the speed
         # the device reported. Nothing on this page asserts a stopped fan.
+        #
+        # The one exception is the state this page exists to show and used to
+        # lose: a card that is asleep with the fan table released to the
+        # firmware, where the fan is stopped and nothing was read to say so.
+        # That renders as the word, not as a fabricated 0 and not as the dash
+        # placeholder the "no reading" case uses.
         self.pwm_hero.set_value(pwm, decimals=0)
-        self.rpm_hero.set_value(rpm, decimals=0)
         self.junction_hero.set_value(junction, decimals=0)
+        if self._fan_is_stopped():
+            self.rpm_hero.set_state_text(FAN_STOPPED_WORD)
+            self.rpm_hero.setToolTip(FAN_STOPPED_TOOLTIP)
+            self.rpm_hero.set_verification(Verification.asleep_stopped(FAN_STOPPED_CAPTION))
+        else:
+            self.rpm_hero.set_value(rpm, decimals=0)
+            self.rpm_hero.setToolTip("")
+            self.rpm_hero.set_verification(verifications["rpm"])
         self.pwm_hero.set_verification(verifications["pwm"])
-        self.rpm_hero.set_verification(verifications["rpm"])
         self.junction_hero.set_verification(verifications["junction"])
+        #: The live fan state rides every sample, so the mode row follows it.
+        self._update_summary()
+        self._sync_apply_button()
 
         if not sample.awake or junction is None or pwm is None:
             self._current_marker.setData([], [])
             return
         self._current_marker.setData([junction], [pwm])
+
+    def _fan_is_stopped(self) -> bool:
+        """True when the fan is stopped rather than unread.
+
+        Stated only for the combination the daemon itself accounts for: the
+        card is runtime-suspended *and* its fan gate reports the OD table with
+        the firmware. On this card that is a stopped fan (nothing is driving
+        it and the table asks for nothing); a sleeping card whose table is
+        still committed, or a card that has said nothing about the table, is
+        left as unknown, because no reading or statement covers it.
+        """
+        return self._asleep and self._fan_control == FAN_CONTROL_FIRMWARE
 
     def on_watchdog_event(self, event: dict) -> None:
         """Public slot: surface a `watchdog` notification (thermal
@@ -699,6 +819,19 @@ class FanCurveEditor(QWidget):
 
     # -- Apply / Revert / Reset ---------------------------------------------
 
+    def _mutation_params(self, **params) -> dict:
+        """The request body for a mutation on this page, `wake` included.
+
+        Every mutation here asks the daemon to wake the card: on this machine
+        the card is supposed to be asleep whenever nothing is using it, and the
+        daemon's wake path resumes it for the write, applies, and lets it sleep
+        again (docs/SAFETY.md S2, docs/PROTOCOL.md error 1005). A page that did
+        not ask would dead-end the user on the GpuAsleep refusal - a code and
+        an instruction the window cannot act on - which is exactly what this
+        page used to do on an idle machine.
+        """
+        return {"gpu": self.gpu_id, "wake": True, **params}
+
     def apply(self) -> None:
         if self.mode == "curve" and not self.is_valid:
             return
@@ -709,7 +842,7 @@ class FanCurveEditor(QWidget):
         if self.mode == "curve":
             self.bridge.call(
                 METHOD_SET_FAN_CURVE,
-                {"gpu": self.gpu_id, "points": self.points},
+                self._mutation_params(points=self.points),
                 self._on_curve_set,
                 self._on_apply_error,
             )
@@ -720,10 +853,15 @@ class FanCurveEditor(QWidget):
         self._apply_fan_mode()
 
     def _apply_fan_mode(self) -> None:
-        params: dict = {"gpu": self.gpu_id, "mode": self.mode}
+        params: dict = {"mode": self.mode}
         if self.mode == "manual":
             params["pwm_pct"] = self.manual_pwm
-        self.bridge.call(METHOD_SET_FAN_MODE, params, self._on_apply_result, self._on_apply_error)
+        self.bridge.call(
+            METHOD_SET_FAN_MODE,
+            self._mutation_params(**params),
+            self._on_apply_result,
+            self._on_apply_error,
+        )
 
     def _acknowledgement(self, state: GpuState) -> str:
         """The sec 4.3 receipt for the fan, from the daemon's read-back.
@@ -757,9 +895,16 @@ class FanCurveEditor(QWidget):
         repolish(self.ack_label)
 
     def _on_apply_error(self, message: str) -> None:
-        # The raw reason, unwrapped, as the failed state and the receipt.
-        self.set_verification(Verification.failed(message))
-        self.ack_label.setText(f"Apply failed: {message}")
+        # Product words on the surface, the daemon's own text in the tooltip.
+        # The bridge hands over `str(JsonRpcError)` ("[1005] GPU 0000:c7:00.0 is
+        # runtime-suspended; ... or pass wake=true"): a code and an instruction
+        # this page cannot follow, so it is not what the page prints. See
+        # client/ui/errors.py.
+        failure = describe_failure(message)
+        self.set_verification(Verification.failed(failure.copy))
+        self.verify_label.setToolTip(failure.detail)
+        self.ack_label.setText(f"Apply failed: {failure.copy}")
+        self.ack_label.setToolTip(failure.detail)
         self.ack_label.setProperty("state", self.verification.state.value)
         repolish(self.ack_label)
         self._update_validity()
@@ -767,7 +912,7 @@ class FanCurveEditor(QWidget):
         # validity, which would hide the failure the user just hit; the
         # failure (e.g. the daemon's refusal to commit a pwm 0 point) is the
         # more useful line, so it goes back on top.
-        self.status_label.setText(f"apply failed: {message}")
+        self.status_label.setText(f"apply failed: {failure.copy}")
 
     def revert(self) -> None:
         self.mode = self._baseline_mode
@@ -785,4 +930,9 @@ class FanCurveEditor(QWidget):
         self._update_validity()
 
     def reset_to_firmware(self) -> None:
-        self.bridge.call(METHOD_RESET_DEFAULTS, {"gpu": self.gpu_id}, self._on_apply_result, self._on_apply_error)
+        self.bridge.call(
+            METHOD_RESET_DEFAULTS,
+            self._mutation_params(),
+            self._on_apply_result,
+            self._on_apply_error,
+        )
