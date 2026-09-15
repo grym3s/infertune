@@ -22,7 +22,7 @@ The client and the daemon import it; neither may hand-write a message shape.
 | `get_limits` | `{gpu: str}` | `Limits` |
 | `get_state` | `{gpu: str}` | `GpuState` |
 | `get_telemetry` | `{gpu: str}` | `TelemetrySample` |
-| `subscribe` | `{gpu: str, hz: float}` (0.5–2.0) | `{subscribed: true}` then `telemetry` notifications (adaptive cadence: sensor reads slow to at most 1 per 9 s below 5 % busy, and to at most 1 per 30 s while the OD fan table is released and the card is cool, docs/SAFETY.md S2/S4; `stale_s` marks a repeated sample and `read_deferred_reason` carries the daemon's own words for why it is holding one) |
+| `subscribe` | `{gpu: str, hz: float}` (0.5–2.0) | `{subscribed: true}` then `telemetry` notifications (adaptive cadence: sensor reads slow to at most 1 per 9 s below 5 % busy, and to at most 1 per 30 s while the OD fan table is released and the card is cool, docs/SAFETY.md S2/S4; `stale_s` marks a repeated sample, `read_deferred_reason` carries the daemon's own words for why it is holding one, and `fan_control` says who is driving the fan) |
 | `unsubscribe` | `{gpu: str}` | `{subscribed: false}` |
 | `set_power_cap` | `{gpu, watts: float, wake?: bool}` | `GpuState` |
 | `set_voltage_offset` | `{gpu, mv: int, wake?: bool}` | `GpuState` |
@@ -101,7 +101,8 @@ GpuState       {gpu, power_cap_w|null, voltage_offset_mv|null, clock_offset_mhz|
 TelemetrySample{gpu, ts:float, awake:bool, temp_c:{junction,edge,memory}|nulls,
                 power_w, fan_rpm, fan_pwm_pct, clock_mhz:{gfx,mem}, busy_pct,
                 vram_used_mb, voltage_mv, stale_s?:float (optional, default 0.0),
-                read_deferred_reason?:str|null (optional, default null)}
+                read_deferred_reason?:str|null (optional, default null),
+                fan_control?:"curve"|"firmware"|null (optional, default null)}
 Profile        {name, description, power_cap_w|null, voltage_offset_mv|null,
                 clock_offset_mhz|null, fan:{mode, pwm_pct|null, curve|null}|null,
                 created:str, source:"user"|"builtin"|"binner"}
@@ -170,6 +171,36 @@ leaving a held number looking current. `null` means the daemon said nothing
 (a fresh read, or a client from before the field existed) and a view must
 render nothing rather than inventing a reason. Additive and optional: a
 payload with the key removed parses with `null`.
+
+### `TelemetrySample.fan_control`: who is driving the fan
+
+The configured fan mode (`FanState.mode` on `GpuState`) is what the user asked
+for, not what the card is doing. On a card configured for `"curve"` the daemon
+may be holding the fan table with the firmware instead - below the engage
+threshold (`FAN_ENGAGE_C`, 35 C), or after a release - and the firmware's own
+automatic mode is then what sets the fan speed. `fan_control` is the live half
+of that answer, from the daemon's fan controller:
+
+* `"curve"`: the configured curve is committed to the OD fan table and its
+  points are driving the fan;
+* `"firmware"`: the table is with the firmware (nothing has been committed this
+  run, or it was released below the threshold), so the firmware owns the fan;
+* `null`: this run's controller has not asserted a side for this GPU (it has
+  not decided yet, or watched an apply). A view must render that as unknown:
+  the belief before the first decision comes from the state file, where a
+  table left committed by a previous run is indistinguishable from a released
+  one.
+
+The field rides every sample (fresh and held alike), not only the ones that
+carry a `read_deferred_reason`. Additive and optional: a payload with the key
+removed, or with a value this client does not know, parses with `null` - an
+unknown value is treated as "the daemon said nothing" rather than as a reason
+to drop the reading.
+
+It is the field that lets a view tell *a stopped fan* from *a fan nobody
+looked at*: this card's fan is stopped whenever the card is runtime-suspended
+(`awake: false`) and the table is with the firmware, and the pair of facts
+states that, where the nulls alone would only say that nothing was read.
 
 ## Errors (JSON-RPC `error.code`)
 

@@ -87,6 +87,8 @@ from typing import Any, Awaitable, Callable
 
 from shared import safety
 from shared.protocol import (
+    FAN_CONTROL_CURVE,
+    FAN_CONTROL_FIRMWARE,
     JsonRpcError,
     NOTIFY_DAEMON_LOG,
     NOTIFY_STATE_CHANGED,
@@ -633,6 +635,32 @@ class Watchdog:
         # silent about it only once).
         if decision.engaged and state.committed and state.last_action is None:
             state.last_action = "commit"
+
+    def fan_control(self, gpu: str) -> str | None:
+        """Who is driving this card's fan speed right now, as this run's fan
+        controller has it: `FAN_CONTROL_CURVE` when the configured curve is
+        committed to the OD fan table, `FAN_CONTROL_FIRMWARE` when the table is
+        with the firmware, or `None` when the controller has not asserted a
+        side for this GPU this run.
+
+        Cheap and read-only: answered from in-memory gate state, so the
+        telemetry loop can attach it to every sample (including the ones it
+        holds) without touching hardware. It is deliberately not derived from
+        `FanState.mode`: that is the *configured* mode, so a card configured
+        for "curve" reports `mode == "curve"` while the firmware owns the fan,
+        and a viewer asking "is my curve driving the fan?" needs this answer
+        rather than that one.
+
+        `verified` is what makes `None` honest. Before this run has decided
+        (or watched an apply), the belief in `committed` comes from the state
+        file, and a card whose previous run left the table committed looks
+        exactly like one that was released - so the daemon says nothing rather
+        than naming a side it has not asserted.
+        """
+        state = self._fan_engage.get(gpu)
+        if state is None or not state.verified:
+            return None
+        return FAN_CONTROL_CURVE if state.committed else FAN_CONTROL_FIRMWARE
 
     def telemetry_quiet(self, gpu: str) -> tuple[bool, str | None]:
         """Whether the daemon should stop reading this GPU's sensors, and why.

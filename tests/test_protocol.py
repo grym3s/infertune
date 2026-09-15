@@ -293,6 +293,41 @@ def test_telemetry_sample_asleep_has_nulls():
     assert back.awake is False
 
 
+def test_telemetry_sample_carries_who_is_driving_the_fan():
+    """`fan_control` is additive and optional: it round-trips, an absent key
+    means the daemon said nothing (None), and a value this client does not
+    know degrades to None rather than failing the whole sample."""
+    sample = proto.TelemetrySample(
+        gpu="gpu0", ts=1700000000.5, awake=True,
+        temp_c=proto.TempSample(junction=72.5, edge=65.0, memory=68.0),
+        power_w=180.2, fan_rpm=1800.0, fan_pwm_pct=55.0,
+        clock_mhz=proto.ClockSample(gfx=2400.0, mem=1200.0),
+        busy_pct=87.0, vram_used_mb=4096.0, voltage_mv=950.0,
+        fan_control=proto.FAN_CONTROL_CURVE,
+    )
+    back = proto.TelemetrySample.from_dict(sample.to_dict())
+    assert back.fan_control == proto.FAN_CONTROL_CURVE
+    assert back == sample
+
+    partial = sample.to_dict()
+    del partial["fan_control"]
+    assert proto.TelemetrySample.from_dict(partial).fan_control is None
+
+    unknown = sample.to_dict()
+    unknown["fan_control"] = "radiator"
+    assert proto.TelemetrySample.from_dict(unknown).fan_control is None
+
+    with pytest.raises(ValueError):
+        proto.TelemetrySample(
+            gpu="gpu0", ts=1.0, awake=True,
+            temp_c=proto.TempSample(junction=None, edge=None, memory=None),
+            power_w=None, fan_rpm=None, fan_pwm_pct=None,
+            clock_mhz=proto.ClockSample(gfx=None, mem=None),
+            busy_pct=None, vram_used_mb=None, voltage_mv=None,
+            fan_control="radiator",
+        )
+
+
 def test_profile_round_trip():
     profile = proto.Profile(
         name="Balanced", description="desc", power_cap_w=220.0, voltage_offset_mv=-50,

@@ -24,6 +24,8 @@ from shared import safety
 from shared.protocol import (
     ERROR_DRIVER_ERROR,
     ERROR_OUT_OF_RANGE,
+    FAN_CONTROL_CURVE,
+    FAN_CONTROL_FIRMWARE,
     NOTIFY_DAEMON_LOG,
     NOTIFY_STATE_CHANGED,
     NOTIFY_WATCHDOG,
@@ -1102,3 +1104,33 @@ async def test_telemetry_quiet_is_false_while_the_junction_is_unknown(tmp_path):
 
     await watchdog._check_fan_engage(gpu, await _no_temperature(gpu))
     assert watchdog.telemetry_quiet(gpu) == (False, None)
+
+
+@pytest.mark.asyncio
+async def test_fan_control_names_the_side_of_the_gate_this_run_asserted(tmp_path):
+    """`fan_control` is the daemon's answer to 'who is driving the fan right
+    now', and it is a statement this run has to have made: None until the
+    controller has asserted a side, "curve" once the configured curve is
+    committed, "firmware" once the table is released. A view keys the
+    difference between a stopped fan and an unread one on exactly this."""
+    driver, gpu, state, notifier, watchdog, clock = _fan_env(tmp_path)
+    assert watchdog.fan_control(gpu) is None, "nothing asserted yet"
+
+    driver._model(gpu).junction_c = 40.0  # above the 35 C gate
+    await watchdog._check_gpu(gpu)
+    assert watchdog.fan_control(gpu) == FAN_CONTROL_CURVE
+
+    driver._model(gpu).junction_c = 30.0  # at or below 35 - 3 C: released
+    await watchdog._check_gpu(gpu)
+    assert watchdog.fan_control(gpu) == FAN_CONTROL_FIRMWARE
+
+
+@pytest.mark.asyncio
+async def test_fan_control_is_none_for_a_card_the_controller_never_looked_at(tmp_path):
+    """The daemon does not invent the fan's owner for a GPU its controller has
+    never evaluated: a view must show that as unknown, not as stopped."""
+    driver, gpu, state, notifier, watchdog, clock = _fan_env(tmp_path)
+    assert watchdog.fan_control("gpu-that-does-not-exist") is None
+    await watchdog._check_fan_engage(gpu, driver.read_telemetry(gpu))
+    assert watchdog.fan_control(gpu) in (FAN_CONTROL_CURVE, FAN_CONTROL_FIRMWARE)
+

@@ -535,6 +535,22 @@ RUNTIME_PM_SUSPENDED = "suspended"
 RUNTIME_PM_UNKNOWN = "unknown"
 RUNTIME_PM_STATUSES = frozenset({RUNTIME_PM_ACTIVE, RUNTIME_PM_SUSPENDED, RUNTIME_PM_UNKNOWN})
 
+#: Who is driving a card's fan speed right now, as the daemon's own fan
+#: controller has it (`TelemetrySample.fan_control`).
+#:
+#: `FAN_CONTROL_CURVE` means the configured curve is committed to this card's
+#: OD fan table and its points are what set the speed; `FAN_CONTROL_FIRMWARE`
+#: means the table is with the firmware (nothing has been committed this run,
+#: or it was released below the engage threshold), so the firmware's own
+#: automatic mode owns the fan. This is deliberately separate from
+#: `FanState.mode`, which is the *configured* mode: a card configured for
+#: "curve" reports `mode == "curve"` while the firmware is in control, which
+#: is exactly the distinction a viewer needs to answer "is my curve driving
+#: the fan, or is the firmware?".
+FAN_CONTROL_CURVE = "curve"
+FAN_CONTROL_FIRMWARE = "firmware"
+FAN_CONTROLS = frozenset({FAN_CONTROL_CURVE, FAN_CONTROL_FIRMWARE})
+
 
 @dataclasses.dataclass
 class RuntimePmState:
@@ -690,6 +706,25 @@ class TelemetrySample:
     #: (docs/SAFETY.md S2). Unknown/absent means the client was told nothing,
     #: which it must render as nothing rather than as a reason.
     read_deferred_reason: str | None = None
+    #: Optional (docs/PROTOCOL.md): who is driving this card's fan right now,
+    #: as the daemon's fan controller has it - FAN_CONTROL_CURVE when the
+    #: configured curve is committed to the OD fan table, FAN_CONTROL_FIRMWARE
+    #: when the table is with the firmware. `None` means the daemon said
+    #: nothing (a controller that has not evaluated this card yet, or a daemon
+    #: from before this field): a view must then show the fan's owner as
+    #: unknown rather than guessing, which is why the default is None and not
+    #: a fabricated side. `FanState.mode` on `GpuState` is the configured
+    #: mode, not this: a card configured for "curve" can be reporting
+    #: FAN_CONTROL_FIRMWARE, and on an asleep card that difference is the
+    #: difference between "the fan is stopped" and "nothing was read".
+    fan_control: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.fan_control is not None and self.fan_control not in FAN_CONTROLS:
+            raise ValueError(
+                f"fan_control must be one of {sorted(FAN_CONTROLS)} or None, "
+                f"got {self.fan_control!r}"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -706,6 +741,7 @@ class TelemetrySample:
             "voltage_mv": self.voltage_mv,
             "stale_s": self.stale_s,
             "read_deferred_reason": self.read_deferred_reason,
+            "fan_control": self.fan_control,
         }
 
     @classmethod
@@ -715,6 +751,13 @@ class TelemetrySample:
             ("gpu", "ts", "awake", "temp_c", "power_w", "fan_rpm", "fan_pwm_pct", "clock_mhz", "busy_pct", "vram_used_mb", "voltage_mv"),
             cls.__name__,
         )
+        #: A `fan_control` this client does not know is treated as "the daemon
+        #: said nothing", not as a reason to drop the whole sample: the field
+        #: is additive, and a value from a newer daemon must degrade to
+        #: "unknown", which is the honest rendering, rather than taking the
+        #: reading down with it.
+        raw_control = d.get("fan_control")
+        fan_control = raw_control if raw_control in FAN_CONTROLS else None
         return cls(
             gpu=d["gpu"],
             ts=d["ts"],
@@ -729,6 +772,7 @@ class TelemetrySample:
             voltage_mv=d["voltage_mv"],
             stale_s=float(d.get("stale_s", 0.0)),
             read_deferred_reason=d.get("read_deferred_reason"),
+            fan_control=fan_control,
         )
 
 

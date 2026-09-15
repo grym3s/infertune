@@ -45,6 +45,7 @@ from shared.protocol import (
     ERROR_METHOD_NOT_FOUND,
     ERROR_UNAUTHORIZED,
     ERROR_UNSUPPORTED,
+    FAN_CONTROLS,
     FramingError,
     JsonRpcError,
     METHOD_APPLY_PROFILE,
@@ -433,6 +434,29 @@ class IpcServer:
             return False, None
         return bool(quiet), reason if quiet else None
 
+    def _fan_control(self, gpu: str) -> str | None:
+        """The watchdog's fan-gate answer for `gpu`: who is driving the fan
+        right now, or `None` when this run has not asserted a side.
+
+        Duck-typed like every other watchdog call the server makes, and
+        answered from the watchdog's in-memory gate state, so asking costs no
+        hardware read. With no watchdog (or one that does not implement it)
+        the answer is `None`: the client then shows the fan's owner as
+        unknown rather than naming a side the daemon never asserted.
+        """
+        watchdog = self.watchdog
+        if watchdog is None:
+            return None
+        getter = getattr(watchdog, "fan_control", None)
+        if getter is None:
+            return None
+        try:
+            control = getter(gpu)
+        except Exception:  # noqa: BLE001 - a gate that cannot answer is not a reason to drop the sample
+            log.debug("fan gate did not answer for %s", gpu, exc_info=True)
+            return None
+        return control if control in FAN_CONTROLS else None
+
     async def _pm_safe_awake(self, gpu: str, fallback: bool) -> bool:
         """Whether `gpu` is active right now, from the PM-safe `is_awake()`
         check only, or `fallback` when even that cannot be answered.
@@ -572,6 +596,13 @@ class IpcServer:
                     )
 
                 if sample is not None:
+                    #: Who is driving this card's fan right now, attached to
+                    #: every sample (fresh or held) from the watchdog's own
+                    #: gate state. A view keys "the fan is stopped" on this
+                    #: together with a sleeping card, and "unknown" on its
+                    #: absence, so it must ride every sample rather than only
+                    #: the ones that happen to carry a deferred reason.
+                    sample = dataclasses.replace(sample, fan_control=self._fan_control(gpu))
                     notif = make_notification(NOTIFY_TELEMETRY, sample.to_dict())
                     for conn in subscribers:
                         await conn.send(notif)
@@ -632,7 +663,9 @@ class IpcServer:
     async def _h_get_telemetry(self, conn: Connection, params: dict) -> dict:
         gpu = self._require_gpu(params)
         sample = await self._call_driver(self.driver.read_telemetry, gpu)
-        return sample.to_dict()
+        # Same field as the subscribed notifications carry: a one-shot read
+        # must not answer a different question than the stream does.
+        return dataclasses.replace(sample, fan_control=self._fan_control(gpu)).to_dict()
 
     async def _h_subscribe(self, conn: Connection, params: dict) -> dict:
         gpu = self._require_gpu(params)
