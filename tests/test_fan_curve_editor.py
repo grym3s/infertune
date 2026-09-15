@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import gc
 import threading
 import time
 
@@ -29,6 +30,7 @@ from client.ui import tokens
 from client.ui.widgets.fan_curve_editor import (
     DEFAULT_CURVE,
     FIRMWARE_OWNED_MAX_C,
+    MODE_LIVE_DRIVING,
     FanCurveEditor,
 )
 from daemon.drivers import select_driver
@@ -120,6 +122,27 @@ def connected_bridge(qtbot, daemon_thread):
         bridge.start()
     yield bridge
     bridge.close()
+
+
+@pytest.fixture(autouse=True)
+def _collect_garbage_between_tests():
+    """Collect Python cycles at a test boundary instead of inside a Qt wait.
+
+    Every test in this file builds a `FanCurveEditor` (a pyqtgraph
+    `PlotWidget`) and a `tunerd --mock` thread, and the widgets die with the
+    test. A cyclic collection that lands while a `qtbot` wait is running - i.e.
+    with `QEventLoop::exec` on the stack - destroys Qt objects mid-event-loop
+    and takes the process down with SIGSEGV: the faulthandler dump reads
+    `Garbage-collecting` under `wait_signal.wait`. Draining the cycles here,
+    where no event loop is running, is what keeps the collection from landing
+    inside one.
+
+    This is a harness workaround, not a claim about the product: the crash
+    predates this card (the same file segfaults in a pristine tree, naming a
+    different test each time - 6 crashes in 20 runs there).
+    """
+    yield
+    gc.collect()
 
 
 def _widget_pos_for_node(editor: FanCurveEditor, index: int) -> QPoint:
@@ -815,9 +838,12 @@ def test_the_mode_row_says_who_is_driving_the_fan(
     too, so 'is my curve driving the fan or is the firmware?' is answerable
     from the page.
 
-    The daemon's fan controller decides on telemetry, so the test subscribes
-    the way the app's HUD does (a subscriber is what gives it samples to decide
-    on) and waits for the gate to assert a side rather than assuming a cadence.
+    The gate decides on telemetry, so the mock card is warm and busy (its
+    commit side, deterministically) and the page is then fed the daemon's own
+    payload, taken over one round trip. Deliberately no subscription and no
+    bridge-to-widget wiring: the notification path is `MainWindow`'s own
+    (`bridge.telemetry` -> `page.update_telemetry`, wired identically in the
+    app), and what this test is about is the row's words, not the delivery.
     """
     gpu = daemon_thread.gpu_ids[0]
     # warm and busy: the gate's commit side, deterministically
@@ -825,23 +851,37 @@ def test_the_mode_row_says_who_is_driving_the_fan(
     daemon_thread.driver._model(gpu).junction_c = 60.0
     editor = FanCurveEditor(connected_bridge, gpu)
     qtbot.addWidget(editor)
+    # A subscriber is what keeps this card awake for the controller's poll (a
+    # read takes a runtime-PM reference): without one the mock card sleeps and
+    # the gate has nothing to decide on. Nothing is wired to a widget here, so
+    # no notification crosses a thread in this test.
     connected_bridge.subscribe(gpu, 2.0)
 
     with qtbot.waitSignal(editor.applied, timeout=5000):
         editor.apply()
 
-    def _gate_asserted_the_curve() -> None:
+    # The gate's answer, from the daemon rather than from the page. The
+    # controller decides on telemetry it reads itself, so this polls: each read
+    # also keeps the card awake for the next poll. Sequential waits, never one
+    # wait inside another (a second QEventLoop::exec on the stack crashes Qt
+    # offscreen), and no subscription: nothing here needs the notification path.
+    deadline = time.monotonic() + 20.0
+    payload = _telemetry_from_daemon(qtbot, connected_bridge, gpu)
+    while payload.get("fan_control") is None and time.monotonic() < deadline:
         payload = _telemetry_from_daemon(qtbot, connected_bridge, gpu)
-        assert payload["fan_control"] == FAN_CONTROL_CURVE, payload["fan_control"]
 
-    qtbot.waitUntil(_gate_asserted_the_curve, timeout=20000)
+    assert payload["fan_control"] == FAN_CONTROL_CURVE, payload["fan_control"]
 
-    sample = TelemetrySample.from_dict(_telemetry_from_daemon(qtbot, connected_bridge, gpu))
+    sample = TelemetrySample.from_dict(payload)
     editor.update_telemetry(sample)
-    assert editor.mode_row.text() == "curve - driving the fan"
+    assert editor.mode_row.text() == f"curve - {MODE_LIVE_DRIVING}"
 
     # the released side of the gate reads as the firmware's
     editor.update_telemetry(
         dataclasses.replace(sample, fan_control=FAN_CONTROL_FIRMWARE)
     )
     assert "firmware in control" in editor.mode_row.text()
+
+    # and a daemon that says nothing leaves the row as the configured mode
+    editor.update_telemetry(dataclasses.replace(sample, fan_control=None))
+    assert editor.mode_row.text() == "curve"
