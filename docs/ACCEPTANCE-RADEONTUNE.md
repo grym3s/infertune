@@ -226,12 +226,24 @@ Reading `hwmon` is itself a wake event on this card, so take ONE reading after
 the card has settled rather than polling; a poll loop, `radeontop` or
 `amdgpu_top` will hold it awake.
 
-OPEN, measured 2026-09-15: with the daemon in `fan mode auto`, the table released
-(`0: 0C 0%`) and the card awake in D0 at 27-28 C, the fan read 2043 rpm / pwm 76
-and did not move for 75 s. Per the documented behaviour above that is a FAIL of
-(a): the release path, or whatever holds this card out of its idle state, is not
-doing what this step assumes. Do not record a PASS here until a released, awake
-card reads 0.
+Observed 2026-09-15 ~11:2x, at the machine, by the owner: with the daemon in
+`fan mode auto` (table released, `0: 0C 0%`), junction 27-29 C and the card
+idle, **the fan is at 0** - stopped, no airflow. The PM state at that moment was
+`suspended`/`D3cold` with `power/control=auto` (no pin), and `hwmon/fan1_input`
+cannot be read in that state (EBUSY), so this is a direct observation rather
+than an hwmon reading. What is *not* in doubt is the requirement it satisfies:
+released table, cool card, fan stopped.
+
+The failing case this step exists to end - a fan running with the table released
+at idle - was reproduced only while a read loop held the card awake in D0:
+
+OPEN, measured 2026-09-15: with the table released and the card held awake in D0
+at 27-28 C by a 5 s read loop, the fan read 2043 rpm / pwm 76 and did not move
+for 75 s. That state is manufactured by the polling itself (see the warning
+above), so it is not evidence of an idle-card failure; it is evidence that a
+subscriber or a poll loop can hold this card out of the state where the fan
+stops, which is worth its own look. Do not record a PASS on (a) from a polled
+card either way: take the reading once, after the card has settled.
 
 PASS / FAIL: ______
 
