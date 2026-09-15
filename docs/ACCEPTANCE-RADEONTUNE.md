@@ -197,13 +197,14 @@ radeontune-cli telemetry --follow     # note junction_c and fan_rpm
 sudo cat /sys/bus/pci/devices/0000:c7:00.0/gpu_od/fan_ctrl/fan_curve
 ```
 
-Expected: the file is in its firmware/auto form (not your point list), **RPM is
-0** (the firmware's own automatic mode stops the fan at idle), and the daemon
-journal shows the release, not a commit:
+Expected: the file is in its firmware/auto form (not your point list) and **RPM
+is 0** (the firmware's own automatic mode stops the fan at idle).
 
-```sh
-journalctl -u tunerd --since "-10 min" | grep -iE "fan|engage|release"
-```
+Do not look for that in the journal. The daemon's fan decisions are
+*notifications to subscribed clients*, not log lines - `daemon/watchdog.py`
+`_log()` calls `_safe_notify(NOTIFY_DAEMON_LOG, ...)` - so a journal or
+`~/tunerd-dev.log` carries only startup lines and a `grep engage` there finds
+nothing. The app's message strip is where they surface.
 
 The card also reaches 0 RPM by a second, separate mechanism: suspending into
 D3cold stops the fan, because a suspended card is not driving it. Measured on
@@ -233,6 +234,12 @@ pgrep -af 'amdgpu_top|radeontop|lact|nvtop|missioncenter|btop'
 fuser /dev/dri/renderD128          # who has the card open at all
 ```
 
+A subscriber holds the card awake too, and that is measured, not theoretical:
+2026-09-15 11:17, app open (daemon reporting 2 connections), junction 28 C,
+table released, the fan sat at 2046 rpm / 29.8 % for as long as the app stayed
+up. Same card, same table, nothing subscribed: the fan stops. The monitor you
+open to check that the fan is off is the thing that turns it on.
+
 Observed 2026-09-15 ~11:2x, at the machine, by the owner: with the daemon in
 `fan mode auto` (table released, `0: 0C 0%`), junction 27-29 C and the card
 idle, **the fan is at 0** - stopped, no airflow. The PM state at that moment was
@@ -251,6 +258,25 @@ above), so it is not evidence of an idle-card failure; it is evidence that a
 subscriber or a poll loop can hold this card out of the state where the fan
 stops, which is worth its own look. Do not record a PASS on (a) from a polled
 card either way: take the reading once, after the card has settled.
+
+Measured 2026-09-15 11:11-11:20 on the live card, app open, curve staged as
+`25:35,45:45,65:55,85:75,100:100`, load = vkcube. Temps below are the EDGE
+sensor; the gate uses the junction, 2-3 C higher.
+
+```
+11:11:10  active D0   edge 29 C  fan    0 rpm   table 0/5   <- (a) by reading
+11:11:25  after curve-set: fan 2456 rpm, pwm 94, table 0/5 (apply commits, daemon releases it again)
+11:12:10  active D0   edge 32 C  fan 2664 rpm   table 5/5   <- (b) engage as the junction crossed 35
+11:14:00  active D0   edge 38 C  fan 2814 rpm   table 5/5   <- fan follows the curve, above the floor
+11:15:00  active D0   edge 31 C  fan 2538 rpm   table 5/5
+11:20:00  active D0   edge 28 C  fan 2045 rpm   table 0/5   <- (c) released, fan back on the firmware
+```
+
+Both transitions fired on temperature, not on load and not on a manual call:
+the table moved 0/5 -> 5/5 as the junction crossed the gate and back again on
+the way down. What the fan reads *after* the release depends on whether anything
+is polling (see above): 0 with the card left alone, the 30 % floor with a
+subscriber attached.
 
 PASS / FAIL: ______
 
