@@ -11,6 +11,16 @@ script. Do not mark anything PASS that a person has not actually run.
 The card body's `~/src/radeontune` does not exist; only
 `~/src/r9700-tunerd` is symlinked, and that points at the *other* project.
 
+**Two copies of this file exist.** This one (`main`) is the harness for the
+deployed build. The authoritative copy is on branch
+`feat/pm-safe-vram-and-model-discovery`: it carries Step 4b's measured timeline,
+the poller warning and the 4b.1/4b.2 sub-steps, and it is the copy the Step 4b
+work edits. It is written against daemon changes (`BaseDriver.known_gpu_ids()`
+caching, the quiet sensor interval, the runtime-PM hold adoption) that are not
+on `main`, so it cannot be synced here by a docs-only change. Step 4b (a) below
+states the criterion both copies share; its note says what this build cannot yet
+do about it.
+
 ---
 
 ## 1. Already verified without hardware (agent-side, 2026-09-11)
@@ -197,13 +207,13 @@ radeontune-cli telemetry --follow     # note junction_c and fan_rpm
 sudo cat /sys/bus/pci/devices/0000:c7:00.0/gpu_od/fan_ctrl/fan_curve
 ```
 
-Expected: the file is in its firmware/auto form (not your point list), the card
-is asleep (`runtime_status=suspended`, `power_state=D3cold`), and the daemon
-journal shows the release, not a commit:
-
-```sh
-journalctl -u tunerd --since "-10 min" | grep -iE "fan|engage|release"
-```
+Expected: the file is in its firmware/auto form (not your point list) and a
+single read of `fan1_input` gives **0 RPM with the card AWAKE**
+(`runtime_status=active`, `power_state=D0`). Do not look for the release in the
+journal: the daemon's fan decisions are notifications to subscribed clients, not
+log lines (`daemon/watchdog.py` `_log()` calls `_safe_notify`), so
+`journalctl ... | grep -iE "fan|engage|release"` finds nothing. They surface in
+the app's message strip.
 
 Measured on this machine, 2026-09-14 21:39-21:40, with `power/control=auto` and
 the table released, nothing else touching the card (R9700 = `0000:c7:00.0`):
@@ -216,22 +226,38 @@ the table released, nothing else touching the card (R9700 = `0000:c7:00.0`):
 21:40:42  suspended  D3cold   fan n/a      suspended_ms 303724 and climbing
 ```
 
-So the fan does reach 0, but **only in the suspend path**: it read 0 (hwmon
-absent) for as long as the card stayed asleep, and while the card is awake in D0
-the fan sits at ~2020 rpm (pwm 76) even at 29 C with the table released, because
-the OD floor is 30 % and every other lever is refused (pwm=0 in a curve EINVAL,
+That timeline is the **suspend path**, and it is a property of the POWER STATE,
+not of the fan policy: a suspended card is not driving its fan. It is not
+criterion (a) and must not be substituted for it. What it does show is why the
+awake card sits at ~2020 rpm (pwm 76) even at 29 C with the table released: the
+OD floor is 30 % and every other lever is refused (pwm=0 in a curve EINVAL,
 `fan_minimum_pwm` below 30 EINVAL, `fan_zero_rpm_enable` ENOTSUPP, manual pwm
-unsupported).
+unsupported), so the fan reaches true 0 only through the firmware's own
+automatic mode.
 
 Reading `hwmon` is itself a wake event on this card, so take ONE reading after
-the card is asleep rather than polling. A poll loop, `radeontop` or
-`amdgpu_top` will hold it awake and the RPM will never read 0.
+the card has settled rather than polling. Check that nothing is polling here
+before you take it, because the monitor you opened to watch the fan is the thing
+keeping the fan from stopping:
 
-PASS (a): while the machine is idle the card reaches `suspended`/`D3cold`, the
-curve file is in its firmware form, the log shows a release, and a single read
-of `fan1_input` at that moment gives 0 or finds the file absent because the card
-is asleep. An RPM of ~2000 with the card awake is NOT a FAIL of this step; it is
-the hardware floor and is expected while anything uses the GPU.
+```sh
+pgrep -af 'amdgpu_top|radeontop|lact|nvtop|missioncenter|btop'
+```
+
+PASS (a): with the machine idle and the table released, a single read of
+`fan1_input` gives 0 **with the card awake** (`runtime_status=active`,
+`power_state=D0`), and the curve file is in its firmware form. An RPM of ~2000
+with the card awake is a FAIL of this step, not a pass: that is the 30 % floor
+above, and a released table that only stops the fan once the card suspends is a
+fail of (a), not a pass.
+
+On this build (a) can be held open by the daemon itself: `daemon_status`
+re-probes every card on every call (`driver.list_gpus()`), the app polls it
+every 3 s while it is open, and that keeps the card in D0 where the fan never
+stops; a stale `power/control=on` pin does the same. The fixes for both are on
+`feat/pm-safe-vram-and-model-discovery` (its 4b.1/4b.2) and are not in this
+build, so close the app (or use that branch) before reading a spinning fan here
+as a policy FAIL.
 
 PASS / FAIL: ______
 
