@@ -240,13 +240,24 @@ table released, the fan sat at 2046 rpm / 29.8 % for as long as the app stayed
 up. Same card, same table, nothing subscribed: the fan stops. The monitor you
 open to check that the fan is off is the thing that turns it on.
 
-Observed 2026-09-15 ~11:2x, at the machine, by the owner: with the daemon in
+Provenance of that reading: it is an operator reading from the live telemetry as
+well - `2046` and `29.8` are in neither evidence log and in no harness script -
+so it explains the mechanism (4b.1) rather than serving as an artifact of its
+own. Capture it in the owner session if it has to carry weight.
+
+Reported 2026-09-15 ~11:2x, at the machine, by the owner: with the daemon in
 `fan mode auto` (table released, `0: 0C 0%`), junction 27-29 C and the card
-idle, **the fan is at 0** - stopped, no airflow. The PM state at that moment was
-`suspended`/`D3cold` with `power/control=auto` (no pin), and `hwmon/fan1_input`
-cannot be read in that state (EBUSY), so this is a direct observation rather
-than an hwmon reading. What is *not* in doubt is the requirement it satisfies:
-released table, cool card, fan stopped.
+idle, **the fan was at 0** - stopped, no airflow. The PM state at that moment
+was `suspended`/`D3cold` with `power/control=auto` (no pin), and
+`hwmon/fan1_input` cannot be read in that state (EBUSY), so no hwmon reading
+exists for it.
+
+**It is a human observation with no artifact, and it is not evidence for (a).**
+Because the card was suspended, this is the power-state path the warning above
+rules out: a released table that only stops the fan once the card sleeps is a
+FAIL of (a), not a pass. (a) needs the fan at 0 with the card AWAKE (`active
+D0`) and the table released - the `[log]` row in the timeline below, or the same
+reading captured in the owner session.
 
 The failing case this step exists to end - a fan running with the table released
 at idle - was reproduced only while a read loop held the card awake in D0:
@@ -261,22 +272,42 @@ card either way: take the reading once, after the card has settled.
 
 Measured 2026-09-15 11:11-11:20 on the live card, app open, curve staged as
 `25:35,45:45,65:55,85:75,100:100`, load = vkcube. Temps below are the EDGE
-sensor; the gate uses the junction, 2-3 C higher.
+sensor; the gate uses the junction, 2-3 C higher. Rows marked `[log]` are
+row-for-row in `~/infertune-step4b-evidence-20260915-111110.log`, the only run
+that produced readings: it starts at 11:11:10 and its last reading is at
+11:14:38, and its lines carry no per-row clock, so the times inside the run are
+that run's reading order. The `[reported]` row is an operator reading with no
+artifact anywhere.
 
 ```
-11:11:10  active D0   edge 29 C  fan    0 rpm   table 0/5   <- (a) by reading
-11:11:25  after curve-set: fan 2456 rpm, pwm 94, table 0/5 (apply commits, daemon releases it again)
-11:12:10  active D0   edge 32 C  fan 2664 rpm   table 5/5   <- (b) engage as the junction crossed 35
-11:14:00  active D0   edge 38 C  fan 2814 rpm   table 5/5   <- fan follows the curve, above the floor
-11:15:00  active D0   edge 31 C  fan 2538 rpm   table 5/5
-11:20:00  active D0   edge 28 C  fan 2045 rpm   table 0/5   <- (c) released, fan back on the firmware
+11:11:10  active D0   edge 29 C  fan    0 rpm   table 0/5   <- (a) by reading                              [log]
+11:11:25  after curve-set: fan 2456 rpm, pwm 94, table 0/5 (apply commits, daemon releases it again)       [log]
+11:12:10  active D0   edge 32 C  fan 2664 rpm   table 5/5   <- (b) engage as the junction crossed 35       [log]
+11:14:00  active D0   edge 38 C  fan 2814 rpm   table 5/5   <- fan follows the curve, above the floor      [log]
+11:15:00  active D0   edge 31 C  fan 2538 rpm   table 5/5   (the run's last reading)                       [log]
+11:20:00  active D0   edge 28 C  fan 2045 rpm   table 0/5   <- (c) released, fan back on the firmware     [reported, no artifact]
 ```
 
-Both transitions fired on temperature, not on load and not on a manual call:
-the table moved 0/5 -> 5/5 as the junction crossed the gate and back again on
-the way down. What the fan reads *after* the release depends on whether anything
-is polling (see above): 0 with the card left alone, the 30 % floor with a
-subscriber attached.
+The engage transition is corroborated: the table moved 0/5 -> 5/5 as the
+junction crossed the gate and the fan then followed the curve. The release
+transition is **not**: no artifact on this machine carries the 11:20:00 row (it
+is in neither evidence log, in none of the harness scripts, and in no top-level
+log, script or markdown file under `/home/grymes`), and it came from the live
+telemetry after the run. Treat it as an operator report, so **criterion (c)
+stays not evidenced until that transition is captured** - `table 5/5 -> 0/5`
+with the junction at or below 32 C (the sysfs `fan_curve` readback needs root).
+
+That run then stopped one step short of the release, and the cause is its own
+harness, not the policy: `~/infertune-step4b-v2.sh` reads `hwmon/temp1_input`
+(the EDGE sensor) and printed that value as `junction`, and it stops the
+cooldown wait at edge 31 C. At edge 31 C the junction was still ~33-34 C, i.e.
+ABOVE the 32 C release point, so the daemon was holding the table correctly
+(`5/5`, `mode: curve` at the end of that log) when the script exited. A capture
+has to wait on the JUNCTION, not the edge: `radeontune-cli telemetry --follow`
+prints `junction=` (resolved from the sensor's own label), while
+`hwmon/temp1_input` sits 2-3 C lower. What the fan reads *after* a genuine
+release depends on whether anything is polling (see above): 0 with the card left
+alone, the 30 % floor with a subscriber attached.
 
 PASS / FAIL: ______
 
@@ -289,7 +320,10 @@ PASS / FAIL: ______
 
 **(c) released again below 32 C.** Stop the load, let the junction fall to
 32 C or lower. Expected: the daemon releases the table, `fan_curve` returns to
-its firmware form, and RPM falls back to 0.
+its firmware form, and RPM falls back to 0. Watch the JUNCTION for this, not the
+edge (`radeontune-cli telemetry --follow` prints `junction=`): the edge sits
+2-3 C lower, so an edge reading of 31 C still has the gate above the release
+point with the table correctly committed.
 
 PASS / FAIL: ______
 
