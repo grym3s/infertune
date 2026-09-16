@@ -390,6 +390,7 @@ class Watchdog:
             )
         else:
             await self._log("info", "eviction guard disabled by configuration")
+        await self._adopt_pm_holds()
         await self._recover_crash_state()
         self._armed = True
         self._task = asyncio.create_task(self._run(), name="tunerd-watchdog")
@@ -403,6 +404,142 @@ class Watchdog:
             except asyncio.CancelledError:
                 pass
             self._task = None
+        await self._release_pm_holds_on_shutdown()
+
+    # -- runtime-PM hold ownership (docs/SAFETY.md S2 / S7) ---------------
+
+    async def _adopt_pm_holds(self) -> None:
+        """Take over the runtime-PM holds a previous daemon life left behind.
+
+        A hold is a write of `on` to `power/control` that outlives the process
+        that made it, and this daemon's release path only ever fires for a
+        hold it is holding: a hold left by a previous life (a crash, a SIGKILL,
+        a boot) used to pin the card awake with no owner at all, and a pinned
+        card can never reach the firmware's 0 RPM idle. So at startup the
+        daemon reads `power/control` (PM-safe, S2) and adopts the hold when its
+        own state file proves it wrote it, after which the ordinary guard poll
+        releases it as soon as VRAM allows.
+
+        A value it cannot prove is its own - an operator's pin, or another
+        daemon's (S8) - is reported and left completely alone: writing `auto`
+        there would drop somebody else's hold behind their back. Nothing here
+        writes to the device.
+        """
+        for gpu in list(self._gpu_ids):
+            try:
+                control = await self._call_driver(self._driver.read_pm_control, gpu)
+            except Exception as exc:
+                await self._log(
+                    "warning",
+                    f"runtime PM at startup: reading {gpu}'s power/control failed: {exc}",
+                )
+                continue
+            recorded = self._state.pm_hold_recorded(gpu)
+            decision = safety.evaluate_pm_hold_startup(
+                control=control, ours_recorded=recorded is not None
+            )
+            if decision.action == safety.PM_HOLD_ADOPT:
+                try:
+                    adopted = await self._call_driver(self._driver.adopt_pm_hold, gpu, recorded)
+                except Exception as exc:
+                    await self._log(
+                        "warning",
+                        f"runtime PM at startup: adopting {gpu}'s hold failed: {exc}",
+                    )
+                    continue
+                if adopted is None:
+                    self._state.clear_pm_hold(gpu)
+                    await self._log(
+                        "warning",
+                        f"runtime PM at startup: {gpu}'s power/control does not read 'on' "
+                        "any more; the recorded hold is dropped and nothing is written",
+                    )
+                    continue
+                if not self._guard.evict_guard:
+                    # This daemon is configured never to hold a card awake
+                    # (docs/SAFETY.md S7), so the hold it just adopted - which
+                    # it now provably owns - is given straight back instead of
+                    # being kept for the whole run.
+                    try:
+                        await self._call_driver(self._driver.set_pm_hold, gpu, False)
+                    except Exception as exc:
+                        await self._log(
+                            "error",
+                            f"runtime PM at startup: releasing the adopted hold on {gpu} failed: {exc}",
+                        )
+                        continue
+                    await self._log(
+                        "warning",
+                        f"runtime PM at startup: gave back the hold a previous tunerd left on "
+                        f"{gpu} (power/control=auto); the eviction guard is disabled here, so "
+                        "this daemon never holds a card awake",
+                    )
+                    continue
+                self._guard_state.setdefault(gpu, _GuardState()).held = True
+                await self._log("warning", f"runtime PM at startup: {decision.reason}")
+            elif decision.action == safety.PM_HOLD_LEAVE:
+                await self._log("warning", f"runtime PM at startup: {decision.reason}")
+            elif recorded is not None:
+                self._state.clear_pm_hold(gpu)
+                await self._log("info", f"runtime PM at startup: {decision.reason}")
+
+    async def _release_pm_holds_on_shutdown(self) -> None:
+        """Give back every runtime-PM hold this daemon is still holding.
+
+        The daemon must not be the thing that keeps a card awake (S2), and a
+        hold is exactly that, so it goes back before the process exits. The one
+        case that keeps it is a card still inside the eviction band: releasing
+        there would let it runtime-suspend with more VRAM in use than GTT can
+        absorb, the freeze this guard exists to prevent. That hold stays *with
+        its record*, so the next daemon start adopts it and releases it as soon
+        as VRAM allows, instead of leaving it pinned by nobody forever.
+
+        The release is the guard's own rule applied once more: a measurement
+        that does not cover the whole device may not release a hold (S7), and
+        VRAM at or below the release threshold may.
+        """
+        for gpu in list(self._gpu_ids):
+            state = self._guard_state.get(gpu)
+            if state is None or not state.held:
+                continue
+            try:
+                measurement = await self._call_driver(self._driver.measure_vram_in_use, gpu)
+                gtt = await self._call_driver(self._driver.read_gtt_total_bytes, gpu)
+            except Exception as exc:
+                await self._log(
+                    "warning",
+                    f"shutdown: {gpu} is held awake and could not be measured ({exc}); "
+                    "leaving the hold for the next daemon start to adopt",
+                )
+                continue
+            decision = safety.evaluate_evict_guard(
+                vram_used_bytes=measurement.bytes,
+                gtt_total_bytes=gtt,
+                currently_held=True,
+                margin=self._guard.evict_guard_margin,
+            )
+            if not measurement.complete or decision.hold:
+                reason = (
+                    "the measurement does not cover the whole device, and a lower bound "
+                    "may not release a hold"
+                    if not measurement.complete
+                    else decision.reason
+                )
+                await self._log(
+                    "warning",
+                    f"shutdown: leaving {gpu} held awake ({reason}); the hold is recorded, "
+                    "so the next daemon start adopts and releases it",
+                )
+                continue
+            try:
+                await self._call_driver(self._driver.set_pm_hold, gpu, False)
+            except Exception as exc:
+                await self._log(
+                    "error", f"shutdown: failed to release the runtime-PM hold on {gpu}: {exc}"
+                )
+                continue
+            state.held = False
+            await self._log("info", f"shutdown: released the runtime-PM hold on {gpu}; {decision.reason}")
 
     # -- driver call helper (never blocks the event loop) -----------------
 

@@ -1955,3 +1955,322 @@ def test_daemon_thread_runs_with_the_guard_enabled_and_idle(daemon_thread):
     for gpu in daemon_thread.gpu_ids:
         assert watchdog._guard_state[gpu].held is False
         assert daemon_thread.driver._model(gpu).pm_hold is False
+
+
+# ---------------------------------------------------------------------------
+# Runtime-PM hold ownership across daemon lives
+# ---------------------------------------------------------------------------
+#
+# A hold is a write of `on` to `power/control` that outlives the process that
+# made it, and the file carries no record of who wrote it: a previous daemon
+# life's hold, an operator's pin and the sibling daemon's (S8) all look alike.
+# Before this, the daemon only ever released a hold it was holding, so a hold
+# left by a daemon that died pinned the card awake with no owner at all -
+# which is also, on this hardware, why the fan never stopped: a card that is
+# held awake can never reach the firmware's 0 RPM idle (docs/SAFETY.md S2/S7).
+
+
+def _control_path(sysfs_root):
+    return sysfs_root / "bus" / "pci" / "devices" / DISCRETE_PCI_ID / "power" / "control"
+
+
+def _pm_driver(tmp_path, *, state, proc_root=None, suspended=False):
+    sysfs_root = build_fake_sysfs(tmp_path, discrete_suspended=suspended)
+    if proc_root is None:
+        proc_root = tmp_path / "proc"
+    pathlib.Path(proc_root).mkdir(parents=True, exist_ok=True)
+    driver = LinuxSysfsDriver(
+        sysfs_root=sysfs_root,
+        require_root=False,
+        proc_root=proc_root,
+        state=state,
+    )
+    driver.list_gpus()
+    return driver, sysfs_root
+
+
+def _pm_watchdog(driver, state, gpu, clock, notifier, margin: float = 0.90):
+    return Watchdog(
+        driver,
+        state,
+        notifier,
+        [gpu],
+        poll_interval_s=0.01,
+        time_fn=clock,
+        guard_config=_guard_config(margin=margin),
+    )
+
+
+def test_linux_driver_records_the_hold_it_authors_and_forgets_it_on_release(tmp_path):
+    state = DaemonState(str(tmp_path / "state"))
+    driver, sysfs_root = _pm_driver(tmp_path, state=state)
+    control = _control_path(sysfs_root)
+    assert control.read_text().strip() == "auto"
+
+    driver.set_pm_hold(DISCRETE_PCI_ID, True)
+    assert control.read_text().strip() == "on"
+    assert state.pm_hold_recorded(DISCRETE_PCI_ID) == "auto", (
+        "the `on` this driver wrote must be recorded as ours"
+    )
+    assert DaemonState(str(tmp_path / "state")).pm_hold_recorded(DISCRETE_PCI_ID) == "auto", (
+        "and the record must survive the process that wrote it"
+    )
+
+    driver.set_pm_hold(DISCRETE_PCI_ID, False)
+    assert control.read_text().strip() == "auto"
+    assert state.pm_hold_recorded(DISCRETE_PCI_ID) is None
+
+
+def test_linux_driver_does_not_record_a_hold_it_found_already_taken(tmp_path):
+    """An `on` somebody else set stays theirs (S8): the driver records
+    nothing, so a later daemon start cannot adopt and release it."""
+    state = DaemonState(str(tmp_path / "state"))
+    driver, sysfs_root = _pm_driver(tmp_path, state=state)
+    control = _control_path(sysfs_root)
+    control.write_text("on\n")  # an operator, or the sibling daemon
+
+    driver.set_pm_hold(DISCRETE_PCI_ID, True)
+    assert state.pm_hold_recorded(DISCRETE_PCI_ID) is None
+
+    driver.set_pm_hold(DISCRETE_PCI_ID, False)
+    assert control.read_text().strip() == "on", "and its release never writes over it"
+
+
+def test_linux_driver_adopts_a_recorded_hold_without_writing_and_can_release_it(tmp_path):
+    """The defect: a hold left by a previous daemon life had no owner, so
+    nothing could ever write `auto` back for it. Adoption gives it one."""
+    state = DaemonState(str(tmp_path / "state"))
+    state.record_pm_hold(DISCRETE_PCI_ID, "auto")  # the previous life's record
+    driver, sysfs_root = _pm_driver(tmp_path, state=state)
+    control = _control_path(sysfs_root)
+    control.write_text("on\n")  # ... and the pin it left behind
+
+    writes: list[tuple[str, str]] = []
+    real_write = driver.write_sysfs
+
+    def recording_write(path, value):
+        writes.append((path.name, value.strip()))
+        return real_write(path, value)
+
+    driver.write_sysfs = recording_write  # type: ignore[assignment]
+
+    assert driver.adopt_pm_hold(DISCRETE_PCI_ID, "auto") == "auto"
+    assert driver.read_pm_control(DISCRETE_PCI_ID) == "on"
+    assert writes == [], "adoption must write nothing to the device"
+
+    driver.set_pm_hold(DISCRETE_PCI_ID, False)
+    assert ("control", "auto") in writes
+    assert control.read_text().strip() == "auto"
+    assert state.pm_hold_recorded(DISCRETE_PCI_ID) is None
+
+
+def test_linux_driver_adopts_nothing_it_cannot_see_on_disk(tmp_path):
+    state = DaemonState(str(tmp_path / "state"))
+    driver, sysfs_root = _pm_driver(tmp_path, state=state)
+    control = _control_path(sysfs_root)
+
+    writes: list[str] = []
+
+    def recording_write(path, value):
+        writes.append(path.name)
+
+    driver.write_sysfs = recording_write  # type: ignore[assignment]
+
+    assert driver.adopt_pm_hold(DISCRETE_PCI_ID, "auto") is None, "control reads auto"
+    assert driver._pm_holds.get(DISCRETE_PCI_ID, 0) == 0, "no hold is taken for nothing"
+    assert writes == []
+    assert control.read_text().strip() == "auto"
+
+
+@pytest.mark.asyncio
+async def test_watchdog_adopts_the_hold_its_previous_life_left_and_releases_it(tmp_path):
+    """The card's scenario end to end: a previous daemon held the card while a
+    model was resident and died before releasing it. The next daemon adopts
+    that hold from its own record (writing nothing), and releases it once the
+    client is gone instead of leaving it pinned awake forever."""
+    proc_root = tmp_path / "proc"
+    _add_proc_fd(proc_root, 100, 3, content=_fdinfo_text(client_id="7", total_kib=15_000_000))
+    state = DaemonState(str(tmp_path / "state"))
+    state.record_pm_hold(DISCRETE_PCI_ID, "auto")
+
+    driver, sysfs_root = _pm_driver(tmp_path, state=state, proc_root=proc_root)
+    control = _control_path(sysfs_root)
+    control.write_text("on\n")  # the pin the previous life left behind
+
+    clock = _FakeClock()
+    notifier = _Notifier()
+    watchdog = _pm_watchdog(driver, state, DISCRETE_PCI_ID, clock, notifier)
+
+    try:
+        await watchdog.start()
+        assert watchdog._guard_state[DISCRETE_PCI_ID].held is True, "the hold is adopted"
+        assert control.read_text().strip() == "on", "adoption writes nothing to the device"
+        assert any("adopting" in message for message in notifier.messages())
+
+        shutil.rmtree(proc_root / "100")  # the model's client exits
+        assert await _poll_until(lambda: control.read_text().strip() == "auto", clock)
+        assert watchdog._guard_state[DISCRETE_PCI_ID].held is False
+        assert state.pm_hold_recorded(DISCRETE_PCI_ID) is None
+    finally:
+        await watchdog.stop()
+
+
+@pytest.mark.asyncio
+async def test_watchdog_leaves_a_pin_it_cannot_prove_is_its_own(tmp_path):
+    """An `on` with no record of ours is an operator's or another daemon's:
+    startup reports it and writes nothing, and neither does a guard poll."""
+    state = DaemonState(str(tmp_path / "state"))
+    driver, sysfs_root = _pm_driver(tmp_path, state=state)
+    control = _control_path(sysfs_root)
+    control.write_text("on\n")
+
+    writes: list[tuple[str, str]] = []
+    real_write = driver.write_sysfs
+    driver.write_sysfs = lambda path, value: (  # type: ignore[assignment]
+        writes.append((path.name, value.strip())),
+        real_write(path, value),
+    )[-1]
+
+    clock = _FakeClock()
+    notifier = _Notifier()
+    watchdog = _pm_watchdog(driver, state, DISCRETE_PCI_ID, clock, notifier)
+
+    await watchdog._adopt_pm_holds()
+    assert watchdog._guard_state[DISCRETE_PCI_ID].held is False
+    assert control.read_text().strip() == "on"
+    assert any("left alone" in message for message in notifier.messages())
+
+    # A guard poll on the same card (VRAM far below the margin) writes nothing
+    # in either direction either.
+    await watchdog._check_evict_guard(DISCRETE_PCI_ID)
+    assert control.read_text().strip() == "on"
+    assert writes == [], writes
+    assert state.pm_hold_recorded(DISCRETE_PCI_ID) is None
+
+
+@pytest.mark.asyncio
+async def test_watchdog_drops_a_stale_hold_record_without_writing(tmp_path):
+    """A record whose `power/control` came back `auto` (a crash between the
+    record and the write) is reported and dropped, never acted on."""
+    state = DaemonState(str(tmp_path / "state"))
+    state.record_pm_hold(DISCRETE_PCI_ID, "auto")
+    driver, sysfs_root = _pm_driver(tmp_path, state=state)
+
+    writes: list[str] = []
+    real_write = driver.write_sysfs
+    driver.write_sysfs = lambda path, value: (  # type: ignore[assignment]
+        writes.append(path.name),
+        real_write(path, value),
+    )[-1]
+
+    clock = _FakeClock()
+    notifier = _Notifier()
+    watchdog = _pm_watchdog(driver, state, DISCRETE_PCI_ID, clock, notifier)
+
+    await watchdog._adopt_pm_holds()
+    assert watchdog._guard_state[DISCRETE_PCI_ID].held is False
+    assert state.pm_hold_recorded(DISCRETE_PCI_ID) is None, "the stale record is dropped"
+    assert writes == []
+    assert any("stale" in message for message in notifier.messages())
+
+
+@pytest.mark.asyncio
+async def test_watchdog_gives_back_an_adopted_hold_when_the_guard_is_disabled(tmp_path):
+    """`EVICT_GUARD=0` means this daemon never holds a card awake (S7), so a
+    hold of ours left by a previous life is released at startup rather than
+    kept for the whole run."""
+    state = DaemonState(str(tmp_path / "state"))
+    state.record_pm_hold(DISCRETE_PCI_ID, "auto")
+    driver, sysfs_root = _pm_driver(tmp_path, state=state)
+    control = _control_path(sysfs_root)
+    control.write_text("on\n")
+
+    clock = _FakeClock()
+    notifier = _Notifier()
+    watchdog = Watchdog(
+        driver,
+        state,
+        notifier,
+        [DISCRETE_PCI_ID],
+        poll_interval_s=0.01,
+        time_fn=clock,
+        guard_config=_guard_config(enabled=False),
+    )
+
+    await watchdog._adopt_pm_holds()
+
+    assert control.read_text().strip() == "auto"
+    assert watchdog._guard_state[DISCRETE_PCI_ID].held is False
+    assert state.pm_hold_recorded(DISCRETE_PCI_ID) is None
+    assert any("eviction guard is disabled here" in message for message in notifier.messages())
+
+
+@pytest.mark.asyncio
+async def test_watchdog_releases_its_own_hold_on_shutdown(tmp_path):
+    """A hold must not outlive the daemon that took it: it keeps the card out
+    of the 0 RPM idle it is the whole point of reaching (S2/S7)."""
+    proc_root = tmp_path / "proc"
+    _add_proc_fd(proc_root, 100, 3, content=_fdinfo_text(client_id="7", total_kib=15_000_000))
+    state = DaemonState(str(tmp_path / "state"))
+    driver, sysfs_root = _pm_driver(tmp_path, state=state, proc_root=proc_root)
+    control = _control_path(sysfs_root)
+
+    clock = _FakeClock()
+    notifier = _Notifier()
+    watchdog = _pm_watchdog(driver, state, DISCRETE_PCI_ID, clock, notifier)
+
+    await watchdog._check_evict_guard(DISCRETE_PCI_ID)
+    assert watchdog._guard_state[DISCRETE_PCI_ID].held is True
+    assert control.read_text().strip() == "on"
+    assert state.pm_hold_recorded(DISCRETE_PCI_ID) is not None
+
+    # The model's client exits and the daemon is stopped before its next poll,
+    # so this hold is only ever given back by the shutdown path.
+    shutil.rmtree(proc_root / "100")
+    await watchdog.stop()
+
+    assert watchdog._guard_state[DISCRETE_PCI_ID].held is False
+    assert control.read_text().strip() == "auto"
+    assert state.pm_hold_recorded(DISCRETE_PCI_ID) is None
+    assert any("released the runtime-PM hold" in message for message in notifier.messages())
+
+
+@pytest.mark.asyncio
+async def test_watchdog_keeps_the_hold_on_shutdown_while_vram_is_in_the_hazard_band(tmp_path):
+    """A model still resident at shutdown is exactly the state that froze the
+    machine (S7): the hold stays - with its record, so the next daemon start
+    adopts it and releases it as soon as VRAM allows."""
+    proc_root = tmp_path / "proc"
+    _add_proc_fd(proc_root, 100, 3, content=_fdinfo_text(client_id="7", total_kib=15_000_000))
+    state = DaemonState(str(tmp_path / "state"))
+    driver, sysfs_root = _pm_driver(tmp_path, state=state, proc_root=proc_root)
+    control = _control_path(sysfs_root)
+
+    clock = _FakeClock()
+    notifier = _Notifier()
+    watchdog = _pm_watchdog(driver, state, DISCRETE_PCI_ID, clock, notifier)
+
+    await watchdog._check_evict_guard(DISCRETE_PCI_ID)
+    assert watchdog._guard_state[DISCRETE_PCI_ID].held is True
+
+    await watchdog.stop()
+
+    assert control.read_text().strip() == "on", "a suspend here is the freeze of S7"
+    assert state.pm_hold_recorded(DISCRETE_PCI_ID) is not None, "the hold keeps its owner"
+    assert any("leaving" in message and "held awake" in message for message in notifier.messages())
+
+
+def test_mock_driver_reports_and_adopts_its_simulated_runtime_pm_hold(tmp_path):
+    clock = _FakeClock()
+    driver = MockDriver(num_gpus=1, now_fn=clock, seed=23)
+    gpu = driver.list_gpus()[0].id
+
+    assert driver.read_pm_control(gpu) == "auto"
+    assert driver.adopt_pm_hold(gpu, "auto") is None, "nothing pinned, nothing to adopt"
+
+    driver.set_pm_hold(gpu, True)
+    assert driver.read_pm_control(gpu) == "on"
+    assert driver.adopt_pm_hold(gpu, "auto") == "auto"
+
+    driver.set_pm_hold(gpu, False)
+    assert driver.read_pm_control(gpu) == "auto"

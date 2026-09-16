@@ -358,6 +358,43 @@ that state (the fan is not driven), `runtime_suspended_time` climbing; and the
 app's telemetry showing `awake: false` with the daemon's `read_deferred_reason`
 for the hold.
 
+#### 4b.2 A stale runtime-PM pin (t_a6d2400e)
+
+A card held awake (`power/control=on`) cannot runtime-suspend, and the
+firmware's automatic fan mode reaches true 0 RPM only in the idle/D3cold path
+(`r9700-tunerd` docs/AMDGPU-R9700-NOTES.md; every other lever on this card is
+refused). So a pin with nobody behind it is a sufficient explanation for a fan
+that never stops on a cool, idle card. Found live 2026-09-14: 25 C, 2043 RPM,
+`power/control=on`, `runtime_status=active`, 41 MB of VRAM resident, while the
+running daemon reported `holding: false`.
+
+**Owner-run check, root** (the daemon must not be holding the card, and the
+reading has to be free of pollers per 4b.1):
+
+```sh
+cat /sys/bus/pci/devices/0000:c7:00.0/power/control
+cat /sys/bus/pci/devices/0000:c7:00.0/power/runtime_status
+echo auto | sudo tee /sys/bus/pci/devices/0000:c7:00.0/power/control
+# then watch fan1_input (or the HUD) for a minute
+```
+
+Expected if the premise holds: `suspended` within about 5 s, and the fan
+falling toward 0 RPM. If it does not, the firmware's zero-RPM path has another
+gate and this step stays open.
+
+**Daemon-side, no root** (the code half, covered by
+`tests/test_evict_guard.py::test_watchdog_adopts_the_hold_its_previous_life_left_and_releases_it`
+and neighbours):
+
+- a daemon that starts on a card its own previous life pinned says
+  `runtime PM at startup: adopting ...`, writes nothing, and releases the hold
+  to `auto` on the next guard poll once VRAM is below the release threshold;
+- an `on` the daemon cannot prove is its own (an operator's, the sibling
+  daemon's) is reported and never written to;
+- stopping the daemon gives its own hold back, unless the card is still inside
+  the eviction band, in which case the hold and its record stay for the next
+  start to adopt and release.
+
 ### Step 5: undervolt and power cap
 
 ```sh

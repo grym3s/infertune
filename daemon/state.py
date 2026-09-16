@@ -1,7 +1,10 @@
 """Daemon-side persistence: last-applied `GpuState` per GPU identity (for
 crash recovery, docs/SAFETY.md S4), the profile store (reusing
-`shared.profiles.ProfileStore`), auto-switch rule persistence, and a bounded
-history of re-apply events (which setting was put back, when, and why).
+`shared.profiles.ProfileStore`), auto-switch rule persistence, a bounded
+history of re-apply events (which setting was put back, when, and why), and
+the runtime-PM holds this daemon authored (docs/SAFETY.md S2/S7: a
+`power/control=on` outlives the process that wrote it, so the next daemon
+start needs a record of which ones were ours).
 
 Everything here is atomic-write-then-rename JSON, matching
 `shared.profiles.ProfileStore`'s approach, so a crash mid-write never
@@ -82,6 +85,7 @@ class DaemonState:
     `state.json` shape:
         {"applied": {<gpu_id>: <GpuState.to_dict()>, ...},
          "auto_switch": [<AutoSwitchRule.to_dict()>, ...],
+         "pm_hold": {<gpu_id>: <power/control value to write back>},
          "reapply_history": [{"setting": str, "value": <json>,
                               "at": float, "reason": str}, ...]}
     """
@@ -95,6 +99,12 @@ class DaemonState:
         self._applied: dict[str, GpuState] = {}
         self._auto_switch: list[AutoSwitchRule] = []
         self._reapply_history: list[dict] = []
+        #: Per GPU: the `power/control` value this daemon wrote `on` over, for
+        #: the holds it authored and is still holding (docs/SAFETY.md S2/S7).
+        #: Presence means "we wrote that `on`"; absence means the value on
+        #: disk is not ours to write to. In-memory and on disk, because the
+        #: record has to survive the process that made it.
+        self._pm_hold: dict[str, str] = {}
         #: How many times each GPU's last-applied state has been recorded in
         #: this process. Lets a reader (the watchdog's fan controller) tell a
         #: fresh apply from the state it already acted on: an apply wrote the
@@ -123,6 +133,11 @@ class DaemonState:
                 self._auto_switch.append(AutoSwitchRule.from_dict(rule_dict))
             except (KeyError, ValueError, TypeError):
                 continue
+        pm_hold = raw.get("pm_hold", {})
+        if isinstance(pm_hold, dict):
+            for gpu_id, restore in pm_hold.items():
+                if isinstance(gpu_id, str) and gpu_id and isinstance(restore, str) and restore:
+                    self._pm_hold[gpu_id] = restore
         for entry in raw.get("reapply_history", []):
             cleaned = _clean_reapply_entry(entry)
             if cleaned is not None:
@@ -132,6 +147,7 @@ class DaemonState:
         data = {
             "applied": {gpu_id: state.to_dict() for gpu_id, state in self._applied.items()},
             "auto_switch": [rule.to_dict() for rule in self._auto_switch],
+            "pm_hold": dict(self._pm_hold),
             "reapply_history": list(self._reapply_history),
         }
         _atomic_write_json(self._path, data)
@@ -162,6 +178,35 @@ class DaemonState:
 
     def all_applied(self) -> dict[str, GpuState]:
         return dict(self._applied)
+
+    # -- runtime-PM holds this daemon authored (docs/SAFETY.md S2/S7) -----
+
+    def record_pm_hold(self, gpu: str, restore: str) -> None:
+        """Record that this daemon put `power/control=on` for `gpu` and owes
+        it a write back of `restore`.
+
+        The record is what tells a later daemon start that an `on` on disk is
+        ours to release rather than an operator's or another daemon's pin it
+        must leave alone (see `shared.safety.evaluate_pm_hold_startup`).
+        Persisted immediately: the process that records it is exactly the one
+        that may die before it releases it.
+        """
+        if not isinstance(gpu, str) or not gpu:
+            raise ValueError("pm hold gpu must be a non-empty string")
+        if not isinstance(restore, str) or not restore:
+            raise ValueError("pm hold restore value must be a non-empty string")
+        self._pm_hold[gpu] = restore
+        self._save()
+
+    def pm_hold_recorded(self, gpu: str) -> str | None:
+        """The `power/control` value this daemon owes `gpu`, or None when the
+        state file records no hold of ours on it."""
+        return self._pm_hold.get(gpu)
+
+    def clear_pm_hold(self, gpu: str) -> None:
+        """Drop `gpu`'s record: the hold is released, or it was never ours."""
+        if self._pm_hold.pop(gpu, None) is not None:
+            self._save()
 
     # -- re-apply history (bounded) ---------------------------------------
 

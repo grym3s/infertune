@@ -314,6 +314,36 @@ class BaseDriver(ABC):
         """
         return None
 
+    def read_pm_control(self, gpu: str) -> str | None:
+        """The device's `power/control` value ("on" or "auto"), or None when
+        this driver has no runtime PM for `gpu` or the attribute cannot be
+        read.
+
+        PM-safe (docs/SAFETY.md S2): reading it takes no runtime-PM reference
+        and never wakes a suspended card, which is what makes it usable at
+        daemon startup. It exists so the daemon can tell which holds on disk
+        are its own before it writes anything (see
+        `shared.safety.evaluate_pm_hold_startup`). A driver without runtime
+        PM returns None, and the daemon then adopts nothing and writes
+        nothing.
+        """
+        return None
+
+    def adopt_pm_hold(self, gpu: str, restore: str) -> str | None:
+        """Take over an `on` in `power/control` as one of this driver's own
+        holds, without writing to the device, and return the value the hold
+        will write back when it is released.
+
+        This is the startup half of the hold contract (docs/SAFETY.md S2/S7):
+        a hold outlives the process that took it, so a daemon that starts on a
+        card its previous life pinned must adopt that hold (making it
+        releasable) rather than treat it as a stranger's. Returns None when
+        there is nothing to adopt - no runtime PM here, the attribute does not
+        read `on`, or this driver already holds a hold on the card - and
+        writes nothing on every path.
+        """
+        return None
+
     def set_pm_hold(self, gpu: str, hold: bool) -> None:
         """Pin `gpu` awake (`hold=True`) or restore normal runtime PM
         (`hold=False`) for the eviction guard.

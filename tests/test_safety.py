@@ -456,3 +456,68 @@ def test_is_recovered_threshold():
     assert safety.is_recovered(79.9) is True
     assert safety.is_recovered(80.0) is False
     assert safety.is_recovered(85.0) is False
+
+
+# ---------------------------------------------------------------------------
+# Runtime-PM hold ownership across daemon lives (docs/SAFETY.md S2/S7)
+# ---------------------------------------------------------------------------
+
+
+def test_pm_hold_startup_none_without_a_readable_control_file():
+    decision = safety.evaluate_pm_hold_startup(control=None, ours_recorded=False)
+    assert decision.action == safety.PM_HOLD_NONE
+    assert decision.ours is False
+    assert decision.control is None
+    assert "unreadable" in decision.reason
+
+
+def test_pm_hold_startup_adopts_only_a_hold_we_recorded():
+    decision = safety.evaluate_pm_hold_startup(control="on", ours_recorded=True)
+    assert decision.action == safety.PM_HOLD_ADOPT
+    assert decision.ours is True
+    assert decision.reason
+
+
+def test_pm_hold_startup_leaves_a_pin_that_is_not_ours():
+    """An `on` with no record of ours may be an operator's or the sibling
+    daemon's (S8): it is reported, never written to."""
+    decision = safety.evaluate_pm_hold_startup(control="on", ours_recorded=False)
+    assert decision.action == safety.PM_HOLD_LEAVE
+    assert decision.ours is False
+    assert "left alone" in decision.reason
+    assert "operator" in decision.reason
+
+
+def test_pm_hold_startup_normalises_the_value_it_reads():
+    # The kernel's own file carries a trailing newline; the decision is the
+    # same for any spelling of the two values.
+    for value in ("on\n", "ON", " on "):
+        assert safety.evaluate_pm_hold_startup(control=value, ours_recorded=True).action == (
+            safety.PM_HOLD_ADOPT
+        )
+
+
+def test_pm_hold_startup_drops_a_stale_record_when_control_reads_auto():
+    decision = safety.evaluate_pm_hold_startup(control="auto", ours_recorded=True)
+    assert decision.action == safety.PM_HOLD_NONE
+    assert decision.ours is False
+    assert "stale" in decision.reason
+
+
+def test_pm_hold_startup_is_quiet_when_the_card_is_on_its_own_runtime_pm():
+    decision = safety.evaluate_pm_hold_startup(control="auto", ours_recorded=False)
+    assert decision.action == safety.PM_HOLD_NONE
+    assert decision.ours is False
+    assert "nothing to adopt" in decision.reason
+
+
+def test_pm_hold_startup_reason_is_non_empty_in_every_branch():
+    for control in (None, "", "on", "auto", "unsupported"):
+        for ours in (True, False):
+            decision = safety.evaluate_pm_hold_startup(control=control, ours_recorded=ours)
+            assert decision.action in (
+                safety.PM_HOLD_ADOPT,
+                safety.PM_HOLD_LEAVE,
+                safety.PM_HOLD_NONE,
+            )
+            assert decision.reason.strip()

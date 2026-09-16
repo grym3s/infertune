@@ -410,6 +410,24 @@ class MockDriver(BaseDriver):
         """Simulated total GTT in bytes."""
         return self._model(gpu).gtt_total_bytes
 
+    def read_pm_control(self, gpu: str) -> str | None:
+        """The simulated `power/control`: `on` while the model is held, `auto`
+        otherwise (docs/SAFETY.md S2).
+
+        The mock has no state file, so it holds no record of which holds are
+        its own: `adopt_pm_hold` takes the value it is given (``restore``),
+        and the daemon-level record stays with the real driver."""
+        return "on" if self._model(gpu).pm_hold else "auto"
+
+    def adopt_pm_hold(self, gpu: str, restore: str) -> str | None:
+        """Adopt the simulated hold a previous daemon life left, without
+        changing the model: the card is already pinned, so only ownership
+        moves (mirrors `LinuxSysfsDriver.adopt_pm_hold`)."""
+        model = self._model(gpu)
+        if model.pm_hold:
+            return restore or "auto"
+        return None
+
     def set_pm_hold(self, gpu: str, hold: bool) -> None:
         """Pin the simulated card awake (`hold=True`) or let it suspend
         again (`hold=False`), mirroring `power/control` on real hardware."""

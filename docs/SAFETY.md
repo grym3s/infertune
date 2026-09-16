@@ -84,6 +84,18 @@ drivers, the watchdog, and the GUI.
   holder writes nothing, and a first hold that finds the file already `on`
   writes nothing and never releases somebody else's hold. A wake that fails
   releases only its own hold and writes nothing else.
+- A hold outlives the process that took it, and `power/control` does not say
+  who wrote it, so the daemon records the holds it **authors** (with the value
+  it wrote `on` over) in `state.json` before the write, and at startup it
+  reads the file and adopts the hold when that record proves it was its own;
+  the ordinary guard poll then releases it as soon as VRAM allows. An `on` no
+  record of ours covers - an operator's pin, or the sibling daemon's (S8) - is
+  reported and left completely alone, never written to. Every clean exit gives
+  back the holds the daemon is still holding, except a card still inside the
+  eviction band, whose hold stays with its record for the next start to adopt
+  and release (S7). `shared.safety.evaluate_pm_hold_startup` is the decision;
+  `LinuxSysfsDriver.read_pm_control` / `adopt_pm_hold` / `set_pm_hold` are the
+  I/O, and `DaemonState.record_pm_hold` is the record.
 - A resume the daemon cannot perform is reported as itself: `GpuAsleep`
   naming the state it read (`power/runtime_status`, `power_state`), what the
   resume attempt was, what the card reads now, and the one remedy left to the
@@ -265,6 +277,18 @@ VRAM than GTT could absorb inside the resume path.
   response. It shares that one file with the momentary wake hold of S2, which
   is why both holds are reference-counted (neither release can drop the
   other's).
+- A guard hold does not disappear with the daemon that took it:
+  `power/control=on` is device state, and until this the daemon only ever
+  released a hold it was still holding, so one restart or crash left the card
+  pinned awake by nobody - and a pinned card can never reach the firmware's
+  0 RPM idle. Startup adoption and the shutdown release (S2) are what keep a
+  hold owned across daemon lives. The one hold deliberately left behind is a
+  card still at or above the release threshold when the daemon stops: dropping
+  it there would let the card runtime-suspend with more VRAM resident than GTT
+  can absorb, which is the freeze this section exists to prevent. It stays,
+  its record stays with it, and the next daemon start adopts and releases it
+  as soon as the measurement allows - immediately, when the guard is disabled
+  by configuration and this daemon is therefore never holding a card awake.
 - `EVICT_GUARD` (default 1, enabled) and `EVICT_GUARD_MARGIN` (default 0.90)
   are read from the daemon's KEY=VALUE config file
   (`daemon/config.py`, default `/etc/tunerd/tunerd.conf`); an invalid value

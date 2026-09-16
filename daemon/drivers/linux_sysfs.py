@@ -56,6 +56,15 @@ it autosuspends again a few seconds later. Holds are reference-counted per
 GPU (`_pm_holds`), so this momentary hold can neither release nor be released
 by the eviction guard's hold.
 
+A hold outlives the process that took it, and `power/control` itself does not
+say who wrote it - the value could be ours from a previous daemon life, an
+operator's pin, or the sibling daemon's (S8). So the holds this driver
+*author* are recorded in the daemon's state file, and a daemon that starts on
+an `on` its state file does not claim adopts nothing and writes nothing
+(`read_pm_control` + `shared.safety.evaluate_pm_hold_startup`); one it does
+claim adopts the hold with `adopt_pm_hold`, which writes nothing either and
+makes the hold releasable again.
+
 One exception is deliberate and documented (docs/SAFETY.md S7): the eviction
 guard's VRAM-in-use measurement does not come from `mem_info_vram_used` at
 all, because reading that attribute takes a runtime-PM reference and re-arms
@@ -1098,6 +1107,59 @@ class LinuxSysfsDriver(BaseDriver):
         self._gtt_total_cache[key] = value
         return value
 
+    def adopt_pm_hold(self, gpu: str, restore: str) -> str | None:
+        """Take over a runtime-PM hold this daemon already has on disk.
+
+        docs/SAFETY.md S2/S7: `power/control=on` outlives the process that
+        wrote it, so a daemon that starts on a card its previous life pinned
+        adopts that hold instead of treating it as a stranger's (and instead
+        of leaving it pinned by nobody for good). It writes nothing: the card
+        is already held, so this only records ownership in this process, with
+        `restore` - the value the driver's state file says its previous life
+        owed the card - as what a later release writes back.
+
+        Called by the watchdog at startup, and only for a hold the daemon's
+        own state file proves is ours (`shared.safety
+        .evaluate_pm_hold_startup`). Returns the value the hold will write
+        back, or None when there is nothing to adopt.
+        """
+        handle = self._get_handle(gpu)
+        self._require_root()
+        control_path = handle.device_dir / "power" / "control"
+        if not control_path.exists():
+            return None
+        with self._pm_hold_lock:
+            if self._pm_holds.get(handle.pci_id, 0) > 0:
+                # Already held in this process: nothing to adopt.
+                return None
+            current, _reason = self._read_optional(control_path)
+            if current != "on":
+                return None
+            adopted = restore or "auto"
+            self._pm_holds[handle.pci_id] = 1
+            self._pm_hold_restore[handle.pci_id] = adopted
+            log.info(
+                "adopted the runtime-PM hold on %s left by a previous daemon "
+                "(power/control=on; will write %r back)",
+                handle.pci_id,
+                adopted,
+            )
+            return adopted
+
+    def read_pm_control(self, gpu: str) -> str | None:
+        """The `power/control` value for `gpu` ("on" or "auto"), or None when
+        it cannot be read.
+
+        PM-safe (docs/SAFETY.md S2): this takes no runtime-PM reference and
+        never wakes a suspended card, so it is the read the daemon may make at
+        startup, before it decides whether the value on disk is a hold of its
+        own. Never raises for a missing or unreadable attribute; a GPU this
+        driver does not know still raises, because that is a caller bug.
+        """
+        handle = self._get_handle(gpu)
+        value, _reason = self._read_optional(handle.device_dir / "power" / "control")
+        return value
+
     def set_pm_hold(self, gpu: str, hold: bool) -> None:
         """Take (`hold=True`) or release one hold on `gpu`'s runtime PM by
         writing `power/control`, per docs/SAFETY.md S2 / S7 and the eviction
@@ -1112,6 +1174,11 @@ class LinuxSysfsDriver(BaseDriver):
         write of `auto`: the value on disk may belong to an operator or to
         another daemon (docs/SAFETY.md S8), and this driver never releases a
         hold it did not take.
+
+        A hold this driver *authored* - one taken while `power/control` read
+        something other than `on` - is recorded in the daemon's state file
+        before the write, so a later daemon start can adopt it
+        (`adopt_pm_hold`) even if this process dies without releasing it.
         """
         handle = self._get_handle(gpu)
         self._require_root()
@@ -1140,6 +1207,13 @@ class LinuxSysfsDriver(BaseDriver):
             current, _reason = self._read_optional(control_path)
             restore = current or "auto"
             if current != "on":
+                # We are about to author this `on`, so we say so on disk
+                # first: the record is what a later daemon start needs to
+                # adopt the hold (and to know it may write `auto` back). The
+                # order matters - a crash between the two leaves a record
+                # with control still reading `auto`, which the next start
+                # reports and drops, rather than an `on` nobody owns.
+                self._record_pm_hold(handle, restore)
                 self.write_sysfs(control_path, "on")
                 log.info(
                     "holding %s awake for runtime PM (power/control=on, was %r)",
@@ -1165,7 +1239,39 @@ class LinuxSysfsDriver(BaseDriver):
             # would drop it behind their back.
             return
         self.write_sysfs(control_path, restore)
+        self._clear_pm_hold(handle)
         log.info("released the runtime-PM hold on %s (power/control=%s)", handle.pci_id, restore)
+
+    def _record_pm_hold(self, handle: _GpuHandle, restore: str) -> None:
+        """Persist that this driver authored the `on` it is about to write.
+
+        A failure is logged and does not stop the hold: the alternative is
+        letting a card with more VRAM resident than its GTT can absorb
+        runtime-suspend, which is the freeze of docs/SAFETY.md S7. The cost of
+        the failure is precisely the defect this record exists to fix - a
+        hold no later daemon can prove is its own - so it is reported loudly.
+        """
+        if self._state is None:
+            return
+        try:
+            self._state.record_pm_hold(handle.pci_id, restore)
+        except Exception as exc:
+            log.error(
+                "could not record the runtime-PM hold on %s (%s); if this "
+                "daemon dies before releasing it, the next one will not be "
+                "able to adopt it",
+                handle.pci_id,
+                exc,
+            )
+
+    def _clear_pm_hold(self, handle: _GpuHandle) -> None:
+        """Forget the record of a hold this driver took and gave back."""
+        if self._state is None:
+            return
+        try:
+            self._state.clear_pm_hold(handle.pci_id)
+        except Exception as exc:
+            log.error("could not clear the runtime-PM hold record for %s (%s)", handle.pci_id, exc)
 
     # -----------------------------------------------------------------
     # Limits / state / telemetry

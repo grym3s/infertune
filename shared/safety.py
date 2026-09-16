@@ -621,3 +621,112 @@ def evaluate_evict_guard(
             f"threshold {_fmt_bytes(engage_threshold)}"
         ),
     )
+
+
+# ---------------------------------------------------------------------------
+# Runtime-PM hold ownership across daemon lives (docs/SAFETY.md S2 / S7)
+# ---------------------------------------------------------------------------
+#
+# A hold is a write of `on` to `power/control` that outlives the process that
+# made it unless somebody gives it back, and the value on disk carries no
+# record of who wrote it. A `power/control` reading `on` at startup may be an
+# operator's pin, the sibling daemon's (S8), or one this daemon's own previous
+# life left behind when it died. Only the last of those is ours to release, and
+# only the daemon's own state file can tell them apart: the daemon records the
+# holds it authors (with the value it will write back) and adopts exactly those
+# at startup. An `on` it cannot prove is its own is left alone and reported,
+# never silently written to `auto` behind whoever set it - the same rule
+# `set_pm_hold` follows within one process, extended across restarts.
+#
+# Everything below is pure: a value read from `power/control`, and whether the
+# daemon's own record says it authored that value. The watchdog applies the
+# decision; the driver does the (absent) write.
+
+#: `PmHoldStartupDecision.action` values.
+PM_HOLD_ADOPT = "adopt"  # take the observed `on` over as one of our own holds
+PM_HOLD_LEAVE = "leave"  # somebody else's hold: report it and write nothing
+PM_HOLD_NONE = "none"  # nothing to adopt, and no write in either direction
+
+
+@dataclasses.dataclass(frozen=True)
+class PmHoldStartupDecision:
+    """One pure evaluation of the `power/control` value found at startup.
+
+    `action` is what the daemon should do with it: `PM_HOLD_ADOPT` (register
+    it as one of our own holds, writing nothing), `PM_HOLD_LEAVE` (somebody
+    else's pin: leave it and say so), or `PM_HOLD_NONE` (there is nothing to
+    adopt). `ours` is whether the card ends up held by this daemon after the
+    decision, and `reason` is a human-readable sentence that is always safe
+    to log.
+    """
+
+    action: str
+    ours: bool
+    control: str | None
+    reason: str
+
+
+def evaluate_pm_hold_startup(*, control: str | None, ours_recorded: bool) -> PmHoldStartupDecision:
+    """Decide what a `power/control` value found at startup means.
+
+    `ours_recorded` is whether the daemon's own state file records that this
+    daemon authored the `on` currently on disk (see `DaemonState.record_pm_hold`).
+    A `control` of None means the GPU reports no runtime PM, or the attribute
+    could not be read; either way nothing is adopted and nothing is written.
+    """
+    value = control.strip().lower() if isinstance(control, str) else ""
+    if not value:
+        return PmHoldStartupDecision(
+            action=PM_HOLD_NONE,
+            ours=False,
+            control=control,
+            reason=(
+                "power/control is unreadable at startup (no runtime PM on this GPU, or the "
+                "attribute could not be read); nothing to adopt and nothing to write"
+            ),
+        )
+    if value == "on":
+        if ours_recorded:
+            return PmHoldStartupDecision(
+                action=PM_HOLD_ADOPT,
+                ours=True,
+                control=value,
+                reason=(
+                    "adopting the runtime-PM hold a previous tunerd left behind: "
+                    "power/control reads 'on' and the state file records that we wrote it. "
+                    "This daemon now holds the card, so it will release it to 'auto' once "
+                    "VRAM falls below the guard's release threshold, and on shutdown "
+                    "unless the card is still in the eviction band"
+                ),
+            )
+        return PmHoldStartupDecision(
+            action=PM_HOLD_LEAVE,
+            ours=False,
+            control=value,
+            reason=(
+                "power/control reads 'on' but the state file records no hold of ours: the "
+                "card was pinned by an operator or by another daemon (docs/SAFETY.md S8), so "
+                "it is left alone and is never written to 'auto' behind their back. The card "
+                "cannot runtime-suspend (and so cannot reach its 0 RPM idle) until whoever "
+                "set it releases it"
+            ),
+        )
+    if ours_recorded:
+        return PmHoldStartupDecision(
+            action=PM_HOLD_NONE,
+            ours=False,
+            control=value,
+            reason=(
+                f"the state file records a runtime-PM hold of ours but power/control reads "
+                f"{value!r}: the record is stale and is being dropped (nothing is written)"
+            ),
+        )
+    return PmHoldStartupDecision(
+        action=PM_HOLD_NONE,
+        ours=False,
+        control=value,
+        reason=(
+            f"power/control reads {value!r}: the card is on its own runtime PM at startup; "
+            "nothing to adopt"
+        ),
+    )
