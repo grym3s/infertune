@@ -11,6 +11,11 @@ script. Do not mark anything PASS that a person has not actually run.
 The card body's `~/src/radeontune` does not exist; only
 `~/src/r9700-tunerd` is symlinked, and that points at the *other* project.
 
+**Authoritative Step 4b evidence:** this canonical branch copy is the source
+of truth for its measured timeline, poller warning, and 4b.1/4b.2 sub-steps.
+The `[log]` rows identify artifact-backed evidence; `[reported]` rows are
+operator observations and do not satisfy an acceptance criterion on their own.
+
 ---
 
 ## 1. Already verified without hardware (agent-side, 2026-09-11)
@@ -197,8 +202,9 @@ radeontune-cli telemetry --follow     # note junction_c and fan_rpm
 sudo cat /sys/bus/pci/devices/0000:c7:00.0/gpu_od/fan_ctrl/fan_curve
 ```
 
-Expected: the file is in its firmware/auto form (not your point list) and **RPM
-is 0** (the firmware's own automatic mode stops the fan at idle).
+Expected: the file is in its firmware/auto form (not your point list) and a
+single read of `fan1_input` gives **0 RPM with the card AWAKE**
+(`runtime_status=active`, `power_state=D0`).
 
 Do not look for that in the journal. The daemon's fan decisions are
 *notifications to subscribed clients*, not log lines - `daemon/watchdog.py`
