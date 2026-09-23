@@ -65,6 +65,7 @@ from PySide6.QtCore import QObject, QThread, Signal, Slot
 from shared.protocol import (
     GpuState,
     JsonRpcError,
+    METHOD_GET_STATE,
     METHOD_GET_TELEMETRY,
     METHOD_MOCK_LOAD,
     METHOD_SET_VOLTAGE_OFFSET,
@@ -73,6 +74,14 @@ from shared.protocol import (
     TelemetrySample,
 )
 
+from .campaign import (
+    CAMPAIGN_SCHEMA_VERSION,
+    CampaignRecord,
+    CampaignSample,
+    CampaignSpec,
+    RestoreOutcome,
+    save_campaign,
+)
 from .ipc_client import AsyncIpcClient
 from .workload import NullThroughput, ThroughputReading, ThroughputSource
 
@@ -211,6 +220,8 @@ class BinnerRunner(QObject):
     #: Final Profile (or None if the sweep produced no steps, e.g. it
     #: failed to connect) once the sweep is fully done, including restore.
     finished = Signal(object)
+    #: Final immutable evidence record. Emitted after the daemon restore path.
+    campaign_finished = Signal(object)
     error = Signal(str)
     log = Signal(str)
 
@@ -230,6 +241,7 @@ class BinnerRunner(QObject):
         repeats: int = DEFAULT_REPEATS,
         randomise_order: bool = False,
         seed: int | None = None,
+        warmup_s: float = 0.0,
         parent: QObject | None = None,
     ):
         super().__init__(parent)
@@ -243,6 +255,8 @@ class BinnerRunner(QObject):
             raise ValueError("repeats must be >= 1")
         if cooldown_s < 0:
             raise ValueError("cooldown_s must be >= 0")
+        if warmup_s < 0:
+            raise ValueError("warmup_s must be >= 0")
         self.endpoint = endpoint
         self.gpu = gpu
         self.floor_mv = int(floor_mv)
@@ -255,6 +269,7 @@ class BinnerRunner(QObject):
         self.repeats = int(repeats)
         self.randomise_order = bool(randomise_order)
         self.seed = seed
+        self.warmup_s = float(warmup_s)
         self._client_name = client_name
         self._stop_requested = False
         self._running = False
@@ -298,6 +313,12 @@ class BinnerRunner(QObject):
         client = AsyncIpcClient(self.endpoint, client_name=self._client_name)
         results: list[BinnerStepResult] = []
         watchdog_events: list[dict] = []
+        started_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        pre_campaign_state: GpuState | None = None
+        restore = RestoreOutcome(False, False, None, "daemon connection was not established")
+        campaign_errors: list[str] = []
+        connected = False
+        daemon_info: dict[str, Any] = {}
 
         def _on_notification(method: str, params: dict) -> None:
             if method == NOTIFY_WATCHDOG and params.get("gpu") == self.gpu:
@@ -308,9 +329,18 @@ class BinnerRunner(QObject):
         last_stable_mv = 0
         baseline_gfx_clock: float | None = None
         profile: Profile | None = None
-        final_state: GpuState | None = None
         try:
-            await client.connect(timeout=10.0)
+            daemon_info = (await client.connect(timeout=10.0)).to_dict()
+            connected = True
+            raw_pre_state = await client.request(METHOD_GET_STATE, {"gpu": self.gpu})
+            pre_campaign_state = GpuState.from_dict(raw_pre_state)
+            last_stable_mv = pre_campaign_state.voltage_offset_mv or 0
+
+            if self.warmup_s > 0:
+                self.log.emit("binner: warming workload for %.3gs" % self.warmup_s)
+                if await self._warmup(client):
+                    self.log.emit("binner: stop requested during warmup")
+                    self._stop_requested = True
 
             plan = self._measurement_plan()
             for index, (mv, repeat_index) in enumerate(plan):
@@ -403,25 +433,105 @@ class BinnerRunner(QObject):
                     break
                 last_stable_mv = applied_mv
 
-            try:
-                restored = await client.request(
-                    METHOD_SET_VOLTAGE_OFFSET, {"gpu": self.gpu, "mv": last_stable_mv, "wake": True}
-                )
-                final_state = GpuState.from_dict(restored)
-            except JsonRpcError as exc:
-                self.error.emit(f"failed to restore stable offset {last_stable_mv}mV: {exc}")
-
             if results:
                 profile = self._build_profile(results, last_stable_mv)
-                path = self._persist(results, profile, final_state)
-                self.log.emit(f"binner: results written to {path}")
         except Exception as exc:  # noqa: BLE001 - surface every failure, never crash the loop thread
             log.exception("binner sweep failed")
+            campaign_errors.append(str(exc))
             self.error.emit(str(exc))
         finally:
+            if connected:
+                _final_state, restore = await self._restore_pre_campaign_state(client, pre_campaign_state)
+                if not restore.confirmed:
+                    message = f"failed to restore pre-campaign state: {restore.reason}"
+                    campaign_errors.append(message)
+                    self.error.emit(message)
+            outcome = "aborted" if self._stop_requested else ("failed" if campaign_errors else "completed")
+            campaign = self._campaign_record(
+                results, pre_campaign_state, daemon_info, restore, campaign_errors, outcome, started_at,
+            )
+            try:
+                path = self._persist(campaign)
+                self.log.emit(f"binner: campaign written to {path}")
+            except Exception as exc:  # noqa: BLE001 - recording a failure must not strand the runner
+                self.error.emit(f"failed to persist campaign: {exc}")
             await client.close()
             self._running = False
+            self.campaign_finished.emit(campaign)
             self.finished.emit(profile)
+
+    async def _warmup(self, client: AsyncIpcClient) -> bool:
+        """Run an unmeasured warmup, stopping promptly without leaving load set."""
+        if self.workload_cmd:
+            proc = await self._start_workload_process()
+        else:
+            proc = None
+            await client.request(METHOD_MOCK_LOAD, {"gpu": self.gpu, "pct": MOCK_WORKLOAD_LOAD_PCT})
+        try:
+            deadline = time.monotonic() + self.warmup_s
+            while time.monotonic() < deadline:
+                if self._stop_requested:
+                    return True
+                await asyncio.sleep(min(0.1, deadline - time.monotonic()))
+            return self._stop_requested
+        finally:
+            if self.workload_cmd:
+                await self._stop_workload_process(proc)
+            else:
+                try:
+                    await client.request(METHOD_MOCK_LOAD, {"gpu": self.gpu, "pct": None})
+                except JsonRpcError:
+                    pass
+
+    async def _restore_pre_campaign_state(
+        self, client: AsyncIpcClient, pre_state: GpuState | None
+    ) -> tuple[GpuState | None, RestoreOutcome]:
+        """One restore path; success means a fresh daemon state read-back agrees."""
+        profile = pre_state.profile if pre_state is not None else None
+        if pre_state is None or pre_state.voltage_offset_mv is None:
+            return None, RestoreOutcome(False, False, profile, "pre-campaign state was unavailable")
+        try:
+            await client.request(
+                METHOD_SET_VOLTAGE_OFFSET,
+                {"gpu": self.gpu, "mv": pre_state.voltage_offset_mv, "wake": True},
+            )
+            readback = GpuState.from_dict(await client.request(METHOD_GET_STATE, {"gpu": self.gpu}))
+        except (JsonRpcError, ValueError, KeyError) as exc:
+            return None, RestoreOutcome(True, False, profile, str(exc))
+        confirmed = readback.voltage_offset_mv == pre_state.voltage_offset_mv
+        reason = None if confirmed else "daemon read-back did not match pre-campaign voltage offset"
+        return readback, RestoreOutcome(True, confirmed, profile, reason)
+
+    def _campaign_record(
+        self, results: list[BinnerStepResult], pre_state: GpuState | None, daemon_info: dict[str, Any],
+        restore: RestoreOutcome, errors: list[str], outcome: str, started_at: str,
+    ) -> CampaignRecord:
+        plan = self._measurement_plan()
+        samples = tuple(
+            CampaignSample(
+                index=result.index, voltage_offset_mv=result.voltage_offset_mv,
+                repeat_index=result.repeat_index, stable=result.stable,
+                complete=result.samples > 0 and result.driver_error is None,
+                mean_power_w=result.mean_power_w, max_junction_c=result.max_junction_c,
+                mean_gfx_clock_mhz=result.mean_gfx_clock_mhz, mean_busy_pct=result.mean_busy_pct,
+                tokens_per_s=result.tokens_per_s, prompt_tokens_per_s=result.prompt_tokens_per_s,
+                tokens_per_joule=result.tokens_per_joule,
+                error=result.driver_error or result.watchdog_event,
+            ) for result in results
+        )
+        return CampaignRecord(
+            schema_version=CAMPAIGN_SCHEMA_VERSION,
+            id=datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%f"),
+            spec=CampaignSpec("Binner sweep", self.warmup_s, self.seconds, self.cooldown_s,
+                              self.repeats, self.randomise_order, 90.0),
+            workload={"command": self.workload_cmd, "throughput_source": self.throughput.description},
+            hardware={"gpu": self.gpu}, driver=daemon_info,
+            profile_inputs=pre_state.to_dict() if pre_state is not None else {},
+            randomized_order=[mv for mv, _repeat in plan], seed=self.seed, samples=samples,
+            errors=tuple(errors), outcome=outcome, restore=restore, started_at=started_at,
+            finished_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            pre_campaign_state=pre_state.to_dict() if pre_state is not None else {},
+        )
 
     def _measurement_plan(self) -> list[tuple[int, int]]:
         """The ordered `(voltage_offset_mv, repeat_index)` pairs to measure.
@@ -638,32 +748,6 @@ class BinnerRunner(QObject):
             source="binner",
         )
 
-    def _persist(
-        self, results: list[BinnerStepResult], profile: Profile, final_state: GpuState | None
-    ) -> str:
-        os.makedirs(self.results_dir, exist_ok=True)
-        ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%f")
-        safe_gpu = self.gpu.replace("/", "-").replace(":", "-").replace("\\", "-")
-        path = os.path.join(self.results_dir, f"binner-{safe_gpu}-{ts}.json")
-        data = {
-            "gpu": self.gpu,
-            "floor_mv": self.floor_mv,
-            "step_mv": self.step_mv,
-            "seconds": self.seconds,
-            "cooldown_s": self.cooldown_s,
-            "repeats": self.repeats,
-            "randomise_order": self.randomise_order,
-            "seed": self.seed,
-            "workload_cmd": self.workload_cmd,
-            "throughput_source": self.throughput.description,
-            "steps": [r.to_dict() for r in results],
-            "profile": profile.to_dict(),
-            "final_state": final_state.to_dict() if final_state is not None else None,
-        }
-        tmp_path = path + ".tmp"
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, sort_keys=True)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, path)
-        return path
+    def _persist(self, campaign: CampaignRecord) -> str:
+        """Persist only the canonical evidence record, atomically."""
+        return save_campaign(campaign, self.results_dir)

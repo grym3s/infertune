@@ -18,6 +18,7 @@ import pytest
 pytest.importorskip("pytestqt")
 
 from client.binner import BinnerRunner
+from client.campaign import CampaignRecord
 from client.ui.widgets.binner_page import BinnerPage
 from client.workload_identity import (
     GpuCorrelation,
@@ -141,8 +142,10 @@ def test_short_sweep_records_monotonic_offsets_and_restores(qtbot, daemon_thread
     )
     steps: list[dict] = []
     finished: list[object] = []
+    campaigns: list[CampaignRecord] = []
     runner.progress.connect(lambda step: steps.append(step))
     runner.finished.connect(lambda profile: finished.append(profile))
+    runner.campaign_finished.connect(lambda campaign: campaigns.append(campaign))
 
     try:
         with qtbot.waitSignal(runner.finished, timeout=30000):
@@ -161,22 +164,26 @@ def test_short_sweep_records_monotonic_offsets_and_restores(qtbot, daemon_thread
         assert isinstance(profile, Profile)
         assert profile.source == "binner"
         assert profile.voltage_offset_mv == -50
+        assert len(campaigns) == 1
+        assert campaigns[0].outcome == "completed"
+        assert campaigns[0].restore.attempted is True
+        assert campaigns[0].restore.confirmed is True
+        assert campaigns[0].samples[-1].voltage_offset_mv == -50
 
         files = os.listdir(results_dir)
         assert len(files) == 1
         with open(os.path.join(results_dir, files[0]), "r", encoding="utf-8") as f:
             data = json.load(f)
-        assert data["gpu"] == gpu
-        assert len(data["steps"]) == 3
-        assert data["final_state"]["voltage_offset_mv"] == -50
+        assert data["hardware"]["gpu"] == gpu
+        assert len(data["samples"]) == 3
+        assert data["restore"]["confirmed"] is True
     finally:
         runner.close()
 
-    # Verify the daemon itself was actually restored to -50 mV (not just
-    # the runner's local bookkeeping) by reading state directly off the
-    # driver used by the daemon thread.
+    # Campaign restore returns the daemon to the state captured before the
+    # baseline rather than leaving the measured proposal applied.
     final = daemon_thread.driver.get_state(gpu)
-    assert final.voltage_offset_mv == -50
+    assert final.voltage_offset_mv == 0
 
 
 def test_sweep_stops_and_backs_off_on_unstable_step(qtbot, daemon_thread, tmp_path):
@@ -335,8 +342,8 @@ def test_sweep_records_real_throughput_and_scores_on_tokens_per_joule(
     assert len(files) == 1
     with open(os.path.join(results_dir, files[0]), "r", encoding="utf-8") as f:
         data = json.load(f)
-    assert metrics.base_url in data["throughput_source"]
-    assert all(s["tokens_per_s"] is not None for s in data["steps"])
+    assert metrics.base_url in data["workload"]["throughput_source"]
+    assert all(s["tokens_per_s"] is not None for s in data["samples"])
 
 
 def test_sweep_without_a_source_says_so_instead_of_inventing_numbers(
@@ -383,8 +390,8 @@ def test_sweep_without_a_source_says_so_instead_of_inventing_numbers(
     files = os.listdir(results_dir)
     with open(os.path.join(results_dir, files[0]), "r", encoding="utf-8") as f:
         data = json.load(f)
-    assert "none" in data["throughput_source"]
-    assert all(s["tokens_per_s"] is None for s in data["steps"])
+    assert "none" in data["workload"]["throughput_source"]
+    assert all(s["tokens_per_s"] is None for s in data["samples"])
 
 
 # -- sustained soak mode ------------------------------------------------------
@@ -668,8 +675,8 @@ def test_persist_records_the_soak_parameters(qtbot, daemon_thread, tmp_path):
     assert len(files) == 1
     with open(os.path.join(results_dir, files[0]), "r", encoding="utf-8") as f:
         data = json.load(f)
-    assert data["cooldown_s"] == 0.1
-    assert data["repeats"] == 2
-    assert data["randomise_order"] is True
+    assert data["spec"]["cooldown_s"] == 0.1
+    assert data["spec"]["repeats"] == 2
+    assert data["spec"]["randomise_order"] is True
     assert data["seed"] == 99
-    assert all("repeat_index" in step for step in data["steps"])
+    assert all("repeat_index" in step for step in data["samples"])
