@@ -339,13 +339,18 @@ def finalise_campaign(record: CampaignRecord) -> CampaignRecord:
     workload_identity = _thaw(record.workload)
     driver_identity = _thaw(record.driver)
     gpu = record.hardware.get("gpu") or record.hardware.get("id")
-    profile = profile_from_sweep_steps(
-        valid_steps,
-        gpu=str(gpu) if gpu is not None else None,
-        source=_campaign_source(record),
-        timestamp=record.finished_at or record.started_at,
-        power_cap_w=cap_w if isinstance(cap_w, (int, float)) and not isinstance(cap_w, bool) else None,
-    )
+    # A partial run remains useful evidence, but never becomes a selectable
+    # tuning proposal. The runner can confirm restoration only from daemon
+    # read-back, so an unconfirmed restore also leaves analysis review-only.
+    profile = None
+    if record.outcome == "completed" and record.restore.confirmed:
+        profile = profile_from_sweep_steps(
+            valid_steps,
+            gpu=str(gpu) if gpu is not None else None,
+            source=_campaign_source(record),
+            timestamp=record.finished_at or record.started_at,
+            power_cap_w=cap_w if isinstance(cap_w, (int, float)) and not isinstance(cap_w, bool) else None,
+        )
     proposal: dict[str, Any] | None = None
     if profile is not None and profile.provenance is not None:
         identity_note = (

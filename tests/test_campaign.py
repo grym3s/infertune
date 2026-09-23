@@ -118,6 +118,20 @@ def test_finalise_rejects_incomplete_and_thermal_samples():
     assert result.adoption is None
 
 
+@pytest.mark.parametrize(
+    "outcome,restore_confirmed",
+    (("aborted", True), ("failed", True), ("completed", False)),
+)
+def test_finalise_keeps_incomplete_or_unrestored_run_as_evidence_only(outcome, restore_confirmed):
+    original = _record(outcome=outcome, restore_confirmed=restore_confirmed)
+    record = CampaignRecord(**{**original.__dict__, "samples": (_sample(-20),)})
+
+    result = finalise_campaign(record)
+
+    assert result.analysis["accepted_samples"] == 1
+    assert result.proposed_profile is None
+
+
 def test_finalise_averages_repeats_and_chooses_shallowest_equal_gain():
     record = _record()
     record = CampaignRecord(**{**record.__dict__, "samples": (
