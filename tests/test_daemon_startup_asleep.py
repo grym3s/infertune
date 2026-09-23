@@ -677,7 +677,11 @@ def _daemon_env(tmp_path) -> dict:
     env["TUNERD_CONFIG"] = str(tmp_path / "no-such-tunerd.conf")
     env["TUNERD_SIBLING_STATE_PATH"] = str(tmp_path / "no-such-sibling-state")
     env["TUNERD_SIBLING_UNIT"] = "no-such-sibling.service"
-    env.pop("TUNERD_ALLOW_SIBLING", None)
+    # This subprocess intentionally exercises a synthetic sysfs tree; the
+    # host's real sibling tuner is outside that fixture. Keep production
+    # interlock behavior intact while explicitly acknowledging this test-only
+    # override in its captured output.
+    env["TUNERD_ALLOW_SIBLING"] = "1"
     return env
 
 
@@ -728,6 +732,7 @@ def test_n_fresh_daemon_starts_survive_an_unreadable_hwmon_attribute(tmp_path):
                 output, _ = proc.communicate()
 
         assert proc.returncode == 0, f"start {index} exited {proc.returncode}:\n{output}"
+        assert "tunerD_allow_sibling".lower() in output.lower(), output
         warnings = [line for line in output.splitlines() if "power1_cap_min" in line]
         assert len(warnings) == 1, f"start {index} warned {len(warnings)} times:\n{output}"
         assert "eviction guard ready" in output, f"start {index} never published guard readiness:\n{output}"

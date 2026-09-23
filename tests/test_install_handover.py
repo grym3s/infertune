@@ -529,6 +529,8 @@ def test_a_new_daemon_that_never_proves_readiness_rolls_back(tmp_path):
     assert (tree.systemd_state / f"{LEGACY_UNIT}.active").exists()
     assert (tree.systemd_state / f"{LEGACY_UNIT}.enabled").exists()
     legacy_restart = _order(calls, f"systemctl start {LEGACY_UNIT}")
+    replacement_stop = _order(calls, f"systemctl stop {NEW_UNIT}")
+    assert replacement_stop < legacy_restart, "rollback must stop replacement before restoring legacy writer"
     assert legacy_restart > _order(calls, f"systemctl stop {LEGACY_UNIT}")
     # The replacement is stopped again, so it cannot crash-loop next to the
     # restored legacy daemon.

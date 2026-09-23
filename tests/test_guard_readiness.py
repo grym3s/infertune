@@ -234,6 +234,26 @@ async def test_a_failed_initial_evaluation_is_reported_not_ready_and_the_loop_su
         await watchdog.stop()
 
 
+@pytest.mark.asyncio
+async def test_unknown_initial_coverage_is_not_ready_then_recovers(tmp_path):
+    """Readiness is fail-closed for an unknown VRAM value, but a later
+    complete guard pass recomputes it without a daemon restart."""
+    driver = MockDriver()
+    notifier = _Notifier()
+    gpu = driver.list_gpus()[0].id
+    watchdog = _watchdog(driver, tmp_path, notifier, [gpu])
+    driver.measure_vram_in_use = lambda _: VramInUseMeasurement(None, "fdinfo unavailable")  # type: ignore[method-assign]
+    driver.read_vram_in_use_confirm_bytes = lambda _: None  # type: ignore[method-assign]
+    await watchdog.start()
+    try:
+        assert watchdog.guard_status()["ready"] is False
+        driver.measure_vram_in_use = lambda _: VramInUseMeasurement(0, "complete", complete=True)  # type: ignore[method-assign]
+        await watchdog._check_evict_guard(gpu)
+        assert watchdog.guard_status()["ready"] is True
+    finally:
+        await watchdog.stop()
+
+
 # ---------------------------------------------------------------------------
 # The probe the installer runs
 # ---------------------------------------------------------------------------

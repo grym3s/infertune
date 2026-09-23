@@ -225,6 +225,15 @@ handover_rollback() {
     # interrupts for its duration (SIGKILL stays available to the operator).
     trap '' INT TERM HUP QUIT
     warn "fail-closed rollback: keeping power/control=on, restoring the legacy daemon, then cleaning up"
+    # Never let two hardware writers overlap: stop and verify the replacement
+    # before restoring the legacy owner and its hold.
+    if [[ "$new_was_active" -eq 0 ]]; then
+        "$SYSTEMCTL" stop "$NEW_UNIT" >/dev/null 2>&1 || true
+        if unit_is_active "$NEW_UNIT"; then
+            warn "$NEW_UNIT is still active; refusing to restart $LEGACY_UNIT"
+            return 1
+        fi
+    fi
     restore_holds
     if [[ "$legacy_was_active" -eq 1 ]]; then
         if "$SYSTEMCTL" start "$LEGACY_UNIT" >/dev/null 2>&1 && unit_is_active "$LEGACY_UNIT"; then
@@ -235,9 +244,6 @@ handover_rollback() {
         fi
     else
         remove_handover_dropin
-    fi
-    if [[ "$new_was_active" -eq 0 ]]; then
-        "$SYSTEMCTL" stop "$NEW_UNIT" >/dev/null 2>&1 || true
     fi
     if [[ "$new_was_enabled" -eq 0 ]]; then
         "$SYSTEMCTL" disable "$NEW_UNIT" >/dev/null 2>&1 || true

@@ -173,6 +173,7 @@ class _GuardState:
     #: Guard action/readiness explanation, separate from the measurement
     #: provenance that `vram_reason` exposes to clients.
     last_outcome_reason: str | None = None
+    coverage_ready: bool = False
     #: De-duplication keys for the two rate-limited reports. Each is a stable
     #: tuple of gap KINDS, never a rendered string: a report whose text
     #: carries a live byte count changes on nearly every poll, and keying on
@@ -426,6 +427,8 @@ class Watchdog:
             await self._announce_guard_readiness()
             return True
         failures: list[str] = []
+        if not self._gpu_ids:
+            failures.append("no GPUs were discovered")
         for gpu in self._gpu_ids:
             self._guard_failed[gpu] = False
             try:
@@ -436,7 +439,7 @@ class Watchdog:
                 self._guard_failed[gpu] = True
                 failures.append(f"{gpu}: the guard check itself raised ({exc})")
         for gpu in self._gpu_ids:
-            if self._guard_failed.get(gpu) and not any(item.startswith(f"{gpu}:") for item in failures):
+            if (self._guard_failed.get(gpu) or not self._guard_state[gpu].coverage_ready) and not any(item.startswith(f"{gpu}:") for item in failures):
                 failures.append(f"{gpu}: {self._guard_reason(gpu, self._guard_state[gpu])}")
         self._guard_ready = not failures
         self._guard_ready_reason = (
@@ -1414,6 +1417,7 @@ class Watchdog:
         measurement = await self._confirm_coverage(gpu, measurement, state)
         state.last_complete = bool(measurement.complete)
         state.last_reason = measurement.reason
+        state.coverage_ready = bool(measurement.complete or measurement.device_wide_bytes is not None)
         if gtt_now is not None:
             gtt = gtt_now
             state.last_gtt = gtt_now
@@ -1547,6 +1551,23 @@ class Watchdog:
             )
         else:
             state.last_outcome_reason = decision.reason
+        if self._armed:
+            await self._refresh_guard_readiness()
+
+    async def _refresh_guard_readiness(self) -> None:
+        """Recompute readiness after a poll without re-announcing startup."""
+        if not self._guard.evict_guard:
+            return
+        failures = [
+            f"{gpu}: {self._guard_reason(gpu, self._guard_state[gpu])}"
+            for gpu in self._gpu_ids
+            if self._guard_failed.get(gpu) or not self._guard_state[gpu].coverage_ready
+        ]
+        self._guard_ready = not failures and bool(self._gpu_ids)
+        self._guard_ready_reason = (
+            "the eviction guard has current complete coverage for every GPU"
+            if self._guard_ready else "; ".join(failures) or "no GPUs were discovered"
+        )
 
     async def _report_guard_unknown(
         self, gpu: str, source_reason: str, decision_reason: str, key: tuple
