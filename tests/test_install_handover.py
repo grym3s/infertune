@@ -213,6 +213,11 @@ def _make_tree(
     device_dir = sysfs_root / "bus" / "pci" / "devices" / GPU
     (device_dir / "power").mkdir(parents=True)
     (device_dir / "power" / "control").write_text(control + "\n")
+    (device_dir / "vendor").write_text("0x1002\n")
+    (device_dir / "class").write_text("0x030000\n")
+    legacy_state = base / "run" / "r9700-tunerd" / "state"
+    legacy_state.parent.mkdir(parents=True, exist_ok=True)
+    legacy_state.write_text(f"pci={GPU}\n")
 
     if legacy_present:
         (systemd_state / f"{LEGACY_UNIT}.present").write_text("")
@@ -238,6 +243,7 @@ def _make_tree(
         "DESKTOP_DIR": str(desktop_dir),
         "ICON_DIR": str(icon_dir),
         "SYSFS_ROOT": str(sysfs_root),
+        "LEGACY_STATE_PATH": str(legacy_state),
         "TUNERD_SOCKET": str(tmp_path / "tunerd.sock"),
         "READINESS_CMD": str(bin_dir / "readiness-probe"),
         "READINESS_TIMEOUT_S": "5",
