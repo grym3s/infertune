@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+from urllib.parse import urlsplit
 from dataclasses import dataclass
 from typing import Literal
 
@@ -191,7 +192,8 @@ def _validate_timestamp(value: float) -> None:
 
 
 def find_listener_process(
-    endpoint: ListeningEndpoint, *, proc_root: str = "/proc", now: float = 0.0
+    endpoint: ListeningEndpoint, *, proc_root: str = "/proc", now: float = 0.0,
+    max_pids: int = 4096, max_fds_per_process: int = 4096,
 ) -> EvidenceDatum:
     """Correlate a *loopback* listener inode to process fd links, read-only."""
     if not is_loopback_address(endpoint.address):
@@ -211,14 +213,18 @@ def find_listener_process(
     matches: list[int] = []
     unreadable: list[str] = []
     target = f"socket:[{endpoint.inode}]"
-    for name in sorted(entry for entry in entries if entry.isdecimal()):
+    names = sorted(entry for entry in entries if entry.isdecimal())
+    truncated = len(names) > max_pids
+    for name in names[:max_pids]:
         fd_dir = os.path.join(proc_root, name, "fd")
         try:
             fds = os.listdir(fd_dir)
         except OSError:
             unreadable.append(name)
             continue
-        for fd in fds:
+        if len(fds) > max_fds_per_process:
+            unreadable.append(name)
+        for fd in sorted(fds)[:max_fds_per_process]:
             try:
                 if os.readlink(os.path.join(fd_dir, fd)) == target:
                     matches.append(int(name)); break
@@ -230,10 +236,11 @@ def find_listener_process(
                 None, source="procfs",
                 reason=f"listener inode matched multiple processes: {', '.join(map(str, matches))}", at=now,
             )
-        if unreadable:
+        if unreadable or truncated:
             return EvidenceDatum.partial(
                 None, source="procfs",
-                reason=f"process fd tree unreadable: {', '.join(sorted(set(unreadable)))}", at=now,
+                reason=(f"process fd tree unreadable: {', '.join(sorted(set(unreadable)))}"
+                        + ("; pid scan truncated" if truncated else "")), at=now,
             )
         return EvidenceDatum.unavailable(source="procfs", reason="no process held the listener inode", at=now)
     pid = matches[0]
@@ -254,16 +261,19 @@ def find_listener_process(
     command = " ".join(part.decode("utf-8", "replace") for part in raw.split(b"\0") if part).strip()
     if not command or not executable:
         return EvidenceDatum.partial(None, source="procfs", reason="matched process did not expose command or executable", at=now)
-    return EvidenceDatum.available(ProcessIdentity(pid=pid, command=command, executable=executable), source="procfs", at=now)
+    identity = ProcessIdentity(pid=pid, command=command, executable=executable)
+    if unreadable or truncated:
+        return EvidenceDatum.partial(identity, source="procfs", reason="procfs scan incomplete", at=now)
+    return EvidenceDatum.available(identity, source="procfs", at=now)
 
 
 def _unescape_mount(value: str) -> str:
-    return value.replace("\\040", " ").replace("\\011", "\t").replace("\\134", "\\")
+    return value.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")
 
 
 def inspect_model_path(
     path: str | None, *, mountinfo_path: str = "/proc/self/mountinfo", stat_fn=os.stat,
-    now: float = 0.0,
+    now: float = 0.0, expected_mountpoint: str | None = None,
 ) -> ModelFileEvidence:
     if not _has_text(path):
         return ModelFileEvidence(path=None, state="unavailable", mountpoint=None, reason="server did not report a model path")
@@ -277,6 +287,12 @@ def inspect_model_path(
         if len(fields) >= 5 and " - " in line:
             mounts.append(_unescape_mount(fields[4]))
     normalized = os.path.normpath(path)
+    if expected_mountpoint is not None:
+        expected_mountpoint = os.path.normpath(expected_mountpoint)
+        if not (normalized == expected_mountpoint or normalized.startswith(expected_mountpoint.rstrip("/") + "/")):
+            return ModelFileEvidence(path=path, state="unavailable", mountpoint=None, reason="expected mountpoint does not cover model path")
+        if expected_mountpoint not in mounts:
+            return ModelFileEvidence(path=path, state="unmounted", mountpoint=expected_mountpoint, reason="expected mountpoint is absent")
     candidates = [mount for mount in mounts if normalized == mount or normalized.startswith(mount.rstrip("/") + "/") or mount == "/"]
     if not candidates:
         return ModelFileEvidence(path=path, state="unmounted", mountpoint=None, reason="no mount entry covers model path")
@@ -296,6 +312,7 @@ def build_workload_identity(
     server: object, endpoint: ListeningEndpoint, *, proc_root: str = "/proc",
     mountinfo_path: str = "/proc/self/mountinfo", daemon_status: object = None,
     now: float = 0.0, model_path_mapping: dict[str, str] | None = None,
+    mountpoint_mapping: dict[str, str] | None = None,
 ) -> WorkloadIdentity:
     """Build immutable evidence without guessing paths, PIDs, or GPUs."""
     base_url = str(getattr(server, "base_url", endpoint.base_url))
@@ -303,7 +320,7 @@ def build_workload_identity(
     path = getattr(server, "model_path", None)
     if path is None and model_path_mapping:
         path = model_path_mapping.get(base_url)
-    process = find_listener_process(endpoint, proc_root=proc_root, now=now)
+    process = _bound_process(server, endpoint, proc_root, now)
     context_value = getattr(server, "n_ctx", None)
     context = EvidenceDatum.available(context_value, source="server", at=now) if isinstance(context_value, int) else EvidenceDatum.unavailable(source="server", reason="context not reported", at=now)
     slots_value = getattr(server, "slots_total", None)
@@ -311,11 +328,28 @@ def build_workload_identity(
     gpu = GpuCorrelation(gpu=None, confidence="unavailable", reason="daemon did not provide per-GPU process correlation")
     if isinstance(daemon_status, dict) and isinstance(process.value, ProcessIdentity):
         matches = []
-        for gpu_name, evidence in (daemon_status.get("runtime_evidence") or daemon_status.get("gpus") or {}).items():
+        runtime = daemon_status.get("runtime_evidence")
+        for gpu_name, evidence in (runtime.items() if isinstance(runtime, dict) else ()):
             if isinstance(evidence, dict) and process.value.pid in evidence.get("pids", evidence.get("processes", ())):
                 matches.append(str(gpu_name))
         if len(matches) == 1:
             gpu = GpuCorrelation(gpu=matches[0], confidence="verified")
         elif len(matches) > 1:
             gpu = GpuCorrelation(gpu=None, confidence="unavailable", reason="process is reported against multiple GPUs")
-    return WorkloadIdentity(endpoint=base_url, adapter=f"{getattr(server, 'kind', 'server')}:{base_url}", server_kind=str(getattr(server, "kind", "unknown")), model_ids=model_ids, context=context, slots=slots, process=process, gpu=gpu, model_file=inspect_model_path(path, mountinfo_path=mountinfo_path, now=now), observed_at=now)
+        elif not matches:
+            gpus = daemon_status.get("gpus")
+            if isinstance(gpus, list) and len(gpus) == 1:
+                gpu = GpuCorrelation(gpu=str(gpus[0]), confidence="inferred", reason="only reported GPU is not a verified process link")
+    expected = mountpoint_mapping.get(base_url) if mountpoint_mapping else None
+    return WorkloadIdentity(endpoint=base_url, adapter=f"{getattr(server, 'kind', 'server')}:{base_url}", server_kind=str(getattr(server, "kind", "unknown")), model_ids=model_ids, context=context, slots=slots, process=process, gpu=gpu, model_file=inspect_model_path(path, mountinfo_path=mountinfo_path, now=now, expected_mountpoint=expected), observed_at=now)
+
+
+def _bound_process(server: object, endpoint: ListeningEndpoint, proc_root: str, now: float) -> EvidenceDatum:
+    try:
+        parts = urlsplit(str(getattr(server, "base_url", endpoint.base_url)))
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        host = port = None
+    if host is None or port != endpoint.port or not is_loopback_address(host):
+        return EvidenceDatum.unavailable(source="procfs", reason="server URL does not match local listener endpoint", at=now)
+    return find_listener_process(endpoint, proc_root=proc_root, now=now)

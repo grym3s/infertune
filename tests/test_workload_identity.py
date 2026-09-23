@@ -87,10 +87,23 @@ def test_build_identity_only_verifies_one_explicit_daemon_gpu_match(tmp_path):
     (tmp_path / "42" / "exe").symlink_to("/usr/bin/server")
     mountinfo = tmp_path / "mountinfo"
     mountinfo.write_text("1 0 0:1 / / rw - ext4 /dev/x rw\n")
-    identity = build_workload_identity(Server(), ListeningEndpoint("tcp", "127.0.0.1", 1248, inode=991), proc_root=str(tmp_path), mountinfo_path=str(mountinfo), daemon_status={"gpus": {"GPU 0": {"pids": [42]}, "GPU 1": {"pids": []}}}, now=8.0)
+    identity = build_workload_identity(Server(), ListeningEndpoint("tcp", "127.0.0.1", 1248, inode=991), proc_root=str(tmp_path), mountinfo_path=str(mountinfo), daemon_status={"gpus": ["GPU 0", "GPU 1"], "runtime_evidence": {"GPU 0": {"pids": [42]}}}, now=8.0)
     assert identity.gpu == GpuCorrelation(gpu="GPU 0", confidence="verified")
     assert identity.model_file.state == "unavailable"
     json.dumps(identity.to_dict())
+
+
+def test_build_identity_rejects_remote_server_url_for_local_listener(tmp_path):
+    class Server:
+        base_url = "http://10.0.0.5:1248"
+        kind = "openai-compatible"
+        model_ids = ()
+        n_ctx = None
+        slots_total = None
+        model_path = None
+    identity = build_workload_identity(Server(), ListeningEndpoint("tcp", "127.0.0.1", 1248, inode=1), proc_root=str(tmp_path), now=1.0)
+    assert identity.process.availability == "unavailable"
+    assert "does not match" in identity.process.reason
 
 
 @dataclass(frozen=True)
