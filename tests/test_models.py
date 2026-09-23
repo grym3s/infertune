@@ -22,10 +22,28 @@ import pytest
 
 from client.models import (
     DEFAULT_SERVER_URLS,
+    DiscoveredServer,
     LlamaServerProbe,
     ServerInfo,
     check_file_present,
 )
+from client.discovery import ListeningEndpoint
+from client.workload_identity import build_workload_identity
+from shared.protocol import DaemonStatus, WatchdogState
+
+
+def test_real_server_and_daemon_status_keep_single_gpu_as_inferred(tmp_path):
+    server = DiscoveredServer("http://localhost:1248", "configured", "openai-compatible", True,
+        None, None, ("model-id-not-a-path",), None, None, None, None)
+    proc = tmp_path / "42" / "fd"; proc.mkdir(parents=True)
+    (proc / "3").symlink_to("socket:[991]")
+    (tmp_path / "42" / "cmdline").write_bytes(b"server\0")
+    (tmp_path / "42" / "exe").symlink_to("/usr/bin/server")
+    mountinfo = tmp_path / "mountinfo"; mountinfo.write_text("1 0 0:1 / / rw - ext4 /dev/x rw\n")
+    status = DaemonStatus(0.0, 0, "test", ["GPU 0"], WatchdogState(False, None), {}).to_dict()
+    identity = build_workload_identity(server, ListeningEndpoint("tcp", "127.0.0.1", 1248, 991), proc_root=str(tmp_path), mountinfo_path=str(mountinfo), daemon_status=status)
+    assert identity.gpu.confidence == "inferred"
+    assert "not a verified" in identity.gpu.reason
 
 # -- fake llama.cpp HTTP endpoints ------------------------------------------
 #

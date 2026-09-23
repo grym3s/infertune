@@ -246,6 +246,7 @@ def test_scan_listening_sockets_reads_both_tables_from_a_synthetic_root(tmp_path
         ("::1", 631),
         ("127.0.0.1", 8080),
     ]
+    assert [entry.inode for entry in result.endpoints] == [24176, 24176]
 
 
 def test_scan_listening_sockets_names_an_unreadable_table_instead_of_raising(tmp_path):

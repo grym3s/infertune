@@ -196,6 +196,9 @@ def find_listener_process(
     max_pids: int = 4096, max_fds_per_process: int = 4096,
 ) -> EvidenceDatum:
     """Correlate a *loopback* listener inode to process fd links, read-only."""
+    for name, value in (("max_pids", max_pids), ("max_fds_per_process", max_fds_per_process)):
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError(f"{name} must be a positive integer")
     if not is_loopback_address(endpoint.address):
         return EvidenceDatum.unavailable(
             source="procfs", reason="endpoint is not a local loopback listener", at=now
@@ -213,7 +216,7 @@ def find_listener_process(
     matches: list[int] = []
     unreadable: list[str] = []
     target = f"socket:[{endpoint.inode}]"
-    names = sorted(entry for entry in entries if entry.isdecimal())
+    names = sorted((entry for entry in entries if entry.isdecimal()), key=int)
     truncated = len(names) > max_pids
     for name in names[:max_pids]:
         fd_dir = os.path.join(proc_root, name, "fd")
@@ -229,7 +232,7 @@ def find_listener_process(
                 if os.readlink(os.path.join(fd_dir, fd)) == target:
                     matches.append(int(name)); break
             except OSError:
-                unreadable.append(name); break
+                unreadable.append(name)
     if len(matches) != 1:
         if len(matches) > 1:
             return EvidenceDatum.partial(
@@ -263,7 +266,12 @@ def find_listener_process(
         return EvidenceDatum.partial(None, source="procfs", reason="matched process did not expose command or executable", at=now)
     identity = ProcessIdentity(pid=pid, command=command, executable=executable)
     if unreadable or truncated:
-        return EvidenceDatum.partial(identity, source="procfs", reason="procfs scan incomplete", at=now)
+        details = []
+        if unreadable:
+            details.append(f"process fd tree unreadable: {', '.join(sorted(set(unreadable), key=int))}")
+        if truncated:
+            details.append("pid scan truncated")
+        return EvidenceDatum.partial(identity, source="procfs", reason="; ".join(details), at=now)
     return EvidenceDatum.available(identity, source="procfs", at=now)
 
 
@@ -347,9 +355,13 @@ def build_workload_identity(
 def _bound_process(server: object, endpoint: ListeningEndpoint, proc_root: str, now: float) -> EvidenceDatum:
     try:
         parts = urlsplit(str(getattr(server, "base_url", endpoint.base_url)))
-        host, port = parts.hostname, parts.port
+        host = parts.hostname
+        if parts.scheme not in ("http", "https"):
+            raise ValueError("unsupported URL scheme")
+        port = parts.port or (80 if parts.scheme == "http" else 443)
     except ValueError:
         host = port = None
-    if host is None or port != endpoint.port or not is_loopback_address(host):
+    host_is_loopback = host == "localhost" or (host is not None and is_loopback_address(host))
+    if host is None or port != endpoint.port or not host_is_loopback or not is_loopback_address(endpoint.address):
         return EvidenceDatum.unavailable(source="procfs", reason="server URL does not match local listener endpoint", at=now)
     return find_listener_process(endpoint, proc_root=proc_root, now=now)

@@ -49,6 +49,76 @@ def test_ambiguous_listener_inode_is_partial_not_an_arbitrary_pid(tmp_path):
     assert "multiple" in observed.reason
 
 
+@pytest.mark.parametrize("keyword, limit", (("max_pids", 0), ("max_pids", -1), ("max_pids", True), ("max_pids", 1.5), ("max_fds_per_process", 0), ("max_fds_per_process", True)))
+def test_listener_process_rejects_invalid_scan_bounds(tmp_path, keyword, limit):
+    endpoint = ListeningEndpoint("tcp", "127.0.0.1", 1248, inode=991)
+    with pytest.raises(ValueError, match=keyword):
+        find_listener_process(endpoint, proc_root=str(tmp_path), **{keyword: limit})
+
+
+def test_unique_match_with_unreadable_peer_is_partial_and_keeps_identity(tmp_path):
+    fd = tmp_path / "7" / "fd"
+    fd.mkdir(parents=True)
+    (fd / "3").symlink_to("socket:[991]")
+    (tmp_path / "7" / "cmdline").write_bytes(b"server\0")
+    (tmp_path / "7" / "exe").symlink_to("/usr/bin/server")
+    (tmp_path / "9").mkdir()
+    observed = find_listener_process(ListeningEndpoint("tcp", "127.0.0.1", 1248, 991), proc_root=str(tmp_path))
+    assert observed.availability == "partial"
+    assert observed.value == ProcessIdentity(7, "server", "/usr/bin/server")
+    assert "fd tree unreadable: 9" in observed.reason
+
+
+def test_server_url_requires_same_effective_loopback_host_and_port(tmp_path):
+    class Server:
+        base_url = "https://localhost"
+        kind = "openai-compatible"; model_ids = (); n_ctx = None; slots_total = None; model_path = None
+    identity = build_workload_identity(Server(), ListeningEndpoint("tcp", "127.0.0.1", 1248, 1), proc_root=str(tmp_path))
+    assert identity.process.availability == "unavailable"
+    assert "does not match" in identity.process.reason
+
+
+def test_mount_escapes_and_expected_mount_intent(tmp_path):
+    mountinfo = tmp_path / "mountinfo"
+    mountinfo.write_text("1 0 0:1 / /models\\040a\\011b\\012c\\134d rw - ext4 /dev/x rw\n")
+    path = "/models a\tb\nc\\d/file.gguf"
+    evidence = inspect_model_path(path, mountinfo_path=str(mountinfo), stat_fn=lambda _: object(), expected_mountpoint="/models a\tb\nc\\d")
+    assert evidence.state == "present"
+    assert evidence.mountpoint == "/models a\tb\nc\\d"
+    missing = inspect_model_path(path, mountinfo_path=str(mountinfo), stat_fn=lambda _: object(), expected_mountpoint="/external")
+    assert missing.state == "unavailable"
+
+
+def test_model_path_mapping_and_mountpoint_mapping_are_explicit_endpoint_evidence(tmp_path):
+    class Server:
+        base_url = "http://127.0.0.1:1248"
+        kind = "openai-compatible"; model_ids = ("only-a-label",); n_ctx = None; slots_total = None; model_path = None
+    fd = tmp_path / "42" / "fd"; fd.mkdir(parents=True)
+    (fd / "3").symlink_to("socket:[991]")
+    (tmp_path / "42" / "cmdline").write_bytes(b"server\0")
+    (tmp_path / "42" / "exe").symlink_to("/usr/bin/server")
+    mountinfo = tmp_path / "mountinfo"; mountinfo.write_text("1 0 0:1 / /models rw - ext4 /dev/x rw\n")
+    identity = build_workload_identity(Server(), ListeningEndpoint("tcp", "127.0.0.1", 1248, 991),
+        proc_root=str(tmp_path), mountinfo_path=str(mountinfo), model_path_mapping={"http://127.0.0.1:1248": "/models/a.gguf"},
+        mountpoint_mapping={"http://127.0.0.1:1248": "/models"})
+    assert identity.model_file.path == "/models/a.gguf"
+    assert identity.model_file.state == "missing"
+    assert identity.model_file.mountpoint == "/models"
+
+
+def test_truncated_no_match_and_empty_process_fields_are_explicit(tmp_path):
+    for pid in ("1", "2"):
+        (tmp_path / pid / "fd").mkdir(parents=True)
+    incomplete = find_listener_process(ListeningEndpoint("tcp", "127.0.0.1", 1248, 991), proc_root=str(tmp_path), max_pids=1)
+    assert incomplete.availability == "partial" and "truncated" in incomplete.reason
+    (tmp_path / "3" / "fd").mkdir(parents=True)
+    (tmp_path / "3" / "fd" / "x").symlink_to("socket:[992]")
+    (tmp_path / "3" / "cmdline").write_bytes(b"")
+    (tmp_path / "3" / "exe").symlink_to("/usr/bin/server")
+    empty = find_listener_process(ListeningEndpoint("tcp", "127.0.0.1", 1248, 992), proc_root=str(tmp_path))
+    assert empty.availability == "partial" and "command or executable" in empty.reason
+
+
 @pytest.mark.parametrize(
     ("exc", "state"),
     ((None, "present"), (FileNotFoundError(), "missing"), (PermissionError(), "unreadable")),
