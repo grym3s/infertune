@@ -6,4 +6,5 @@ build/
 dist/
 *.spec.bak
 .worktrees/
+_archive/
 .venv
