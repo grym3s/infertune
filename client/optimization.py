@@ -106,19 +106,21 @@ class OptimizationController:
         saved = await self.rpc.request(METHOD_SAVE_PROFILE, {"profile": proposal})
         if not isinstance(saved, Mapping):
             raise ValueError("daemon returned an invalid saved profile")
+        if dict(saved) != proposal:
+            raise ValueError("daemon saved a profile different from the reviewed proposal")
+        name = saved.get("name")
+        if not isinstance(name, str) or not name:
+            raise ValueError("saved proposal has no profile name")
         readback = await self.rpc.request(METHOD_APPLY_PROFILE, {"gpu": gpu, "profile": dict(saved), "wake": True})
         if not isinstance(readback, Mapping):
             raise ValueError("daemon returned no profile read-back")
-        matches = readback.get("gpu") == gpu and all(
+        matches = readback.get("gpu") == gpu and readback.get("profile") == name and all(
             readback.get(key) == saved.get(key)
             for key in ("power_cap_w", "voltage_offset_mv", "clock_offset_mhz")
             if saved.get(key) is not None
         )
         if not matches:
-            raise ValueError("daemon read-back did not match the adopted profile")
-        name = saved.get("name")
-        if not isinstance(name, str) or not name:
-            raise ValueError("saved proposal has no profile name")
+            raise ValueError("daemon read-back did not match the adopted profile identity or tuning")
         receipt = AdoptionReceipt(record.id, name, True, adopted_at)
         self.record = dataclasses.replace(record, adoption=receipt.to_dict())
         save_baseline(baseline, self.baseline_directory)

@@ -29,8 +29,25 @@ class FakeRpc:
                 "gpu": params["gpu"], "power_cap_w": profile["power_cap_w"],
                 "voltage_offset_mv": profile["voltage_offset_mv"],
                 "clock_offset_mhz": profile["clock_offset_mhz"],
+                "profile": profile["name"],
             }
         raise AssertionError(method)
+
+
+class SavedProfileMismatchRpc(FakeRpc):
+    async def request(self, method: str, params: dict) -> dict:
+        response = await super().request(method, params)
+        if method == METHOD_SAVE_PROFILE:
+            return {**response, "power_cap_w": 999}
+        return response
+
+
+class ReadbackProfileMismatchRpc(FakeRpc):
+    async def request(self, method: str, params: dict) -> dict:
+        response = await super().request(method, params)
+        if method == METHOD_APPLY_PROFILE:
+            return {**response, "profile": "other-profile"}
+        return response
 
 
 def campaign(campaign_id: str = "c1", *, throughput_source: str = "metrics") -> CampaignRecord:
@@ -72,6 +89,30 @@ async def test_adopt_saves_applies_confirms_and_then_creates_baseline(tmp_path):
     assert controller.load_baseline() is not None
     with pytest.raises(TypeError):
         controller.record.adoption["readback_confirmed"] = False
+
+
+@pytest.mark.asyncio
+async def test_adopt_refuses_saved_profile_different_from_review_before_apply(tmp_path):
+    rpc = SavedProfileMismatchRpc()
+    controller = OptimizationController(rpc, str(tmp_path), now=lambda: 100.0)
+    controller.review(campaign())
+
+    with pytest.raises(ValueError, match="reviewed proposal"):
+        await controller.adopt_proposal()
+
+    assert [method for method, _ in rpc.calls] == [METHOD_SAVE_PROFILE]
+
+
+@pytest.mark.asyncio
+async def test_adopt_refuses_readback_for_a_different_profile_identity(tmp_path):
+    rpc = ReadbackProfileMismatchRpc()
+    controller = OptimizationController(rpc, str(tmp_path), now=lambda: 100.0)
+    controller.review(campaign())
+
+    with pytest.raises(ValueError, match="profile identity"):
+        await controller.adopt_proposal()
+
+    assert [method for method, _ in rpc.calls] == [METHOD_SAVE_PROFILE, METHOD_APPLY_PROFILE]
 
 
 @pytest.mark.asyncio
