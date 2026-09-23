@@ -3,7 +3,7 @@
 **Date:** 2026-09-23
 **Release scope:** Linux production 1.0; Windows beta
 **Canonical repository:** `/home/grymes/Projects/AI Projects/radeontune`
-**Status:** approved direction; written design awaiting owner review
+**Status:** approved by owner on 2026-09-23
 
 ## Intent
 
