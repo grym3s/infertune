@@ -204,6 +204,8 @@ class DiscoveredServer:
     slots_total: int | None
     slots_busy: int | None
     note: str | None
+    # Only an explicit server report is retained.  Model IDs are labels, not paths.
+    model_path: str | None = None
 
     @property
     def is_model_server(self) -> bool:
@@ -222,6 +224,7 @@ class DiscoveredServer:
             "slots_total": self.slots_total,
             "slots_busy": self.slots_busy,
             "note": self.note,
+            "model_path": self.model_path,
         }
 
 
@@ -1072,6 +1075,7 @@ class ModelServerScanner:
             slots_total=info.slots_total,
             slots_busy=info.slots_busy,
             note=info.note,
+            model_path=props.get("model_path") if isinstance(props.get("model_path"), str) and props.get("model_path") else None,
         )
 
     def _openai_compatible(

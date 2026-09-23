@@ -13,8 +13,84 @@ from client.workload_identity import (
     ProcessIdentity,
     WorkloadIdentity,
     WorkloadSelection,
+    build_workload_identity,
+    find_listener_process,
+    inspect_model_path,
 )
+from client.discovery import ListeningEndpoint
 from shared.evidence import EvidenceDatum
+
+
+def test_listener_inode_maps_to_exact_process(tmp_path):
+    proc = tmp_path / "proc"
+    fd = proc / "42" / "fd"
+    fd.mkdir(parents=True)
+    (proc / "42" / "cmdline").write_bytes(b"vllm\0serve\0model.gguf\0")
+    (proc / "42" / "exe").symlink_to("/usr/bin/vllm")
+    (fd / "3").symlink_to("socket:[991]")
+    observed = find_listener_process(ListeningEndpoint("tcp", "127.0.0.1", 1248, inode=991), proc_root=str(proc), now=5.0)
+    assert observed.availability == "available"
+    assert observed.value.pid == 42
+
+
+def test_remote_listener_never_claims_a_local_process(tmp_path):
+    observed = find_listener_process(ListeningEndpoint("tcp", "10.0.0.2", 1248, inode=991), proc_root=str(tmp_path), now=5.0)
+    assert observed.availability == "unavailable"
+    assert "loopback" in observed.reason
+
+
+def test_ambiguous_listener_inode_is_partial_not_an_arbitrary_pid(tmp_path):
+    for pid in (7, 9):
+        fd = tmp_path / str(pid) / "fd"
+        fd.mkdir(parents=True)
+        (fd / "3").symlink_to("socket:[991]")
+    observed = find_listener_process(ListeningEndpoint("tcp6", "::1", 1248, inode=991), proc_root=str(tmp_path), now=5.0)
+    assert observed.availability == "partial"
+    assert "multiple" in observed.reason
+
+
+@pytest.mark.parametrize(
+    ("exc", "state"),
+    ((None, "present"), (FileNotFoundError(), "missing"), (PermissionError(), "unreadable")),
+)
+def test_model_path_states_preserve_mount_and_stat_evidence(tmp_path, exc, state):
+    mountinfo = tmp_path / "mountinfo"
+    mountinfo.write_text("1 0 0:1 / /models\\040disk rw - ext4 /dev/x rw\n")
+    def stat_fn(path):
+        if exc:
+            raise exc
+        return object()
+    evidence = inspect_model_path("/models disk/a.gguf", mountinfo_path=str(mountinfo), stat_fn=stat_fn, now=6.0)
+    assert evidence.state == state
+    assert evidence.mountpoint == "/models disk"
+
+
+def test_model_path_without_a_covering_mount_is_unmounted(tmp_path):
+    mountinfo = tmp_path / "mountinfo"
+    mountinfo.write_text("1 0 0:1 / /other rw - ext4 /dev/x rw\n")
+    evidence = inspect_model_path("/models/a.gguf", mountinfo_path=str(mountinfo), stat_fn=lambda _: object(), now=6.0)
+    assert evidence.state == "unmounted"
+
+
+def test_build_identity_only_verifies_one_explicit_daemon_gpu_match(tmp_path):
+    class Server:
+        base_url = "http://127.0.0.1:1248"
+        kind = "openai-compatible"
+        model_ids = ("name-is-not-a-path",)
+        n_ctx = 4096
+        slots_total = 2
+        model_path = None
+    fd = tmp_path / "42" / "fd"
+    fd.mkdir(parents=True)
+    (fd / "3").symlink_to("socket:[991]")
+    (tmp_path / "42" / "cmdline").write_bytes(b"server\0")
+    (tmp_path / "42" / "exe").symlink_to("/usr/bin/server")
+    mountinfo = tmp_path / "mountinfo"
+    mountinfo.write_text("1 0 0:1 / / rw - ext4 /dev/x rw\n")
+    identity = build_workload_identity(Server(), ListeningEndpoint("tcp", "127.0.0.1", 1248, inode=991), proc_root=str(tmp_path), mountinfo_path=str(mountinfo), daemon_status={"gpus": {"GPU 0": {"pids": [42]}, "GPU 1": {"pids": []}}}, now=8.0)
+    assert identity.gpu == GpuCorrelation(gpu="GPU 0", confidence="verified")
+    assert identity.model_file.state == "unavailable"
+    json.dumps(identity.to_dict())
 
 
 @dataclass(frozen=True)

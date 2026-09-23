@@ -213,6 +213,7 @@ def test_parse_keeps_loopback_listeners_and_drops_everything_else():
     endpoints = parse_listening_endpoints(text)
     assert [(entry.address, entry.port) for entry in endpoints] == [("127.0.0.1", 8080)]
     assert endpoints[0].family == "tcp"
+    assert endpoints[0].inode == 24176
     assert endpoints[0].base_url == "http://127.0.0.1:8080"
 
 

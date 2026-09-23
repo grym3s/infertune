@@ -61,6 +61,7 @@ class ListeningEndpoint:
     family: str
     address: str
     port: int
+    inode: int | None = None
 
     @property
     def base_url(self) -> str:
@@ -160,7 +161,16 @@ def parse_listening_endpoints(
             continue
         if not 0 < port < 65536:
             continue
-        found.append(ListeningEndpoint(family=family, address=address, port=port))
+        inode: int | None = None
+        # tcp rows place the inode at field 9 (the header's final column).
+        if len(fields) > 9:
+            try:
+                candidate = int(fields[9])
+                if candidate > 0:
+                    inode = candidate
+            except ValueError:
+                pass
+        found.append(ListeningEndpoint(family=family, address=address, port=port, inode=inode))
     return tuple(found)
 
 
