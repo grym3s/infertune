@@ -350,9 +350,9 @@ That makes running both at once worse than duplicated tuning:
 
 The interlock is a **read-only** startup check. Before any hardware access
 (ahead of driver selection and `list_gpus()`), `tunerd` calls
-`detect_sibling_daemon()` treats the state file as corroborative only. A live
-process or an active/activating unit decides exit 4; a fresh file alone never
-blocks startup:
+`detect_sibling_daemon()`. The state file is corroborative only: a live
+process or an active/activating unit decides exit 4, while a fresh file alone
+never blocks startup:
 
 - `state-file-fresh`: the sibling's state file (default
   `/run/r9700-tunerd/state`) exists, is non-empty, and was written within
@@ -360,11 +360,11 @@ blocks startup:
 - `unit-active` / `unit-activating`: `systemctl is-active
   r9700-tunerd.service` reports `active` or `activating`.
 
-Live-process or active-unit evidence is logged at error level, and the daemon
-exits with **exit code 4** (distinct from the existing-daemon code 3). A fresh
-state-file-only observation is corroborative and is logged without falsely
-claiming a refusal/error. A stale state
-file alone is deliberately **not** detection: a daemon that died hours ago
+When live-process or active-unit evidence makes `sibling.detected` true, it is
+logged at error level and the daemon exits with **exit code 4** (distinct from
+the existing-daemon code 3). A fresh state-file-only observation neither
+triggers exit 4 nor necessarily emits a startup log. A stale state file alone
+is deliberately **not** detection: a daemon that died hours ago
 leaves its file behind, and refusing to start forever because of a stale
 file would be its own bug (the reason string explains the staleness). The
 default unit probe never raises and never uses `sudo`; a missing `systemctl`,
