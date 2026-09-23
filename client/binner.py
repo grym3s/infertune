@@ -110,6 +110,9 @@ DEFAULT_SECONDS = 5.0
 DEFAULT_COOLDOWN_S = 0.0
 DEFAULT_REPEATS = 1
 
+# Finalization must not leave a hardware restore request running forever.
+FINALIZATION_TIMEOUT_S = 5.0
+
 
 def default_results_dir() -> str:
     """Where binner sweep results are persisted (per-platform)."""
@@ -319,6 +322,7 @@ class BinnerRunner(QObject):
         campaign_errors: list[str] = []
         connected = False
         daemon_info: dict[str, Any] = {}
+        phase = "setup"
 
         def _on_notification(method: str, params: dict) -> None:
             if method == NOTIFY_WATCHDOG and params.get("gpu") == self.gpu:
@@ -330,6 +334,7 @@ class BinnerRunner(QObject):
         baseline_gfx_clock: float | None = None
         profile: Profile | None = None
         try:
+            phase = "connect"
             daemon_info = (await client.connect(timeout=10.0)).to_dict()
             connected = True
             raw_pre_state = await client.request(METHOD_GET_STATE, {"gpu": self.gpu})
@@ -337,6 +342,7 @@ class BinnerRunner(QObject):
             last_stable_mv = pre_campaign_state.voltage_offset_mv or 0
 
             if self.warmup_s > 0:
+                phase = "warmup"
                 self.log.emit("binner: warming workload for %.3gs" % self.warmup_s)
                 if await self._warmup(client):
                     self.log.emit("binner: stop requested during warmup")
@@ -349,6 +355,7 @@ class BinnerRunner(QObject):
                     break
 
                 if index > 0 and self.cooldown_s > 0:
+                    phase = "cooldown"
                     self.log.emit(
                         "binner: cooling down %.3gs before offset %dmV" % (self.cooldown_s, mv)
                     )
@@ -361,6 +368,7 @@ class BinnerRunner(QObject):
                 watchdog_events.clear()
                 driver_error: str | None = None
                 applied_mv = mv
+                phase = "measurement"
 
                 try:
                     result = await client.request(
@@ -437,14 +445,32 @@ class BinnerRunner(QObject):
 
             if results:
                 profile = self._build_profile(results, last_stable_mv)
+        except asyncio.CancelledError:
+            message = f"cancelled during {phase}"
+            campaign_errors.append(message)
+            self._stop_requested = True
+            self.log.emit(f"binner: {message}")
         except Exception as exc:  # noqa: BLE001 - surface every failure, never crash the loop thread
             log.exception("binner sweep failed")
             campaign_errors.append(str(exc))
             self.error.emit(str(exc))
         finally:
             if connected:
+                phase = "restore"
                 try:
-                    _final_state, restore = await self._restore_pre_campaign_state(client, pre_campaign_state)
+                    _final_state, restore = await self._bounded_finalization(
+                        self._restore_pre_campaign_state(client, pre_campaign_state)
+                    )
+                except asyncio.CancelledError:
+                    message = "cancelled during restore"
+                    campaign_errors.append(message)
+                    self._stop_requested = True
+                    restore = RestoreOutcome(
+                        True, False,
+                        pre_campaign_state.profile if pre_campaign_state is not None else None,
+                        message,
+                    )
+                    self.log.emit(f"binner: {message}")
                 except Exception as exc:  # transport failure must not skip finalization
                     restore = RestoreOutcome(
                         True, False,
@@ -455,23 +481,43 @@ class BinnerRunner(QObject):
                     message = f"failed to restore pre-campaign state: {restore.reason}"
                     campaign_errors.append(message)
                     self.error.emit(message)
+            try:
+                phase = "close"
+                await self._bounded_finalization(client.close())
+            except asyncio.CancelledError:
+                message = "cancelled during close"
+                campaign_errors.append(message)
+                self._stop_requested = True
+                self.log.emit(f"binner: {message}")
+            except Exception as exc:  # noqa: BLE001 - recording a failure must not strand the runner
+                self.error.emit(f"failed to close binner connection: {exc}")
             outcome = self._campaign_outcome(self._stop_requested, campaign_errors)
             campaign = self._campaign_record(
                 results, pre_campaign_state, daemon_info, restore, campaign_errors, outcome, started_at,
             )
             try:
-                path = self._persist(campaign)
+                phase = "persistence"
+                path = await self._bounded_finalization(asyncio.to_thread(self._persist, campaign))
                 self.log.emit(f"binner: campaign written to {path}")
-            except Exception as exc:  # noqa: BLE001 - recording a failure must not strand the runner
+            except asyncio.CancelledError:
+                self.error.emit("cancelled during persistence")
+            except Exception as exc:  # recording a failure must not strand the runner
                 self.error.emit(f"failed to persist campaign: {exc}")
-            try:
-                await client.close()
-            except Exception as exc:  # close is best-effort; completion signals still matter
-                self.error.emit(f"failed to close binner connection: {exc}")
             finally:
                 self._running = False
                 self.campaign_finished.emit(campaign)
                 self.finished.emit(profile)
+
+    @staticmethod
+    async def _bounded_finalization(awaitable: Any) -> Any:
+        """Run cleanup behind a shield, but never wait indefinitely for it."""
+        task = asyncio.create_task(awaitable)
+        try:
+            return await asyncio.wait_for(asyncio.shield(task), FINALIZATION_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise
 
     @staticmethod
     def _record_step_failure(step: BinnerStepResult, errors: list[str]) -> None:

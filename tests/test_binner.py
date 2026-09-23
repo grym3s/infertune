@@ -7,6 +7,7 @@ on disk, and a final Profile(source="binner") emitted.
 from __future__ import annotations
 
 import asyncio
+import types
 import json
 import os
 import threading
@@ -96,6 +97,84 @@ def test_incomplete_measurement_makes_campaign_outcome_failed():
     BinnerRunner._record_step_failure(incomplete, errors)
     assert errors == ["step 0: connection closed"]
     assert BinnerRunner._campaign_outcome(False, errors) == "failed"
+
+
+@pytest.mark.parametrize("phase", ("warmup", "measurement", "cooldown", "restore", "close"))
+def test_cancellation_in_any_campaign_phase_still_emits_an_aborted_receipt(
+    qtbot, monkeypatch, tmp_path, phase
+):
+    """Cancellation must not skip restore, the campaign receipt, or signals."""
+    import client.binner as binner_module
+
+    state = GpuState(
+        gpu="gpu-0", power_cap_w=None, voltage_offset_mv=0, clock_offset_mhz=None,
+        fan=FanState(mode="auto", pwm_pct=None, curve=None), profile="Before",
+        runtime_pm=RuntimePmState(status="active", control="auto"), stock=True, ts=0.0,
+    )
+
+    class FakeClient:
+        def __init__(self, *_args, **_kwargs):
+            self.on_notification = None
+
+        async def connect(self, **_kwargs):
+            return types.SimpleNamespace(to_dict=lambda: {"name": "fake"})
+
+        async def request(self, method, _params):
+            if phase == "measurement" and method == "get_telemetry":
+                raise asyncio.CancelledError()
+            if method == "get_state":
+                return state.to_dict()
+            if method == "set_voltage_offset":
+                return state.to_dict()
+            if method == "get_telemetry":
+                return {
+                    "gpu": "gpu-0", "ts": 0.0, "awake": True,
+                    "temp_c": {"junction": 70.0, "edge": 60.0, "memory": 65.0},
+                    "power_w": 100.0, "fan_rpm": 1000.0, "fan_pwm_pct": 30.0,
+                    "clock_mhz": {"gfx": 2000.0, "mem": 1000.0},
+                    "busy_pct": 90.0, "vram_used_mb": 100.0, "voltage_mv": 1000.0,
+                }
+            return {}
+
+        async def close(self):
+            if phase == "close":
+                raise asyncio.CancelledError()
+
+    monkeypatch.setattr(binner_module, "AsyncIpcClient", FakeClient)
+    runner = BinnerRunner(
+        "fake", "gpu-0", floor_mv=-25, step_mv=25, seconds=0.01,
+        warmup_s=0.01 if phase == "warmup" else 0.0,
+        cooldown_s=0.01 if phase == "cooldown" else 0.0,
+        results_dir=str(tmp_path),
+    )
+    campaigns: list[CampaignRecord] = []
+    finished: list[object] = []
+    persisted: list[CampaignRecord] = []
+    runner.campaign_finished.connect(campaigns.append)
+    runner.finished.connect(finished.append)
+    runner._persist = lambda campaign: persisted.append(campaign) or str(tmp_path / "receipt.json")
+
+    async def cancel_phase(*_args, **_kwargs):
+        raise asyncio.CancelledError()
+
+    if phase == "warmup":
+        runner._warmup = cancel_phase
+    elif phase == "cooldown":
+        runner._cooldown = cancel_phase
+    elif phase == "restore":
+        runner._restore_pre_campaign_state = cancel_phase
+
+    try:
+        asyncio.run(runner._run())
+    finally:
+        runner.close()
+
+    assert len(persisted) == len(campaigns) == len(finished) == 1
+    campaign = campaigns[0]
+    assert campaign.outcome == "aborted"
+    assert f"cancelled during {phase}" in campaign.errors
+    assert campaign.restore.attempted is True
+    assert campaign.restore.confirmed is (phase != "restore")
 
 
 class _DaemonThread:
