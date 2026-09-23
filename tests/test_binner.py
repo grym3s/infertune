@@ -236,6 +236,8 @@ async def test_outer_cancellation_waits_for_restore_before_receipt_or_signals(
         await asyncio.wait_for(restore_started.wait(), timeout=1.0)
         task.cancel()
         await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
         assert not restore_completed.is_set()
         assert not campaigns and not finished
         allow_restore.set()
@@ -249,6 +251,42 @@ async def test_outer_cancellation_waits_for_restore_before_receipt_or_signals(
     assert campaigns[0].outcome == "aborted"
     assert "cancelled during restore" in campaigns[0].errors
     assert campaigns[0].restore.confirmed is True
+
+
+@pytest.mark.asyncio
+async def test_finalization_keeps_cancellation_resistant_cleanup_attached():
+    """Outer cancellation cannot detach cleanup that catches cancellation once."""
+    cleanup_started = asyncio.Event()
+    release_cleanup = asyncio.Event()
+    cleanup_cancelled = asyncio.Event()
+    cleanup_task: asyncio.Task[object] | None = None
+
+    async def cleanup():
+        nonlocal cleanup_task
+        cleanup_task = asyncio.current_task()
+        cleanup_started.set()
+        try:
+            await release_cleanup.wait()
+        except asyncio.CancelledError:
+            cleanup_cancelled.set()
+            await release_cleanup.wait()
+        return "restored"
+
+    finalization = asyncio.create_task(BinnerRunner._bounded_finalization(cleanup()))
+    try:
+        await asyncio.wait_for(cleanup_started.wait(), timeout=1.0)
+        assert cleanup_task is not None
+        cleanup_task.cancel()
+        await asyncio.sleep(0)
+
+        assert cleanup_cancelled.is_set()
+        assert not finalization.done()
+
+        release_cleanup.set()
+        assert await finalization == ("restored", False)
+    finally:
+        release_cleanup.set()
+        await asyncio.gather(finalization, return_exceptions=True)
 
 
 class _DaemonThread:

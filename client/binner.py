@@ -110,11 +110,6 @@ DEFAULT_SECONDS = 5.0
 DEFAULT_COOLDOWN_S = 0.0
 DEFAULT_REPEATS = 1
 
-# Finalization must not leave a hardware restore request running forever.
-FINALIZATION_TIMEOUT_S = 5.0
-FINALIZATION_REAP_TIMEOUT_S = 0.1
-
-
 def default_results_dir() -> str:
     """Where binner sweep results are persisted (per-platform)."""
     if sys.platform == "win32":
@@ -525,41 +520,16 @@ class BinnerRunner(QObject):
 
     @staticmethod
     async def _bounded_finalization(awaitable: Any) -> tuple[Any, bool]:
-        """Finish cleanup within one deadline, even when our caller is cancelled."""
+        """Keep cleanup attached while recording outer cancellation requests."""
         task = asyncio.create_task(awaitable)
-        deadline = asyncio.get_running_loop().time() + FINALIZATION_TIMEOUT_S
         caller_cancelled = False
         while True:
-            remaining = deadline - asyncio.get_running_loop().time()
-            if remaining <= 0:
-                break
             try:
-                result = await asyncio.wait_for(asyncio.shield(task), remaining)
+                result = await asyncio.shield(task)
             except asyncio.CancelledError:
-                if task.done():
-                    task.result()
                 caller_cancelled = True
                 continue
             return result, caller_cancelled
-
-        task.cancel()
-        try:
-            await asyncio.wait_for(asyncio.shield(task), FINALIZATION_REAP_TIMEOUT_S)
-        except asyncio.CancelledError:
-            caller_cancelled = True
-        except asyncio.TimeoutError:
-            task.add_done_callback(self._consume_finalization_result)
-        except Exception:
-            pass
-        raise asyncio.TimeoutError("binner finalization timed out")
-
-    @staticmethod
-    def _consume_finalization_result(task: asyncio.Task[Any]) -> None:
-        """Consume a non-cooperative timed-out cleanup task when it finally ends."""
-        try:
-            task.result()
-        except (asyncio.CancelledError, Exception):
-            pass
 
     @staticmethod
     def _record_step_failure(step: BinnerStepResult, errors: list[str]) -> None:
