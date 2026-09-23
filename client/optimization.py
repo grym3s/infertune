@@ -15,7 +15,28 @@ from typing import Any, Mapping
 
 from client.campaign import CampaignRecord, finalise_campaign
 from client.regression import Baseline, DriftVerdict, compare, load_baseline, save_baseline, verdict_label
-from shared.protocol import METHOD_APPLY_PROFILE, METHOD_SAVE_PROFILE
+from shared.fan_presets import fan_policy_fan_dict
+from shared.protocol import (
+    METHOD_APPLY_PROFILE,
+    METHOD_GET_STATE,
+    METHOD_SAVE_PROFILE,
+    METHOD_SET_FAN_CURVE,
+    METHOD_SET_FAN_MODE,
+)
+
+
+@dataclass(frozen=True)
+class FanPolicyReceipt:
+    """Requested policy kept separate from what the daemon confirmed."""
+
+    policy: str
+    requested_fan: dict
+    readback_confirmed: bool
+    confirmed_state: dict | None
+    reason: str | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
 
 
 @dataclass(frozen=True)
@@ -139,3 +160,35 @@ class OptimizationController:
         else:
             verdict = compare(baseline, current)
         return verdict_label(verdict), verdict
+
+    async def select_fan_policy(self, policy: str, *, gpu: str | None = None) -> FanPolicyReceipt:
+        """Apply one named fan policy and report exactly what was confirmed.
+
+        The requested shape and the daemon read-back stay separate in the
+        receipt; a refusal or mismatch never silently rewrites intent.
+        """
+        requested = fan_policy_fan_dict(policy)
+        if requested is None:
+            raise ValueError(f"unknown fan policy {policy!r}")
+        if gpu is None:
+            gpu = (self.record.hardware.get("gpu") or self.record.hardware.get("id")
+                   if self.record is not None else None)
+        if not isinstance(gpu, str) or not gpu:
+            raise ValueError("no GPU identity for fan policy selection")
+        if requested["mode"] == "auto":
+            await self.rpc.request(METHOD_SET_FAN_MODE, {"gpu": gpu, "mode": "auto", "wake": True})
+        else:
+            await self.rpc.request(METHOD_SET_FAN_CURVE, {"gpu": gpu, "points": requested["curve"], "wake": True})
+        try:
+            state = await self.rpc.request(METHOD_GET_STATE, {"gpu": gpu})
+        except Exception as exc:  # noqa: BLE001 - an honest receipt beats a crash
+            return FanPolicyReceipt(policy, requested, False, None, f"read-back failed: {exc}")
+        fan = state.get("fan") if isinstance(state, Mapping) else None
+        if requested["mode"] == "auto":
+            confirmed = isinstance(fan, Mapping) and fan.get("mode") == "auto"
+        else:
+            confirmed = (isinstance(fan, Mapping) and fan.get("mode") == "curve"
+                         and [list(p) for p in (fan.get("curve") or [])]
+                         == [list(p) for p in requested["curve"]])
+        reason = None if confirmed else "daemon fan read-back did not match the requested policy"
+        return FanPolicyReceipt(policy, requested, confirmed, dict(state) if isinstance(state, Mapping) else None, reason)

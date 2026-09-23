@@ -12,7 +12,11 @@ from client.campaign import (
 )
 from client.optimization import OptimizationController, baseline_from_campaign
 from client.regression import compare
-from shared.protocol import METHOD_APPLY_PROFILE, METHOD_SAVE_PROFILE
+from shared.fan_presets import FAN_POLICY_AI_SUSTAINED, to_fan_dict, preset_for_policy
+from shared.protocol import (
+    METHOD_APPLY_PROFILE, METHOD_GET_STATE, METHOD_SAVE_PROFILE,
+    METHOD_SET_FAN_CURVE, METHOD_SET_FAN_MODE,
+)
 
 
 class FakeRpc:
@@ -156,6 +160,80 @@ def test_campaign_baselines_compare_across_evidence_files_for_same_workload_adap
     assert baseline.source != current.source
     assert baseline.adapter_identity == current.adapter_identity == "metrics"
     assert compare(baseline, current).compared is True
+
+
+class FakeFanRpc(FakeRpc):
+    """Fan-capable daemon: set handlers echo a GpuState the caller pins."""
+
+    def __init__(self, readback_fan: dict | None = None) -> None:
+        super().__init__()
+        self.readback_fan = readback_fan
+        self._last_fan: dict = {"mode": "auto", "pwm_pct": None, "curve": None}
+
+    async def request(self, method: str, params: dict) -> dict:
+        if method in (METHOD_SET_FAN_MODE, METHOD_SET_FAN_CURVE, METHOD_GET_STATE):
+            self.calls.append((method, params))
+            if method == METHOD_SET_FAN_MODE:
+                self._last_fan = {"mode": params["mode"], "pwm_pct": params.get("pwm_pct"), "curve": None}
+            elif method == METHOD_SET_FAN_CURVE:
+                self._last_fan = {"mode": "curve", "pwm_pct": None, "curve": [list(p) for p in params["points"]]}
+            fan = dict(self.readback_fan) if self.readback_fan is not None else dict(self._last_fan)
+            return {
+                "gpu": params["gpu"], "power_cap_w": 200, "voltage_offset_mv": None,
+                "clock_offset_mhz": None, "fan": fan, "profile": None,
+                "runtime_pm": {"status": "active", "control": None}, "stock": False, "ts": 1.0,
+            }
+        return await super().request(method, params)
+
+
+@pytest.mark.asyncio
+async def test_stock_policy_releases_firmware_control(tmp_path):
+    rpc = FakeFanRpc({"mode": "auto", "pwm_pct": None, "curve": None})
+    controller = OptimizationController(rpc, str(tmp_path), now=lambda: 100.0)
+
+    receipt = await controller.select_fan_policy("stock", gpu="gpu-0")
+
+    assert [method for method, _ in rpc.calls] == [METHOD_SET_FAN_MODE, METHOD_GET_STATE]
+    assert rpc.calls[0][1]["mode"] == "auto"
+    assert receipt.readback_confirmed is True
+    assert receipt.confirmed_state["fan"]["mode"] == "auto"
+
+
+@pytest.mark.asyncio
+async def test_ai_preset_uses_daemon_rpc_and_reports_readback(tmp_path):
+    preset = preset_for_policy(FAN_POLICY_AI_SUSTAINED)
+    rpc = FakeFanRpc()
+    controller = OptimizationController(rpc, str(tmp_path), now=lambda: 100.0)
+
+    receipt = await controller.select_fan_policy(FAN_POLICY_AI_SUSTAINED, gpu="gpu-0")
+
+    assert [method for method, _ in rpc.calls] == [METHOD_SET_FAN_CURVE, METHOD_GET_STATE]
+    assert rpc.calls[0][1]["points"] == to_fan_dict(preset)["curve"]
+    assert receipt.readback_confirmed is True
+    assert receipt.policy == FAN_POLICY_AI_SUSTAINED
+
+
+@pytest.mark.asyncio
+async def test_policy_receipt_marks_mismatched_readback_unconfirmed(tmp_path):
+    # set succeeds but the state read-back disagrees: receipt stays honest.
+    rpc = FakeFanRpc({"mode": "auto", "pwm_pct": None, "curve": None})
+    controller = OptimizationController(rpc, str(tmp_path), now=lambda: 100.0)
+
+    receipt = await controller.select_fan_policy("gaming", gpu="gpu-0")
+
+    assert receipt.readback_confirmed is False
+    assert receipt.reason
+
+
+@pytest.mark.asyncio
+async def test_unknown_policy_is_refused_before_any_rpc(tmp_path):
+    rpc = FakeFanRpc()
+    controller = OptimizationController(rpc, str(tmp_path), now=lambda: 100.0)
+
+    with pytest.raises(ValueError, match="unknown fan policy"):
+        await controller.select_fan_policy("turbo", gpu="gpu-0")
+
+    assert rpc.calls == []
 
 
 def test_campaign_baselines_refuse_different_workload_adapters():

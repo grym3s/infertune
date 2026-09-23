@@ -64,6 +64,7 @@ from PySide6.QtWidgets import (
 )
 
 from shared import safety
+from shared.fan_presets import FAN_POLICY_STOCK, fan_policy_fan_dict, fan_policy_names
 from shared.protocol import (
     FAN_CONTROL_CURVE,
     FAN_CONTROL_FIRMWARE,
@@ -174,6 +175,9 @@ FAN_STOPPED_TOOLTIP = (
 #: is driving the fan at this moment", which is the question the mode row is
 #: read for.
 MODE_LIVE_DRIVING = "driving the fan"
+#: Placeholder entry of the policy selector: no policy loaded, the editor is
+#: showing whatever the daemon last confirmed.
+POLICY_NONE_TEXT = "(none)"
 MODE_LIVE_RELEASED = (
     f"released below {FIRMWARE_OWNED_MAX_C:g} \u00b0C (firmware in control)"
 )
@@ -385,15 +389,30 @@ class FanCurveEditor(QWidget):
         self.mode_combo.currentTextChanged.connect(self._on_mode_changed)
         controls.addWidget(self.mode_combo, 0, 1)
 
-        controls.addWidget(QLabel("Manual PWM:"), 1, 0)
+        # -- named policies (AI-first 1.0, Task 5) --------------------------
+        # A policy is a *request*: selecting one loads its shape into the
+        # editor, and the fan only becomes "current" once Apply round-trips
+        # through the daemon and the read-back is absorbed below.
+        controls.addWidget(QLabel("Policy:"), 1, 0)
+        self.policy_combo = QComboBox()
+        self.policy_combo.addItem(POLICY_NONE_TEXT)
+        self.policy_combo.addItems(list(fan_policy_names()))
+        self.policy_combo.setToolTip(
+            "Load a named fan policy into the editor. Nothing reaches the "
+            "card until Apply confirms it against the daemon read-back."
+        )
+        self.policy_combo.currentTextChanged.connect(self._on_policy_selected)
+        controls.addWidget(self.policy_combo, 1, 1)
+
+        controls.addWidget(QLabel("Manual PWM:"), 2, 0)
         self.manual_slider = QSlider(Qt.Horizontal)
         self.manual_slider.setRange(int(CURVE_PWM_MIN_PCT), int(PWM_AXIS_MAX_PCT))
         self.manual_slider.setValue(self.manual_pwm)
         self.manual_slider.valueChanged.connect(self._on_manual_slider_changed)
         self.manual_slider.setEnabled(self.mode == "manual")
-        controls.addWidget(self.manual_slider, 1, 1)
+        controls.addWidget(self.manual_slider, 2, 1)
         self.manual_value_label = QLabel(f"{self.manual_pwm}%")
-        controls.addWidget(self.manual_value_label, 1, 2)
+        controls.addWidget(self.manual_value_label, 2, 2)
 
         layout.addLayout(controls)
 
@@ -814,6 +833,30 @@ class FanCurveEditor(QWidget):
     def _on_mode_changed(self, mode: str) -> None:
         self.mode = mode
         self.manual_slider.setEnabled(mode == "manual")
+        self._update_validity()
+
+    def _on_policy_selected(self, policy: str) -> None:
+        """Load a named policy into the editor as a pending request.
+
+        Selection alone never mutates the card: the shape lands in the working
+        model, Apply sends it, and only the daemon read-back (absorbed by
+        `_absorb_state`) can mark it current.
+        """
+        if policy == POLICY_NONE_TEXT:
+            return
+        shape = fan_policy_fan_dict(policy)
+        if shape is None:  # defensive: the combo only lists known policies
+            return
+        if shape["mode"] == "auto":
+            self.mode = "auto"
+        else:
+            self._points = [list(p) for p in shape["curve"]]
+            self.mode = "curve"
+        self.mode_combo.blockSignals(True)
+        self.mode_combo.setCurrentText(self.mode)
+        self.mode_combo.blockSignals(False)
+        self.manual_slider.setEnabled(self.mode == "manual")
+        self._rebuild_nodes()
         self._update_validity()
 
     def _on_manual_slider_changed(self, value: int) -> None:
