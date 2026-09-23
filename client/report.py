@@ -30,7 +30,9 @@ import json
 import math
 import os
 import re
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
+
+from client.campaign import CampaignRecord
 
 #: Literal text used everywhere a value was not measured.
 NOT_MEASURED = "not measured"
@@ -73,6 +75,83 @@ _CELL_SPLIT_RE = re.compile(r"(?<!\\)\|")
 
 def _as_dict(value: Any) -> dict:
     """Return `value` when it is a dict, otherwise an empty dict."""
+    return value if isinstance(value, dict) else {}
+
+
+def _json_value(value: Any) -> Any:
+    """Turn frozen campaign evidence into JSON-shaped report data."""
+    if isinstance(value, Mapping):
+        return {str(key): _json_value(item) for key, item in value.items()}
+    if isinstance(value, tuple) or isinstance(value, list):
+        return [_json_value(item) for item in value]
+    return value
+
+
+def _evidence_text(value: Any) -> str:
+    """Render structured campaign evidence without inventing a measurement."""
+    if value is None:
+        return NOT_MEASURED
+    if isinstance(value, (Mapping, tuple, list)):
+        return json.dumps(_json_value(value), sort_keys=True, ensure_ascii=False)
+    return str(value)
+
+
+def campaign_report_data(record: CampaignRecord) -> dict:
+    """Adapt immutable campaign evidence to the report's existing data shape.
+
+    The returned dictionary is a rendering adapter only; it never changes the
+    canonical record.  Legacy sweep dictionaries deliberately remain accepted
+    by the public render functions below.
+    """
+    if not isinstance(record, CampaignRecord):
+        raise TypeError("record must be a CampaignRecord")
+
+    workload = _json_value(record.workload)
+    hardware = _json_value(record.hardware)
+    analysis = _json_value(record.analysis)
+    proposal = _json_value(record.proposed_profile)
+    adoption = _json_value(record.adoption)
+    models = workload.get("model_ids") if isinstance(workload, dict) else None
+    if isinstance(models, (tuple, list)):
+        model = ", ".join(str(item) for item in models)
+    else:
+        model = models if models is not None else (workload.get("model") if isinstance(workload, dict) else None)
+    reapply_history = analysis.get("reapply_history") if isinstance(analysis, dict) else None
+    volatility = analysis.get("volatility") if isinstance(analysis, dict) else None
+    provenance = proposal.get("provenance") if isinstance(proposal, dict) else None
+
+    return {
+        "gpu": hardware.get("gpu") or hardware.get("id"),
+        "floor_mv": None,
+        "step_mv": None,
+        "seconds": record.spec.duration_s,
+        "workload_cmd": workload.get("command") if isinstance(workload, dict) else None,
+        "throughput_source": workload.get("adapter") if isinstance(workload, dict) else None,
+        "steps": [_json_value(sample.to_dict()) for sample in record.samples],
+        "_campaign": {
+            "id": record.id,
+            "outcome": record.outcome,
+            "workload/model": model,
+            "analysis_reason": analysis.get("reason") if isinstance(analysis, dict) else None,
+            "proposal": proposal,
+            "provenance": provenance,
+            "restore": record.restore.to_dict(),
+            "adoption": adoption,
+            "accepted_samples": analysis.get("accepted_samples") if isinstance(analysis, dict) else None,
+            "rejected_samples": analysis.get("rejected_samples") if isinstance(analysis, dict) else None,
+            "volatility": volatility,
+            "reapply_history": reapply_history,
+        },
+    }
+
+
+def _report_data(value: Any) -> dict:
+    """Use canonical campaign evidence when supplied, otherwise legacy data."""
+    return campaign_report_data(value) if isinstance(value, CampaignRecord) else _as_dict(value)
+
+
+def _campaign_data(sweep: dict) -> dict:
+    value = sweep.get("_campaign")
     return value if isinstance(value, dict) else {}
 
 
@@ -366,12 +445,16 @@ def choose_score_key(steps: Sequence[dict]) -> str | None:
     return None
 
 
-def render_markdown(sweep: dict) -> str:
-    """Render a shareable Markdown report for one sweep."""
-    sweep = _as_dict(sweep)
+def render_markdown(sweep: dict | CampaignRecord) -> str:
+    """Render a shareable Markdown report for legacy or campaign evidence."""
+    sweep = _report_data(sweep)
+    campaign = _campaign_data(sweep)
     score_key = choose_score_key(_steps_list(sweep))
     lines: list[str] = []
-    lines.append(f"# RadeonTune efficiency report: {_md_text(_gpu_text(sweep))}")
+    if campaign:
+        lines.append(f"# RadeonTune campaign report: {_md_text(_evidence_text(campaign.get('id')))}")
+    else:
+        lines.append(f"# RadeonTune efficiency report: {_md_text(_gpu_text(sweep))}")
     lines.append("")
 
     lines.append("## Parameters")
@@ -388,6 +471,15 @@ def render_markdown(sweep: dict) -> str:
         f"| Throughput source | {_md_text(_plain_or(sweep.get('throughput_source'), 'none configured'))} |"
     )
     lines.append("")
+
+    if campaign:
+        lines.append("## Campaign evidence")
+        lines.append("")
+        lines.append("| Fact | Value |")
+        lines.append("| --- | --- |")
+        for label, value in campaign.items():
+            lines.append(f"| {_md_text(label)} | {_md_text(_evidence_text(value))} |")
+        lines.append("")
 
     lines.append("## Score")
     lines.append("")
@@ -424,26 +516,31 @@ def render_markdown(sweep: dict) -> str:
     return "\n".join(lines)
 
 
-def render_html(sweep: dict) -> str:
+def render_html(sweep: dict | CampaignRecord) -> str:
     """Render one self-contained HTML artifact for a sweep.
 
     Everything is inline: one `<style>` block, one inline `<svg>` chart and
     the data table. No JavaScript, no external stylesheet, no font URL and
     no CDN reference is emitted. Every sweep-derived value is escaped.
     """
-    sweep = _as_dict(sweep)
+    sweep = _report_data(sweep)
+    campaign = _campaign_data(sweep)
     score_key = choose_score_key(_steps_list(sweep))
 
     def esc(value: Any) -> str:
         return html.escape(str(value), quote=True)
 
+    title = (
+        f"RadeonTune campaign report: {_evidence_text(campaign.get('id'))}"
+        if campaign else f"RadeonTune efficiency report: {_gpu_text(sweep)}"
+    )
     head = [
         "<!DOCTYPE html>",
         '<html lang="en">',
         "<head>",
         '<meta charset="utf-8">',
         '<meta name="viewport" content="width=device-width, initial-scale=1">',
-        f"<title>RadeonTune efficiency report: {esc(_gpu_text(sweep))}</title>",
+        f"<title>{esc(title)}</title>",
         "<style>",
         _STYLE,
         "</style>",
@@ -451,7 +548,7 @@ def render_html(sweep: dict) -> str:
     ]
 
     body: list[str] = ["<body>"]
-    body.append(f"<h1>RadeonTune efficiency report: {esc(_gpu_text(sweep))}</h1>")
+    body.append(f"<h1>{esc(title)}</h1>")
 
     body.append("<h2>Parameters</h2>")
     body.append('<table class="params">')
@@ -472,6 +569,16 @@ def render_html(sweep: dict) -> str:
     )
     body.append("</tbody>")
     body.append("</table>")
+
+    if campaign:
+        body.append("<h2>Campaign evidence</h2>")
+        body.append('<table class="params">')
+        body.append("<thead><tr><th>Fact</th><th>Value</th></tr></thead>")
+        body.append("<tbody>")
+        for label, value in campaign.items():
+            body.append(f"<tr><td>{esc(label)}</td><td>{esc(_evidence_text(value))}</td></tr>")
+        body.append("</tbody>")
+        body.append("</table>")
 
     body.append("<h2>Score</h2>")
     body.append(f"<p>{esc(_score_sentence(score_key))}</p>")

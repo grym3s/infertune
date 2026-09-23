@@ -9,9 +9,18 @@ from __future__ import annotations
 import json
 import os
 import re
+import html
 
+from client.campaign import (
+    CAMPAIGN_SCHEMA_VERSION,
+    CampaignRecord,
+    CampaignSample,
+    CampaignSpec,
+    RestoreOutcome,
+)
 from client.report import (
     NOT_MEASURED,
+    campaign_report_data,
     choose_score_key,
     load_sweep,
     render_html,
@@ -75,6 +84,45 @@ def _proxy_sweep(**overrides) -> dict:
     }
     base.update(overrides)
     return base
+
+
+def _campaign_record(*, model: str = "model-a", reapply_history=None) -> CampaignRecord:
+    """Canonical evidence fixture with facts that reports must preserve."""
+    analysis = {
+        "reason": "shallowest stable measured gain",
+        "accepted_samples": 1,
+        "rejected_samples": {-40: "thermal limit"},
+    }
+    if reapply_history is not None:
+        analysis["reapply_history"] = reapply_history
+    return CampaignRecord(
+        schema_version=CAMPAIGN_SCHEMA_VERSION,
+        id="campaign-report-1",
+        spec=CampaignSpec("AI soak", 1.0, 60.0, 1.0, 3, True, 90.0),
+        workload={"model_ids": [model], "adapter": "llama.cpp"},
+        hardware={"gpu": "gpu-0"},
+        driver={"name": "mock"},
+        profile_inputs={"voltage_offset_mv": 0},
+        randomized_order=[0, -20],
+        seed=7,
+        samples=(CampaignSample(
+            index=0, voltage_offset_mv=-20, repeat_index=0, stable=True,
+            complete=True, mean_power_w=200.0, max_junction_c=70.0,
+            mean_gfx_clock_mhz=2100.0, mean_busy_pct=90.0,
+            tokens_per_s=40.0, tokens_per_joule=0.2,
+        ),),
+        errors=(),
+        outcome="completed",
+        restore=RestoreOutcome(True, True, "Stock", None),
+        started_at="2026-09-23T00:00:00+00:00",
+        finished_at="2026-09-23T00:01:00+00:00",
+        analysis=analysis,
+        proposed_profile={
+            "voltage_offset_mv": -20,
+            "provenance": {"source": "campaign-campaign-report-1.json"},
+        },
+        adoption={"confirmed": True, "profile": "AI soak -20"},
+    )
 
 
 def _cells(line: str) -> list[str]:
@@ -161,6 +209,65 @@ def test_html_documents_the_same_score_choice():
 
     proxy_html = render_html(_proxy_sweep())
     assert "proxy" in proxy_html.lower()
+
+
+# ---------------------------------------------------------------------------
+# Canonical campaign records
+# ---------------------------------------------------------------------------
+
+
+def test_campaign_report_data_adapts_samples_without_mutating_the_record():
+    campaign = _campaign_record()
+
+    data = campaign_report_data(campaign)
+
+    assert data["gpu"] == "gpu-0"
+    assert data["steps"][0]["voltage_offset_mv"] == -20
+    assert data["_campaign"]["id"] == "campaign-report-1"
+    assert data["_campaign"]["accepted_samples"] == 1
+    assert data["_campaign"]["rejected_samples"] == {"-40": "thermal limit"}
+    assert campaign.samples[0].voltage_offset_mv == -20
+
+
+def test_markdown_and_html_name_the_same_campaign_facts():
+    campaign = _campaign_record()
+
+    markdown = render_markdown(campaign)
+    html_out = render_html(campaign)
+
+    for fact in (
+        campaign.id,
+        "model-a",
+        "shallowest stable measured gain",
+        "campaign-campaign-report-1.json",
+        "thermal limit",
+        "AI soak -20",
+    ):
+        assert fact in markdown
+        assert html.escape(fact) in html_out
+
+
+def test_campaign_html_escapes_malicious_model_strings():
+    campaign = _campaign_record(model='model <script>alert("bad")</script>')
+
+    html_out = render_html(campaign)
+
+    assert 'model &lt;script&gt;alert(&quot;bad&quot;)&lt;/script&gt;' in html_out
+    assert '<script>alert("bad")</script>' not in html_out
+
+
+def test_campaign_report_marks_reapplied_volatile_setting():
+    campaign = _campaign_record(reapply_history=[{
+        "setting": "voltage_offset_mv", "reapplied": True,
+    }])
+
+    markdown = render_markdown(campaign)
+    html_out = render_html(campaign)
+
+    assert "voltage_offset_mv" in markdown
+    assert "reapplied" in markdown.lower()
+    assert "voltage_offset_mv" in html_out
+    assert "reapplied" in html_out.lower()
 
 
 def test_best_offset_is_the_highest_stable_score():
