@@ -7,15 +7,44 @@ reconnect-with-backoff after the daemon restarts on the same socket path.
 from __future__ import annotations
 
 import asyncio
+import threading
 
 import pytest
 
-from client.ipc_client import AsyncIpcClient, ConnectionClosed
+from client.ipc_client import AsyncIpcClient, ConnectionClosed, IpcBridge
 from daemon.drivers import select_driver
 from daemon.ipc_server import IpcServer
 from daemon.state import DaemonState
 from daemon.watchdog import Watchdog
 from shared.protocol import METHOD_SUBSCRIBE
+
+
+class _StalledWriter:
+    """Minimal stream-writer double whose async operations wait for release."""
+
+    def __init__(self):
+        self.release = asyncio.Event()
+        self.closed = False
+
+    def write(self, data: bytes) -> None:
+        pass
+
+    async def drain(self) -> None:
+        await self.release.wait()
+
+    def close(self) -> None:
+        self.closed = True
+
+    async def wait_closed(self) -> None:
+        await self.release.wait()
+
+
+async def _finish_cleanup_after_cancel(release: asyncio.Event) -> None:
+    """Simulate a read loop completing asynchronous cleanup after cancel."""
+    try:
+        await asyncio.Event().wait()
+    except asyncio.CancelledError:
+        await release.wait()
 
 
 async def _start_daemon(tmp_path, socket_path: str):
@@ -100,6 +129,62 @@ async def test_request_timeout_raises(daemon_env):
     with pytest.raises(asyncio.TimeoutError):
         await client.request("daemon_status", timeout=0.1)
     await client.close()
+
+
+@pytest.mark.asyncio
+async def test_request_times_out_while_writer_drain_stalls():
+    """A blocked write must use the client's request timeout and release its id."""
+    client = AsyncIpcClient("unused", request_timeout=0.01)
+    client._writer = _StalledWriter()
+
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(client.request("daemon_status"), timeout=0.1)
+
+    assert client._pending == {}
+
+
+@pytest.mark.asyncio
+async def test_close_times_out_stalled_cleanup_and_releases_pending():
+    """Shutdown must finish disconnected even when reader cleanup and close stall."""
+    client = AsyncIpcClient("unused", request_timeout=0.01)
+    writer = _StalledWriter()
+    client._writer = writer
+    client.connected = True
+    pending = asyncio.get_running_loop().create_future()
+    client._pending[1] = pending
+    client._read_task = asyncio.create_task(_finish_cleanup_after_cancel(asyncio.Event()))
+
+    await asyncio.wait_for(client.close(), timeout=0.1)
+
+    assert writer.closed is True
+    assert client.connected is False
+    assert client._pending == {}
+    assert pending.done()
+    with pytest.raises(ConnectionClosed):
+        pending.result()
+
+
+def test_bridge_operation_delivers_result_on_gui_thread(qtbot, daemon_thread):
+    """Operations run on the bridge loop while their result returns to Qt."""
+    main_thread = threading.current_thread()
+    bridge = IpcBridge(daemon_thread.socket_path)
+    try:
+        with qtbot.waitSignal(bridge.connected, timeout=5000):
+            bridge.start()
+
+        results = []
+
+        async def operation(client):
+            return await client.request("list_gpus")
+
+        bridge.call_operation(operation, lambda result: results.append((result, threading.current_thread())))
+        qtbot.waitUntil(lambda: bool(results), timeout=5000)
+
+        result, callback_thread = results[0]
+        assert callback_thread is main_thread
+        assert len(result) == len(daemon_thread.gpu_ids)
+    finally:
+        bridge.close()
 
 
 @pytest.mark.asyncio

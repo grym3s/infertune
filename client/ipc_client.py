@@ -196,7 +196,7 @@ class AsyncIpcClient:
         if task is not None and task is not asyncio.current_task():
             task.cancel()
             try:
-                await task
+                await asyncio.wait_for(task, timeout=self.request_timeout)
             except (asyncio.CancelledError, Exception):
                 pass
         writer = self._writer
@@ -205,7 +205,7 @@ class AsyncIpcClient:
         if writer is not None:
             try:
                 writer.close()
-                await writer.wait_closed()
+                await asyncio.wait_for(writer.wait_closed(), timeout=self.request_timeout)
             except Exception:
                 pass
         self.connected = False
@@ -229,13 +229,12 @@ class AsyncIpcClient:
         except Exception as exc:
             self._pending.pop(req_id, None)
             raise ValueError(f"cannot encode request {method!r}: {exc}") from exc
-        async with self._write_lock:
-            if self._writer is None:
-                self._pending.pop(req_id, None)
-                raise ConnectionClosed("not connected to tunerd")
-            self._writer.write(data)
-            await self._writer.drain()
         try:
+            async with self._write_lock:
+                if self._writer is None:
+                    raise ConnectionClosed("not connected to tunerd")
+                self._writer.write(data)
+                await asyncio.wait_for(self._writer.drain(), timeout=timeout or self.request_timeout)
             resp = await asyncio.wait_for(fut, timeout=timeout or self.request_timeout)
         finally:
             self._pending.pop(req_id, None)
@@ -499,6 +498,39 @@ class IpcBridge(QObject):
                 if on_error is not None:
                     self._invoke_error.emit(on_error, message)
                 self.error.emit(message)
+            except Exception as exc:  # noqa: BLE001 - surface every failure via the callback/signal
+                message = str(exc)
+                if on_error is not None:
+                    self._invoke_error.emit(on_error, message)
+                self.error.emit(message)
+            else:
+                if on_result is not None:
+                    self._invoke_result.emit(on_result, result)
+
+        asyncio.run_coroutine_threadsafe(_do(), loop)
+
+    def call_operation(
+        self,
+        operation: Callable[[AsyncIpcClient], Awaitable[Any]],
+        on_result: Callable[[Any], None] | None = None,
+        on_error: Callable[[str], None] | None = None,
+    ) -> None:
+        """Run an async client operation on the IO loop without blocking Qt.
+
+        Result and error callbacks are queued back to this bridge's Qt
+        thread, matching :meth:`call`.
+        """
+        loop = self._thread.loop
+        client = self._client
+        if client is None or loop is None or not loop.is_running():
+            if on_error is not None:
+                self._invoke_error.emit(on_error, "not connected to tunerd")
+            self.error.emit("not connected to tunerd")
+            return
+
+        async def _do() -> None:
+            try:
+                result = await operation(client)
             except Exception as exc:  # noqa: BLE001 - surface every failure via the callback/signal
                 message = str(exc)
                 if on_error is not None:
