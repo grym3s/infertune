@@ -19,6 +19,8 @@ import sys
 import tempfile
 from typing import Any
 
+from shared.evidence import EvidenceDatum
+
 # ---------------------------------------------------------------------------
 # Framing
 # ---------------------------------------------------------------------------
@@ -957,6 +959,42 @@ class WatchdogState:
         return cls(armed=bool(d["armed"]), last_event=d["last_event"])
 
 
+@dataclasses.dataclass(frozen=True)
+class RuntimeEvidence:
+    """Bounded, cached runtime facts for one GPU, added in protocol 1.x."""
+
+    memory: EvidenceDatum
+    guard_ready: bool
+    guard_coverage: str
+    held_awake_reason: str | None
+    reapply_history: list[dict[str, Any]]
+    confirmed_at: float | None
+
+    def __post_init__(self) -> None:
+        if self.guard_coverage not in {"complete", "partial", "unavailable"}:
+            raise ValueError("guard_coverage must be complete, partial, or unavailable")
+        if self.held_awake_reason is not None and not isinstance(self.held_awake_reason, str):
+            raise ValueError("held_awake_reason must be a string or null")
+        if self.confirmed_at is not None and not isinstance(self.confirmed_at, (int, float)):
+            raise ValueError("confirmed_at must be a number or null")
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self) | {"memory": self.memory.to_dict()}
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "RuntimeEvidence":
+        _require_keys(d, ("memory", "guard_ready", "guard_coverage", "held_awake_reason", "reapply_history", "confirmed_at"), cls.__name__)
+        memory = d["memory"]
+        if not isinstance(memory, dict):
+            raise ValueError("memory must be an object")
+        _require_keys(memory, ("value", "availability", "source", "observed_at", "reason"), "EvidenceDatum")
+        return cls(
+            memory=EvidenceDatum(**memory), guard_ready=bool(d["guard_ready"]),
+            guard_coverage=d["guard_coverage"], held_awake_reason=d["held_awake_reason"],
+            reapply_history=list(d["reapply_history"]), confirmed_at=d["confirmed_at"],
+        )
+
+
 @dataclasses.dataclass
 class DaemonStatus:
     uptime_s: float
@@ -965,6 +1003,7 @@ class DaemonStatus:
     gpus: list[str]
     watchdog: WatchdogState
     applied: dict[str, GpuState]
+    runtime_evidence: dict[str, RuntimeEvidence] = dataclasses.field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -974,6 +1013,7 @@ class DaemonStatus:
             "gpus": list(self.gpus),
             "watchdog": self.watchdog.to_dict(),
             "applied": {gpu: state.to_dict() for gpu, state in self.applied.items()},
+            "runtime_evidence": {gpu: evidence.to_dict() for gpu, evidence in self.runtime_evidence.items()},
         }
 
     @classmethod
@@ -986,6 +1026,7 @@ class DaemonStatus:
             gpus=list(d["gpus"]),
             watchdog=WatchdogState.from_dict(d["watchdog"]),
             applied={gpu: GpuState.from_dict(state) for gpu, state in d["applied"].items()},
+            runtime_evidence={gpu: RuntimeEvidence.from_dict(evidence) for gpu, evidence in d.get("runtime_evidence", {}).items()},
         )
 
 

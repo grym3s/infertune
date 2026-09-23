@@ -891,8 +891,9 @@ class IpcServer:
                 cached = None
             if cached:
                 return list(cached)
-        gpus = await self._call_driver(self.driver.list_gpus)
-        return [g.id for g in gpus]
+        if self.watchdog is not None:
+            return list(self.watchdog.runtime_evidence_snapshot())
+        return list(self.state.all_applied())
 
     async def _h_daemon_status(self, conn: Connection, params: dict) -> dict:
         gpu_ids = await self._gpu_ids_without_probing()
@@ -901,6 +902,21 @@ class IpcServer:
             from shared.protocol import WatchdogState
 
             watchdog_state = WatchdogState(armed=False, last_event=None)
+        runtime_snapshots = self.watchdog.runtime_evidence_snapshot() if self.watchdog is not None else {}
+        history = self.state.recent_reapply_history()
+        runtime_evidence = {}
+        from shared.protocol import RuntimeEvidence
+        for gpu in gpu_ids:
+            snapshot = runtime_snapshots.get(gpu)
+            if snapshot is None:
+                snapshot = {
+                    "memory": {"value": None, "availability": "unavailable", "source": "daemon cache", "observed_at": time.monotonic(), "reason": "no watchdog runtime evidence is available"},
+                    "guard_ready": False, "guard_coverage": "unavailable", "held_awake_reason": None,
+                }
+            applied = self.state.last_applied(gpu)
+            runtime_evidence[gpu] = RuntimeEvidence.from_dict(snapshot | {
+                "reapply_history": history, "confirmed_at": applied.ts if applied is not None else None,
+            })
         status = DaemonStatus(
             uptime_s=time.monotonic() - self._start_ts,
             connections=len(self._connections),
@@ -908,6 +924,7 @@ class IpcServer:
             gpus=gpu_ids,
             watchdog=watchdog_state,
             applied=self.state.all_applied(),
+            runtime_evidence=runtime_evidence,
         )
         result = status.to_dict()
         # Purely additive: the eviction guard's read-only state rides

@@ -224,6 +224,50 @@ async def test_daemon_status(daemon_env):
     assert set(status["gpus"]) == set(gpu_ids)
     assert status["watchdog"]["armed"] is True
     assert status["connections"] >= 1
+    assert set(status["runtime_evidence"]) == set(gpu_ids)
+    for gpu in gpu_ids:
+        evidence = status["runtime_evidence"][gpu]
+        assert evidence["memory"]["availability"] in {"available", "partial", "unavailable", "stale"}
+        assert evidence["guard_coverage"] in {"complete", "partial", "unavailable"}
+    client.writer.close()
+
+
+@pytest.mark.asyncio
+async def test_daemon_status_uses_cached_ids_and_never_calls_hardware_probes(daemon_env):
+    server, driver, socket_path, gpu_ids, stopped = daemon_env
+    forbidden = (
+        "list_gpus", "get_state", "get_telemetry", "measure_vram_in_use",
+        "read_gtt_total_bytes", "is_awake", "read_runtime_suspended_time_s",
+    )
+    calls: list[str] = []
+    for name in forbidden:
+        def forbidden_call(*args, _name=name, **kwargs):
+            calls.append(_name)
+            raise AssertionError(f"daemon_status called hardware method {_name}")
+        setattr(driver, name, forbidden_call)
+
+    client = await _connect(socket_path)
+    status = (await client.call("daemon_status"))["result"]
+
+    assert set(status["runtime_evidence"]) == set(gpu_ids)
+    assert calls == []
+    client.writer.close()
+
+
+@pytest.mark.asyncio
+async def test_daemon_status_bounds_reapply_history_and_keeps_gpu_confirmed_time(daemon_env):
+    server, driver, socket_path, gpu_ids, stopped = daemon_env
+    gpu = gpu_ids[0]
+    for index in range(25):
+        server.state.record_reapply("voltage_offset_mv", -index, float(index), "wake from D3cold")
+    server.state.record_applied(driver.get_state(gpu))
+
+    client = await _connect(socket_path)
+    evidence = (await client.call("daemon_status"))["result"]["runtime_evidence"][gpu]
+
+    assert len(evidence["reapply_history"]) == 20
+    assert evidence["reapply_history"][0]["at"] == 5.0
+    assert evidence["confirmed_at"] is not None
     client.writer.close()
 
 

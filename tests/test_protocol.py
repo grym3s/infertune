@@ -375,6 +375,36 @@ def test_daemon_status_round_trip():
     assert back2 == status
 
 
+def test_old_daemon_status_without_runtime_evidence_still_parses():
+    state = proto.GpuState(
+        gpu="gpu0", power_cap_w=250.0, voltage_offset_mv=0, clock_offset_mhz=None,
+        fan=proto.FanState(mode="auto", pwm_pct=None, curve=None), profile=None,
+        runtime_pm=proto.RuntimePmState(status="active", control=None), stock=True, ts=1.0,
+    )
+    legacy = {
+        "uptime_s": 1.0, "connections": 0, "driver": "mock", "gpus": ["gpu0"],
+        "watchdog": {"armed": False, "last_event": None},
+        "applied": {"gpu0": state.to_dict()},
+    }
+    assert proto.DaemonStatus.from_dict(legacy).runtime_evidence == {}
+
+
+def test_runtime_evidence_preserves_partial_zero_and_stale_memory_round_trip():
+    partial = proto.RuntimeEvidence.from_dict({
+        "memory": {"value": 0, "availability": "partial", "reason": "one fdinfo unreadable", "observed_at": 12.0, "source": "procfs"},
+        "guard_ready": True, "guard_coverage": "partial", "held_awake_reason": None,
+        "reapply_history": [], "confirmed_at": None,
+    })
+    assert partial.memory.value == 0
+    assert partial.memory.availability == "partial"
+    stale = proto.RuntimeEvidence.from_dict({
+        "memory": {"value": 17, "availability": "stale", "reason": "card is suspended", "observed_at": 9.0, "source": "watchdog cache"},
+        "guard_ready": False, "guard_coverage": "unavailable", "held_awake_reason": "guard hold",
+        "reapply_history": [{"setting": "voltage", "value": -50, "at": 4.0, "reason": "wake"}], "confirmed_at": 3.0,
+    })
+    assert proto.RuntimeEvidence.from_dict(stale.to_dict()) == stale
+
+
 def test_dataclass_from_dict_missing_keys_raises():
     with pytest.raises(ValueError):
         proto.GpuSupports.from_dict({"power_cap": True})

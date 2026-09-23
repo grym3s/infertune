@@ -170,6 +170,8 @@ class _GuardState:
     #: words. None until the guard has measured this GPU once.
     last_complete: bool | None = None
     last_reason: str | None = None
+    #: Monotonic time at which the cached measurement was recorded.
+    last_observed_at: float | None = None
     #: Guard action/readiness explanation, separate from the measurement
     #: provenance that `vram_reason` exposes to clients.
     last_outcome_reason: str | None = None
@@ -392,6 +394,29 @@ class Watchdog:
             "ready_reason": self._guard_ready_reason,
             "gpus": gpus,
         }
+
+    def runtime_evidence_snapshot(self) -> dict[str, dict]:
+        """Return cached per-GPU guard facts without touching the driver."""
+        snapshot: dict[str, dict] = {}
+        now = self._time()
+        for gpu in self._gpu_ids:
+            state = self._guard_state.get(gpu) or _GuardState()
+            coverage = "complete" if state.last_complete is True else "partial" if state.last_complete is False else "unavailable"
+            observed_at = state.last_observed_at if state.last_observed_at is not None else now
+            if state.last_vram is None:
+                memory = {"value": None, "availability": "unavailable", "source": "watchdog cache", "observed_at": observed_at,
+                          "reason": (state.last_reason or "the eviction guard has no cached VRAM measurement")[:512]}
+            elif state.last_complete:
+                memory = {"value": state.last_vram, "availability": "available", "source": "watchdog cache", "observed_at": observed_at, "reason": None}
+            else:
+                memory = {"value": state.last_vram, "availability": "partial", "source": "watchdog cache", "observed_at": observed_at,
+                          "reason": (state.last_reason or "the cached VRAM measurement is not device-wide")[:512]}
+            snapshot[gpu] = {
+                "memory": memory, "guard_ready": bool(self._guard_ready and state.coverage_ready),
+                "guard_coverage": coverage,
+                "held_awake_reason": (self._guard_reason(gpu, state)[:512] if state.held else None),
+            }
+        return snapshot
 
     @staticmethod
     def _guard_reason(gpu: str, state: _GuardState) -> str:
@@ -1432,6 +1457,7 @@ class Watchdog:
         measurement = await self._confirm_coverage(gpu, measurement, state)
         state.last_complete = bool(measurement.complete)
         state.last_reason = measurement.reason
+        state.last_observed_at = self._time()
         state.coverage_ready = bool(measurement.complete or measurement.device_wide_bytes is not None)
         if gtt_now is not None:
             gtt = gtt_now

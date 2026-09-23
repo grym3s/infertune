@@ -1182,6 +1182,33 @@ async def test_guard_status_exposes_the_coverage_and_the_measurements_words(tmp_
     assert watchdog.guard_status()["gpus"][DISCRETE_PCI_ID]["vram_coverage_complete"] is False
 
 
+@pytest.mark.asyncio
+async def test_runtime_evidence_snapshot_uses_each_gpu_cached_measurement_without_driver_calls(tmp_path):
+    """Status must use per-GPU watchdog memory only, including measured zero."""
+    clock = _FakeClock()
+    driver = MockDriver(num_gpus=2, now_fn=clock, seed=81)
+    gpu0, gpu1 = [gpu.id for gpu in driver.list_gpus()]
+    watchdog = _guard_watchdog(driver, tmp_path, gpu0, clock, _Notifier())
+    watchdog._gpu_ids = [gpu0, gpu1]
+    watchdog._guard_state[gpu0].evaluated = True
+    watchdog._guard_state[gpu0].last_vram = 0
+    watchdog._guard_state[gpu0].last_complete = True
+    watchdog._guard_state[gpu0].last_reason = "measured zero"
+    watchdog._guard_state[gpu0].last_observed_at = 3.0
+    watchdog._guard_state[gpu1] = type(watchdog._guard_state[gpu0])(
+        evaluated=True, last_vram=7, last_complete=False, last_reason="one fdinfo unreadable", last_observed_at=4.0,
+    )
+    calls_before = dict(driver.__dict__)
+
+    snapshot = watchdog.runtime_evidence_snapshot()
+
+    assert snapshot[gpu0]["memory"]["value"] == 0
+    assert snapshot[gpu0]["memory"]["availability"] == "available"
+    assert snapshot[gpu1]["memory"]["value"] == 7
+    assert snapshot[gpu1]["memory"]["availability"] == "partial"
+    assert dict(driver.__dict__) == calls_before
+
+
 # ---------------------------------------------------------------------------
 # The coverage confirm: conditional on an incomplete scan, rate-limited
 # ---------------------------------------------------------------------------

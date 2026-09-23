@@ -34,6 +34,7 @@ LIMITS_FILE_PREFIX = "limits-"
 #: grow without bound; the oldest entries are dropped once this many are on
 #: disk, keeping the most recent ones.
 MAX_REAPPLY_HISTORY = 200
+MAX_STATUS_REAPPLY_HISTORY = 20
 _PCI = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$")
 
 
@@ -285,6 +286,10 @@ class DaemonState:
     def reapply_history(self) -> list[dict]:
         """Return a copy of the stored re-apply events, oldest first."""
         return [dict(entry) for entry in self._reapply_history]
+
+    def recent_reapply_history(self, limit: int = MAX_STATUS_REAPPLY_HISTORY) -> list[dict]:
+        """Return a response-bounded copy of the newest durable events."""
+        return [dict(entry) for entry in self._reapply_history[-max(0, min(limit, MAX_STATUS_REAPPLY_HISTORY)):]]
 
     # -- auto-switch rules -------------------------------------------
 
