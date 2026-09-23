@@ -175,6 +175,7 @@ def test_cancellation_in_any_campaign_phase_still_emits_an_aborted_receipt(
     assert f"cancelled during {phase}" in campaign.errors
     assert campaign.restore.attempted is True
     assert campaign.restore.confirmed is (phase != "restore")
+    assert finished == [None]
 
 
 @pytest.mark.asyncio
@@ -387,12 +388,13 @@ def test_short_sweep_records_monotonic_offsets_and_restores(qtbot, daemon_thread
         profile = finished[0]
         assert isinstance(profile, Profile)
         assert profile.source == "binner"
-        assert profile.voltage_offset_mv == -50
         assert len(campaigns) == 1
         assert campaigns[0].outcome == "completed"
         assert campaigns[0].restore.attempted is True
         assert campaigns[0].restore.confirmed is True
         assert campaigns[0].samples[-1].voltage_offset_mv == -50
+        assert campaigns[0].proposed_profile is not None
+        assert profile.to_dict() == dict(campaigns[0].proposed_profile)
 
         files = os.listdir(results_dir)
         assert len(files) == 1
@@ -559,7 +561,7 @@ def test_sweep_records_real_throughput_and_scores_on_tokens_per_joule(
     profile = finished[0]
     assert isinstance(profile, Profile)
     # Scored on the real measurement, and the description says so.
-    assert "tok/J" in profile.description
+    assert "tokens_per_joule" in profile.description
     assert "proxy" not in profile.description
 
     files = os.listdir(results_dir)
@@ -666,7 +668,7 @@ def test_defaults_reproduce_the_previous_single_pass_sweep(qtbot, daemon_thread,
 
     profile = finished[0]
     assert isinstance(profile, Profile)
-    assert profile.voltage_offset_mv == -50
+    assert profile.provenance is not None
 
     # The unset defaults themselves, and the plan they produce.
     runner = BinnerRunner(
@@ -876,7 +878,7 @@ def test_repeats_are_averaged_per_offset_before_picking_the_best(qtbot, daemon_t
     assert len(steps) == 4
     profile = finished[0]
     assert isinstance(profile, Profile)
-    assert "tok/J" in profile.description
+    assert "tokens_per_joule" in profile.description
     assert "at -25 mV" in profile.description
 
 

@@ -80,6 +80,7 @@ from .campaign import (
     CampaignSample,
     CampaignSpec,
     RestoreOutcome,
+    finalise_campaign,
     save_campaign,
 )
 from .ipc_client import AsyncIpcClient
@@ -326,16 +327,13 @@ class BinnerRunner(QObject):
 
         client.on_notification = _on_notification
 
-        last_stable_mv = 0
         baseline_gfx_clock: float | None = None
-        profile: Profile | None = None
         try:
             phase = "connect"
             daemon_info = (await client.connect(timeout=10.0)).to_dict()
             connected = True
             raw_pre_state = await client.request(METHOD_GET_STATE, {"gpu": self.gpu})
             pre_campaign_state = GpuState.from_dict(raw_pre_state)
-            last_stable_mv = pre_campaign_state.voltage_offset_mv or 0
 
             if self.warmup_s > 0:
                 phase = "warmup"
@@ -437,10 +435,6 @@ class BinnerRunner(QObject):
                 if not step.stable:
                     self.log.emit(f"binner: step {index} at {applied_mv}mV unstable, backing off")
                     break
-                last_stable_mv = applied_mv
-
-            if results:
-                profile = self._build_profile(results, last_stable_mv)
         except asyncio.CancelledError:
             message = f"cancelled during {phase}"
             campaign_errors.append(message)
@@ -501,6 +495,10 @@ class BinnerRunner(QObject):
             campaign = self._campaign_record(
                 results, pre_campaign_state, daemon_info, restore, campaign_errors, outcome, started_at,
             )
+            campaign = finalise_campaign(campaign)
+            profile = None
+            if campaign.outcome == "completed" and campaign.restore.confirmed and campaign.proposed_profile is not None:
+                profile = Profile.from_dict(campaign.to_dict()["proposed_profile"])
             try:
                 phase = "persistence"
                 path, cancelled = await self._bounded_finalization(
@@ -527,6 +525,8 @@ class BinnerRunner(QObject):
             try:
                 result = await asyncio.shield(task)
             except asyncio.CancelledError:
+                if task.done():
+                    return task.result(), caller_cancelled
                 caller_cancelled = True
                 continue
             return result, caller_cancelled
@@ -760,77 +760,6 @@ class BinnerRunner(QObject):
                         pass
 
         await loop.run_in_executor(None, _stop)
-
-    @staticmethod
-    def _group_by_offset(steps: list[BinnerStepResult]) -> dict[int, list[BinnerStepResult]]:
-        """Group steps by offset, preserving the order offsets were first seen."""
-        groups: dict[int, list[BinnerStepResult]] = {}
-        for step in steps:
-            groups.setdefault(step.voltage_offset_mv, []).append(step)
-        return groups
-
-    @staticmethod
-    def _mean(values: list[float | None]) -> float | None:
-        present = [v for v in values if v is not None]
-        return statistics.fmean(present) if present else None
-
-    def _build_profile(self, results: list[BinnerStepResult], last_stable_mv: int) -> Profile:
-        stable = [r for r in results if r.stable]
-        created = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        description = f"Binner sweep on {self.gpu}: stable down to {last_stable_mv} mV"
-
-        # Prefer the real measurement. Only fall back to the clock-times-busy
-        # proxy when no step produced a throughput number, and say which one
-        # was used so a saved profile can be judged on its own terms.
-        #
-        # When there is more than one repeat at an offset the repeats are
-        # averaged first, per offset, so a single lucky measurement cannot
-        # win the sweep; with the default single repeat this is unchanged.
-        by_tokens = [r for r in stable if r.tokens_per_joule is not None]
-        if by_tokens:
-            best_group: list[BinnerStepResult] | None = None
-            best_tokens_per_joule: float | None = None
-            for group in self._group_by_offset(by_tokens).values():
-                mean_score = self._mean([g.tokens_per_joule for g in group])
-                if mean_score is None:
-                    continue
-                if best_tokens_per_joule is None or mean_score > best_tokens_per_joule:
-                    best_tokens_per_joule = mean_score
-                    best_group = group
-            if best_group is not None and best_tokens_per_joule is not None:
-                power = self._mean([g.mean_power_w for g in best_group]) or 0.0
-                tokens = self._mean([g.tokens_per_s for g in best_group]) or 0.0
-                description += (
-                    f"; best {best_tokens_per_joule:.4f} tok/J at"
-                    f" {best_group[0].voltage_offset_mv} mV"
-                    f" ({tokens:.1f} tok/s at {power:.1f} W)"
-                )
-        else:
-            scored = [r for r in stable if r.efficiency is not None]
-            best_proxy_group: list[BinnerStepResult] | None = None
-            best_efficiency: float | None = None
-            for group in self._group_by_offset(scored).values():
-                mean_score = self._mean([g.efficiency for g in group])
-                if mean_score is None:
-                    continue
-                if best_efficiency is None or mean_score > best_efficiency:
-                    best_efficiency = mean_score
-                    best_proxy_group = group
-            if best_proxy_group is not None and best_efficiency is not None:
-                description += (
-                    f"; best proxy efficiency {best_efficiency:.3f} at"
-                    f" {best_proxy_group[0].voltage_offset_mv} mV (no throughput measured)"
-                )
-        return Profile(
-            name=f"Binner {created}",
-            description=description,
-            power_cap_w=None,
-            voltage_offset_mv=last_stable_mv,
-            clock_offset_mhz=None,
-            fan=None,
-            created=created,
-            source="binner",
-        )
 
     def _persist(self, campaign: CampaignRecord) -> str:
         """Persist only the canonical evidence record, atomically."""
