@@ -19,13 +19,15 @@ from client.campaign import (
 from shared import safety
 
 
-def _record(*, outcome: str = "completed", restore_confirmed: bool = True) -> CampaignRecord:
+def _record(
+    *, outcome: str = "completed", restore_confirmed: bool = True, workload: dict | None = None,
+) -> CampaignRecord:
     """A hand-derived, JSON-safe record used to test the public boundary."""
     return CampaignRecord(
         schema_version=CAMPAIGN_SCHEMA_VERSION,
         id="campaign-1",
         spec=CampaignSpec("AI soak", 1.0, 2.0, 1.0, 3, True, 90.0),
-        workload={"model_ids": ["model-a"], "adapter": "metrics:http://localhost"},
+        workload=workload or {"model_ids": ["model-a"], "adapter": "metrics:http://localhost"},
         hardware={"gpu": "gpu-0"},
         driver={"name": "mock"},
         profile_inputs={"voltage_offset_mv": 0},
@@ -77,3 +79,9 @@ def test_future_campaign_schema_is_rejected(tmp_path):
     path.write_text(json.dumps({"schema_version": CAMPAIGN_SCHEMA_VERSION + 1}), encoding="utf-8")
     with pytest.raises(ValueError, match="future campaign schema"):
         load_campaign(str(path))
+
+
+@pytest.mark.parametrize("value", (float("nan"), float("inf"), float("-inf")))
+def test_campaign_record_rejects_nonfinite_nested_values_at_construction(value):
+    with pytest.raises(ValueError, match="finite"):
+        _record(workload={"identity": {"score": value}})

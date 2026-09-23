@@ -112,6 +112,7 @@ DEFAULT_REPEATS = 1
 
 # Finalization must not leave a hardware restore request running forever.
 FINALIZATION_TIMEOUT_S = 5.0
+FINALIZATION_REAP_TIMEOUT_S = 0.1
 
 
 def default_results_dir() -> str:
@@ -458,9 +459,14 @@ class BinnerRunner(QObject):
             if connected:
                 phase = "restore"
                 try:
-                    _final_state, restore = await self._bounded_finalization(
+                    (_final_state, restore), cancelled = await self._bounded_finalization(
                         self._restore_pre_campaign_state(client, pre_campaign_state)
                     )
+                    if cancelled:
+                        message = "cancelled during restore"
+                        campaign_errors.append(message)
+                        self._stop_requested = True
+                        self.log.emit(f"binner: {message}")
                 except asyncio.CancelledError:
                     message = "cancelled during restore"
                     campaign_errors.append(message)
@@ -483,7 +489,12 @@ class BinnerRunner(QObject):
                     self.error.emit(message)
             try:
                 phase = "close"
-                await self._bounded_finalization(client.close())
+                _unused, cancelled = await self._bounded_finalization(client.close())
+                if cancelled:
+                    message = "cancelled during close"
+                    campaign_errors.append(message)
+                    self._stop_requested = True
+                    self.log.emit(f"binner: {message}")
             except asyncio.CancelledError:
                 message = "cancelled during close"
                 campaign_errors.append(message)
@@ -497,8 +508,12 @@ class BinnerRunner(QObject):
             )
             try:
                 phase = "persistence"
-                path = await self._bounded_finalization(asyncio.to_thread(self._persist, campaign))
+                path, cancelled = await self._bounded_finalization(
+                    asyncio.to_thread(self._persist, campaign)
+                )
                 self.log.emit(f"binner: campaign written to {path}")
+                if cancelled:
+                    self.error.emit("cancelled during persistence")
             except asyncio.CancelledError:
                 self.error.emit("cancelled during persistence")
             except Exception as exc:  # recording a failure must not strand the runner
@@ -509,15 +524,42 @@ class BinnerRunner(QObject):
                 self.finished.emit(profile)
 
     @staticmethod
-    async def _bounded_finalization(awaitable: Any) -> Any:
-        """Run cleanup behind a shield, but never wait indefinitely for it."""
+    async def _bounded_finalization(awaitable: Any) -> tuple[Any, bool]:
+        """Finish cleanup within one deadline, even when our caller is cancelled."""
         task = asyncio.create_task(awaitable)
+        deadline = asyncio.get_running_loop().time() + FINALIZATION_TIMEOUT_S
+        caller_cancelled = False
+        while True:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                break
+            try:
+                result = await asyncio.wait_for(asyncio.shield(task), remaining)
+            except asyncio.CancelledError:
+                if task.done():
+                    task.result()
+                caller_cancelled = True
+                continue
+            return result, caller_cancelled
+
+        task.cancel()
         try:
-            return await asyncio.wait_for(asyncio.shield(task), FINALIZATION_TIMEOUT_S)
+            await asyncio.wait_for(asyncio.shield(task), FINALIZATION_REAP_TIMEOUT_S)
+        except asyncio.CancelledError:
+            caller_cancelled = True
         except asyncio.TimeoutError:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-            raise
+            task.add_done_callback(self._consume_finalization_result)
+        except Exception:
+            pass
+        raise asyncio.TimeoutError("binner finalization timed out")
+
+    @staticmethod
+    def _consume_finalization_result(task: asyncio.Task[Any]) -> None:
+        """Consume a non-cooperative timed-out cleanup task when it finally ends."""
+        try:
+            task.result()
+        except (asyncio.CancelledError, Exception):
+            pass
 
     @staticmethod
     def _record_step_failure(step: BinnerStepResult, errors: list[str]) -> None:

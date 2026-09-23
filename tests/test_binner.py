@@ -177,6 +177,80 @@ def test_cancellation_in_any_campaign_phase_still_emits_an_aborted_receipt(
     assert campaign.restore.confirmed is (phase != "restore")
 
 
+@pytest.mark.asyncio
+async def test_outer_cancellation_waits_for_restore_before_receipt_or_signals(
+    qtbot, monkeypatch, tmp_path
+):
+    """The restore task must finish before an outer cancellation can finalize."""
+    import client.binner as binner_module
+
+    state = GpuState(
+        gpu="gpu-0", power_cap_w=None, voltage_offset_mv=0, clock_offset_mhz=None,
+        fan=FanState(mode="auto", pwm_pct=None, curve=None), profile="Before",
+        runtime_pm=RuntimePmState(status="active", control="auto"), stock=True, ts=0.0,
+    )
+    restore_started = asyncio.Event()
+    allow_restore = asyncio.Event()
+    restore_completed = asyncio.Event()
+
+    class FakeClient:
+        def __init__(self, *_args, **_kwargs):
+            self.on_notification = None
+
+        async def connect(self, **_kwargs):
+            return types.SimpleNamespace(to_dict=lambda: {"name": "fake"})
+
+        async def request(self, method, _params):
+            if method in {"get_state", "set_voltage_offset"}:
+                return state.to_dict()
+            if method == "get_telemetry":
+                return {
+                    "gpu": "gpu-0", "ts": 0.0, "awake": True,
+                    "temp_c": {"junction": 70.0, "edge": 60.0, "memory": 65.0},
+                    "power_w": 100.0, "fan_rpm": 1000.0, "fan_pwm_pct": 30.0,
+                    "clock_mhz": {"gfx": 2000.0, "mem": 1000.0},
+                    "busy_pct": 90.0, "vram_used_mb": 100.0, "voltage_mv": 1000.0,
+                }
+            return {}
+
+        async def close(self):
+            return None
+
+    monkeypatch.setattr(binner_module, "AsyncIpcClient", FakeClient)
+    runner = BinnerRunner("fake", "gpu-0", floor_mv=0, seconds=0.01, results_dir=str(tmp_path))
+    campaigns: list[CampaignRecord] = []
+    finished: list[object] = []
+    runner.campaign_finished.connect(campaigns.append)
+    runner.finished.connect(finished.append)
+    runner._persist = lambda campaign: str(tmp_path / "receipt.json")
+
+    async def suspended_restore(*_args):
+        restore_started.set()
+        await allow_restore.wait()
+        restore_completed.set()
+        return state, binner_module.RestoreOutcome(True, True, "Before", None)
+
+    runner._restore_pre_campaign_state = suspended_restore
+    task = asyncio.create_task(runner._run())
+    try:
+        await asyncio.wait_for(restore_started.wait(), timeout=1.0)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not restore_completed.is_set()
+        assert not campaigns and not finished
+        allow_restore.set()
+        await task
+    finally:
+        allow_restore.set()
+        runner.close()
+
+    assert restore_completed.is_set()
+    assert len(campaigns) == len(finished) == 1
+    assert campaigns[0].outcome == "aborted"
+    assert "cancelled during restore" in campaigns[0].errors
+    assert campaigns[0].restore.confirmed is True
+
+
 class _DaemonThread:
     """Runs one tunerd --mock instance on a dedicated thread/event loop
     (mirrors tests/test_ipc_bridge.py's _DaemonThread)."""

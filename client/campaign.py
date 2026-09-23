@@ -35,6 +35,8 @@ def _freeze(value: Any) -> Any:
         return MappingProxyType({str(key): _freeze(item) for key, item in value.items()})
     if isinstance(value, list) or isinstance(value, tuple):
         return tuple(_freeze(item) for item in value)
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("campaign values must be finite")
     if value is None or isinstance(value, (str, int, float, bool)):
         return value
     raise TypeError(f"campaign values must be JSON-safe, not {type(value).__name__}")
