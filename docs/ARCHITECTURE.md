@@ -17,6 +17,7 @@ radeontune/
 │       ├── __init__.py         # select_driver(mock, platform) -> BaseDriver
 │       ├── base.py             # BaseDriver ABC: list_gpus, limits, state, telemetry, set_* (sync, called from a thread executor)
 │       ├── linux_sysfs.py      # /sys/bus/pci + hwmon + pp_od_clk_voltage + power1_cap + pwm1 (PM-safe per SAFETY.md S2)
+│       ├── procfs_vram.py      # PM-safe VRAM-in-use aggregation from DRM fdinfo (/proc/<pid>/fdinfo/<fd>, SAFETY.md S7)
 │       ├── win_adlx.py         # AMD ADLX via ctypes (amdadlx64.dll), loaded lazily; DriverError/Unsupported when absent
 │       └── mock_driver.py      # dynamic emulator (SAFETY.md S6)
 ├── client/                     # RadeonTune (unprivileged)
