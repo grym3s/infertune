@@ -318,6 +318,7 @@ class BinnerRunner(QObject):
         restore = RestoreOutcome(False, False, None, "daemon connection was not established")
         campaign_errors: list[str] = []
         connected = False
+        refused_before_tuning = False
         daemon_info: dict[str, Any] = {}
         phase = "setup"
 
@@ -335,10 +336,22 @@ class BinnerRunner(QObject):
             raw_pre_state = await client.request(METHOD_GET_STATE, {"gpu": self.gpu})
             pre_campaign_state = GpuState.from_dict(raw_pre_state)
 
+            # A real daemon cannot pin a simulated load; without a workload
+            # command, the only honest source of load is an existing one the
+            # live throughput adapter measures. Refuse before touching any
+            # tunable rather than tuning an idle card.
+            use_mock_load = bool(daemon_info.get("mock"))
+            if not use_mock_load and not self.workload_cmd and isinstance(self.throughput, NullThroughput):
+                refused_before_tuning = True
+                raise ValueError(
+                    "no workload: this daemon is real and no workload command or live "
+                    "throughput adapter was configured; refusing to tune without a workload to measure"
+                )
+
             if self.warmup_s > 0:
                 phase = "warmup"
                 self.log.emit("binner: warming workload for %.3gs" % self.warmup_s)
-                if await self._warmup(client):
+                if await self._warmup(client, use_mock_load=use_mock_load):
                     self.log.emit("binner: stop requested during warmup")
                     self._stop_requested = True
 
@@ -384,7 +397,9 @@ class BinnerRunner(QObject):
                 if driver_error is None:
                     if self.workload_cmd:
                         workload_proc = await self._start_workload_process()
-                    else:
+                    elif use_mock_load:
+                        # A real daemon with a live throughput adapter just
+                        # monitors the existing workload; invent no load.
                         try:
                             await client.request(
                                 METHOD_MOCK_LOAD, {"gpu": self.gpu, "pct": MOCK_WORKLOAD_LOAD_PCT}
@@ -409,7 +424,7 @@ class BinnerRunner(QObject):
 
                     if self.workload_cmd:
                         await self._stop_workload_process(workload_proc)
-                    else:
+                    elif use_mock_load:
                         try:
                             await client.request(METHOD_MOCK_LOAD, {"gpu": self.gpu, "pct": None})
                         except JsonRpcError:
@@ -447,32 +462,41 @@ class BinnerRunner(QObject):
         finally:
             if connected:
                 phase = "restore"
-                try:
-                    (_final_state, restore), cancelled = await self._bounded_finalization(
-                        self._restore_pre_campaign_state(client, pre_campaign_state)
+                if refused_before_tuning:
+                    # Refused before any offset write: the honest restore is
+                    # no write at all. Every other connected path restores.
+                    restore = RestoreOutcome(
+                        False, False,
+                        pre_campaign_state.profile if pre_campaign_state is not None else None,
+                        "no offset was applied; nothing to restore",
                     )
-                    if cancelled:
+                else:
+                    try:
+                        (_final_state, restore), cancelled = await self._bounded_finalization(
+                            self._restore_pre_campaign_state(client, pre_campaign_state)
+                        )
+                        if cancelled:
+                            message = "cancelled during restore"
+                            campaign_errors.append(message)
+                            self._stop_requested = True
+                            self.log.emit(f"binner: {message}")
+                    except asyncio.CancelledError:
                         message = "cancelled during restore"
                         campaign_errors.append(message)
                         self._stop_requested = True
+                        restore = RestoreOutcome(
+                            True, False,
+                            pre_campaign_state.profile if pre_campaign_state is not None else None,
+                            message,
+                        )
                         self.log.emit(f"binner: {message}")
-                except asyncio.CancelledError:
-                    message = "cancelled during restore"
-                    campaign_errors.append(message)
-                    self._stop_requested = True
-                    restore = RestoreOutcome(
-                        True, False,
-                        pre_campaign_state.profile if pre_campaign_state is not None else None,
-                        message,
-                    )
-                    self.log.emit(f"binner: {message}")
-                except Exception as exc:  # transport failure must not skip finalization
-                    restore = RestoreOutcome(
-                        True, False,
-                        pre_campaign_state.profile if pre_campaign_state is not None else None,
-                        str(exc),
-                    )
-                if not restore.confirmed:
+                    except Exception as exc:  # transport failure must not skip finalization
+                        restore = RestoreOutcome(
+                            True, False,
+                            pre_campaign_state.profile if pre_campaign_state is not None else None,
+                            str(exc),
+                        )
+                if not restore.confirmed and restore.attempted:
                     message = f"failed to restore pre-campaign state: {restore.reason}"
                     campaign_errors.append(message)
                     self.error.emit(message)
@@ -544,13 +568,14 @@ class BinnerRunner(QObject):
         """An explicit abort wins; otherwise any campaign error is a failure."""
         return "aborted" if stop_requested else ("failed" if errors else "completed")
 
-    async def _warmup(self, client: AsyncIpcClient) -> bool:
+    async def _warmup(self, client: AsyncIpcClient, *, use_mock_load: bool) -> bool:
         """Run an unmeasured warmup, stopping promptly without leaving load set."""
         if self.workload_cmd:
             proc = await self._start_workload_process()
         else:
             proc = None
-            await client.request(METHOD_MOCK_LOAD, {"gpu": self.gpu, "pct": MOCK_WORKLOAD_LOAD_PCT})
+            if use_mock_load:
+                await client.request(METHOD_MOCK_LOAD, {"gpu": self.gpu, "pct": MOCK_WORKLOAD_LOAD_PCT})
         try:
             deadline = time.monotonic() + self.warmup_s
             while time.monotonic() < deadline:
@@ -561,7 +586,7 @@ class BinnerRunner(QObject):
         finally:
             if self.workload_cmd:
                 await self._stop_workload_process(proc)
-            else:
+            elif use_mock_load:
                 try:
                     await client.request(METHOD_MOCK_LOAD, {"gpu": self.gpu, "pct": None})
                 except JsonRpcError:

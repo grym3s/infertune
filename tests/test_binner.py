@@ -117,7 +117,7 @@ def test_cancellation_in_any_campaign_phase_still_emits_an_aborted_receipt(
             self.on_notification = None
 
         async def connect(self, **_kwargs):
-            return types.SimpleNamespace(to_dict=lambda: {"name": "fake"})
+            return types.SimpleNamespace(to_dict=lambda: {"name": "fake", "mock": True})
 
         async def request(self, method, _params):
             if phase == "measurement" and method == "get_telemetry":
@@ -199,7 +199,7 @@ async def test_outer_cancellation_waits_for_restore_before_receipt_or_signals(
             self.on_notification = None
 
         async def connect(self, **_kwargs):
-            return types.SimpleNamespace(to_dict=lambda: {"name": "fake"})
+            return types.SimpleNamespace(to_dict=lambda: {"name": "fake", "mock": True})
 
         async def request(self, method, _params):
             if method in {"get_state", "set_voltage_offset"}:
@@ -446,6 +446,114 @@ def test_sweep_stops_and_backs_off_on_unstable_step(qtbot, daemon_thread, tmp_pa
     # and a multiple of the step size off 0), never left mid-write.
     assert final.voltage_offset_mv <= 0
     assert final.voltage_offset_mv % 25 == 0
+
+
+_STATE0 = GpuState(
+    gpu="gpu-0", power_cap_w=None, voltage_offset_mv=0, clock_offset_mhz=None,
+    fan=FanState(mode="auto", pwm_pct=None, curve=None), profile="Before",
+    runtime_pm=RuntimePmState(status="active", control="auto"), stock=True, ts=0.0,
+)
+_TEL0 = {
+    "gpu": "gpu-0", "ts": 0.0, "awake": True,
+    "temp_c": {"junction": 70.0, "edge": 60.0, "memory": 65.0},
+    "power_w": 100.0, "fan_rpm": 1000.0, "fan_pwm_pct": 30.0,
+    "clock_mhz": {"gfx": 2000.0, "mem": 1000.0},
+    "busy_pct": 90.0, "vram_used_mb": 100.0, "voltage_mv": 1000.0,
+}
+
+
+class _RecordingFakeClient:
+    """Fake transport recording every RPC; `mock` controls the hello reply."""
+
+    mock = True
+    init: list = []
+
+    def __init__(self, *_args, **_kwargs):
+        self.on_notification = None
+        self.calls = _RecordingFakeClient.init[0]
+
+    async def connect(self, **_kwargs):
+        return types.SimpleNamespace(to_dict=lambda: {"name": "fake", "mock": self.mock})
+
+    async def request(self, method, _params):
+        self.calls.append(method)
+        if method == "get_state" or method == "set_voltage_offset":
+            return _STATE0.to_dict()
+        if method == "get_telemetry":
+            return dict(_TEL0)
+        return {}
+
+    async def close(self):
+        return None
+
+
+def _run_fake_sweep(qtbot, monkeypatch, tmp_path, mock, **runner_kwargs):
+    import client.binner as binner_module
+
+    calls: list[str] = []
+    _RecordingFakeClient.init = [calls]
+    _RecordingFakeClient.mock = mock
+    monkeypatch.setattr(binner_module, "AsyncIpcClient", _RecordingFakeClient)
+    runner = BinnerRunner(
+        "fake", "gpu-0", floor_mv=0, step_mv=25, seconds=0.01,
+        results_dir=str(tmp_path), **runner_kwargs,
+    )
+    campaigns: list[CampaignRecord] = []
+    finished: list[object] = []
+    runner.campaign_finished.connect(campaigns.append)
+    runner.finished.connect(finished.append)
+    runner._persist = lambda campaign: str(tmp_path / "receipt.json")
+    try:
+        asyncio.run(runner._run())
+    finally:
+        runner.close()
+    return calls, campaigns[0], finished[0]
+
+
+def test_real_daemon_with_live_adapter_monitors_without_mock_load(qtbot, monkeypatch, tmp_path):
+    """A real daemon plus a live throughput source must never receive mock_load."""
+    calls, campaign, profile = _run_fake_sweep(
+        qtbot, monkeypatch, tmp_path, mock=False,
+        warmup_s=0.01, throughput=_ScriptedThroughput([10.0]),
+    )
+    assert "mock_load" not in calls
+    assert "get_telemetry" in calls
+    assert campaign.outcome == "completed"
+    assert campaign.samples[0].tokens_per_s == pytest.approx(10.0)
+    assert profile is not None
+
+
+def test_real_daemon_without_workload_refuses_before_touching_offset(qtbot, monkeypatch, tmp_path):
+    """No command and no live adapter on a real daemon: refuse, error, restore; never tune."""
+    calls, campaign, profile = _run_fake_sweep(qtbot, monkeypatch, tmp_path, mock=False)
+    assert calls[0] == "get_state"
+    assert "set_voltage_offset" not in calls
+    assert "mock_load" not in calls
+    assert campaign.outcome == "failed"
+    assert any("no workload" in err for err in campaign.errors)
+    # Nothing was applied, so the honest restore record says nothing was
+    # attempted — no write to a daemon the campaign never touched.
+    assert campaign.restore.attempted is False
+    assert campaign.restore.reason == "no offset was applied; nothing to restore"
+    assert profile is None
+
+
+def test_real_daemon_refusal_covers_warmup_phase(qtbot, monkeypatch, tmp_path):
+    """The refusal must fire even when warmup would have run first."""
+    calls, campaign, _profile = _run_fake_sweep(
+        qtbot, monkeypatch, tmp_path, mock=False, warmup_s=0.05,
+    )
+    assert "mock_load" not in calls
+    assert "set_voltage_offset" not in calls
+    assert campaign.outcome == "failed"
+
+
+def test_mock_daemon_retains_mock_load(qtbot, monkeypatch, tmp_path):
+    """The mock daemon keeps the mock_load seam (regression guard)."""
+    calls, campaign, profile = _run_fake_sweep(qtbot, monkeypatch, tmp_path, mock=True)
+    assert calls.count("mock_load") == 2  # pin and release
+    assert campaign.outcome == "completed"
+    assert profile is not None
 
 
 class _RampedMetrics:
