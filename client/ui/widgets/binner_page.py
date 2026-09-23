@@ -97,6 +97,11 @@ class BinnerPage(QWidget):
         self._gpu = gpu
 
     @property
+    def gpu(self) -> str:
+        """The explicit GPU a future sweep will target."""
+        return self._gpu
+
+    @property
     def workload_selection(self) -> WorkloadSelection | None:
         return self._workload_selection
 

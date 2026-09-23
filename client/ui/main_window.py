@@ -244,6 +244,8 @@ class DaemonPage(QWidget):
     #: makes, so the Dashboard's power pill can honestly say "held awake"
     #: without issuing a request of its own and without reading anything.
     guard_state = Signal(object)
+    #: Full additive daemon status for read-only workload correlation.
+    status_report = Signal(object)
 
     def __init__(
         self,
@@ -315,6 +317,7 @@ class DaemonPage(QWidget):
         self._bridge.call(METHOD_DAEMON_STATUS, {}, self._on_status, self._on_error)
 
     def _on_status(self, status: dict) -> None:
+        self.status_report.emit(status)
         watchdog = status["watchdog"]
         self.status_label.setText(
             f"uptime_s: {status['uptime_s']:.1f}\n"
@@ -722,6 +725,7 @@ class MainWindow(QMainWindow):
         # "held awake" rides on the daemon_status poll the Daemon page
         # already makes; the Dashboard issues no request of its own for it.
         self.daemon_page.guard_state.connect(self._on_guard_state)
+        self.daemon_page.status_report.connect(self.models_page.set_daemon_status)
         # The suspended share is the product's headline claim, and the
         # Dashboard cannot measure it: this forwards the number the Sleep
         # card read on an explicit Refresh, so the Dashboard renders it

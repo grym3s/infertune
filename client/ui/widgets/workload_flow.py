@@ -57,6 +57,7 @@ class WorkloadFlow(QWidget):
         identity = selection.identity
         self.binner.set_workload(selection)
         if identity.gpu.gpu is not None:
+            self.binner.set_gpu(identity.gpu.gpu)
             self.headroom.set_gpu(identity.gpu.gpu)
         correlation = identity.gpu.confidence
         reason = f": {identity.gpu.reason}" if identity.gpu.reason else ""

@@ -41,7 +41,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ...discovery import DEFAULT_PROC_ROOT, MAX_DISCOVERED_ENDPOINTS
+from ...discovery import DEFAULT_PROC_ROOT, MAX_DISCOVERED_ENDPOINTS, scan_listening_sockets
 from ...discovery import ListeningEndpoint
 from ...models import (
     DEFAULT_SCAN_BUDGET_S,
@@ -158,8 +158,10 @@ class ModelsPage(QWidget):
             discover = base_urls is None or not seeds
         self._discover = bool(discover)
         self._seeds: tuple[str, ...] = tuple(str(url) for url in seeds)
+        self._proc_root = proc_root
         self._last_result: ScanResult | None = None
         self._identities: dict[str, object] = {}
+        self._daemon_status: dict | None = None
         self._scan_task: _ScanTask | None = None
 
         if scanner is not None:
@@ -211,6 +213,14 @@ class ModelsPage(QWidget):
         self.refresh_button.setEnabled(False)
         self.status_label.setText("Scanning for local model servers...")
         QThreadPool.globalInstance().start(task)
+
+    def set_daemon_status(self, status: dict) -> None:
+        """Cache daemon-provided process correlation for the next selection.
+
+        This is evidence supplied by the daemon's existing status poll; it
+        causes no daemon call and no hardware write from the Models page.
+        """
+        self._daemon_status = dict(status) if isinstance(status, dict) else None
 
     @property
     def last_result(self) -> ScanResult | None:
@@ -276,8 +286,11 @@ class ModelsPage(QWidget):
 
     def _render(self, result: ScanResult) -> None:
         self._last_result = result
+        listeners = scan_listening_sockets(self._proc_root).endpoints
+        endpoints = {endpoint.base_url: endpoint for endpoint in listeners}
         self._identities = {
-            server.base_url: self._identity_for(server) for server in result.model_servers
+            server.base_url: self._identity_for(server, endpoints.get(server.base_url))
+            for server in result.model_servers
         }
         self.table.setRowCount(0)
         for server in result.servers:
@@ -285,16 +298,17 @@ class ModelsPage(QWidget):
         self.status_label.setText(result.status_text)
         self.detail_label.setText(self._detail_text(result))
 
-    @staticmethod
-    def _identity_for(server: DiscoveredServer):
+    def _identity_for(self, server: DiscoveredServer, scanned_endpoint: ListeningEndpoint | None):
         """Make an identity from the scan itself; no seed/default is selected."""
         from urllib.parse import urlsplit
 
         parts = urlsplit(server.base_url)
         host = parts.hostname or "127.0.0.1"
         port = parts.port or (443 if parts.scheme == "https" else 80)
-        endpoint = ListeningEndpoint("tcp6" if ":" in host else "tcp", host, port)
-        return build_workload_identity(server, endpoint)
+        endpoint = scanned_endpoint or ListeningEndpoint("tcp6" if ":" in host else "tcp", host, port)
+        return build_workload_identity(
+            server, endpoint, proc_root=self._proc_root, daemon_status=self._daemon_status
+        )
 
     def _emit_selected_workload(self) -> None:
         rows = self.table.selectionModel().selectedRows() if self.table.selectionModel() else []

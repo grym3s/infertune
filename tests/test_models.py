@@ -453,6 +453,41 @@ def test_models_page_emits_only_a_currently_scanned_workload(qtbot):
         server.stop()
 
 
+def test_models_page_selection_keeps_scan_socket_and_cached_gpu_evidence(qtbot, tmp_path):
+    """Selection carries the listener inode from this scan into procfs correlation."""
+    server = _FakeServer()
+    server.routes = _healthy_routes(["model-a"], [False], role="router", build="b1")
+    server.start()
+    try:
+        inode = 24176
+        net = tmp_path / "net"
+        net.mkdir()
+        (net / "tcp").write_text(
+            "sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n"
+            f"0: 0100007F:{server.port:04X} 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 {inode} 1 000000004be7c2ae 100 0 0 10 0\n"
+        )
+        (net / "tcp6").write_text("sl local_address rem_address st\n")
+        fd = tmp_path / "42" / "fd"
+        fd.mkdir(parents=True)
+        (fd / "3").symlink_to(f"socket:[{inode}]")
+        (tmp_path / "42" / "cmdline").write_bytes(b"server\0")
+        (tmp_path / "42" / "exe").symlink_to("/usr/bin/server")
+
+        page = ModelsPage(base_urls=(), discover=True, proc_root=str(tmp_path))
+        qtbot.addWidget(page)
+        page.set_daemon_status({"runtime_evidence": {"GPU 7": {"pids": [42]}}})
+        page.refresh()
+        with qtbot.waitSignal(page.workload_selected, timeout=1000) as emitted:
+            page.table.selectRow(0)
+        identity = emitted.args[0].identity
+        assert identity.process.value is not None, identity.process.reason
+        assert identity.process.value.pid == 42
+        assert identity.gpu.gpu == "GPU 7"
+        assert identity.gpu.confidence == "verified"
+    finally:
+        server.stop()
+
+
 def test_models_page_refresh_button_reprobes(qtbot):
     server = _FakeServer()
     server.routes = _healthy_routes(["model-a"], [False], role="router", build="b1")
