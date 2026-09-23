@@ -23,6 +23,7 @@ from client.regression import (
     extract_baseline,
     load_baseline,
     save_baseline,
+    verdict_label,
 )
 
 GPU = "0000:03:00.0"
@@ -354,6 +355,26 @@ def test_compare_refuses_to_mix_the_proxy_with_real_throughput():
     assert verdict.drift_fraction is None
     assert verdict.degraded is False
     assert "not comparable" in verdict.reason.lower()
+
+
+@pytest.mark.parametrize(
+    ("drift", "label"), [(0.02, "healthy"), (-0.07, "warning"), (-0.15, "regressed")],
+)
+def test_verdict_label_distinguishes_healthy_warning_and_regressed(drift, label):
+    baseline = make_baseline(score=100.0)
+    assert verdict_label(compare(baseline, make_baseline(score=100.0 * (1 + drift)))) == label
+
+
+@pytest.mark.parametrize("field", ("gpu", "model_identity", "hardware_identity", "source"))
+def test_compare_refuses_different_measurement_identity(field):
+    baseline = make_baseline(source="campaign-a")
+    current = make_baseline(source="campaign-a")
+    baseline = Baseline(**{**baseline.__dict__, "model_identity": "model-a", "hardware_identity": "R9700"})
+    current = Baseline(**{**current.__dict__, "model_identity": "model-a", "hardware_identity": "R9700"})
+    changed = {**current.__dict__, field: "different"}
+    verdict = compare(baseline, Baseline(**changed))
+    assert verdict_label(verdict) == "not-comparable"
+    assert field.split("_")[0] in verdict.reason.lower()
 
 
 def test_compare_zero_or_missing_baseline_score_is_not_compared():

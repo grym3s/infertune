@@ -118,10 +118,15 @@ class Baseline:
     score: float
     recorded_at: float
     source: str
+    # Optional identities preserve compatibility with baselines written before
+    # campaign provenance existed.  When known, they make comparison fail
+    # closed instead of comparing measurements from different environments.
+    model_identity: str | None = None
+    hardware_identity: str | None = None
 
     def to_dict(self) -> dict:
         """Return a plain, JSON-serialisable dict of this baseline."""
-        return {
+        data = {
             "gpu": str(self.gpu),
             "voltage_offset_mv": (
                 None if self.voltage_offset_mv is None else int(self.voltage_offset_mv)
@@ -132,6 +137,11 @@ class Baseline:
             "recorded_at": float(self.recorded_at),
             "source": str(self.source),
         }
+        if self.model_identity is not None:
+            data["model_identity"] = self.model_identity
+        if self.hardware_identity is not None:
+            data["hardware_identity"] = self.hardware_identity
+        return data
 
 
 @dataclass(frozen=True)
@@ -272,6 +282,22 @@ def compare(
     effective = _coerce_number(threshold)
     effective = abs(effective) if effective is not None else DEFAULT_DRIFT_THRESHOLD
 
+    for label, recorded, observed in (
+        ("GPU", baseline.gpu, current.gpu),
+        ("model", baseline.model_identity, current.model_identity),
+        ("hardware", baseline.hardware_identity, current.hardware_identity),
+        ("source", baseline.source, current.source),
+    ):
+        # Unknown legacy identity is not invented.  A known mismatch is an
+        # explicit refusal, never a potentially misleading drift verdict.
+        if recorded is not None and observed is not None and recorded != observed:
+            return DriftVerdict(
+                compared=False, drift_fraction=None, threshold=effective,
+                degraded=False, improved=False,
+                reason=(f"Not comparable: {label} identity differs between the "
+                        f"baseline ({recorded!r}) and current measurement ({observed!r})."),
+            )
+
     if baseline.score_key != current.score_key:
         reason = (
             f"Not comparable: the baseline was recorded on score key "
@@ -395,6 +421,17 @@ def compare(
     )
 
 
+def verdict_label(verdict: DriftVerdict) -> str:
+    """Render the four review labels without discarding the detailed reason."""
+    if not verdict.compared:
+        return "not-comparable"
+    if verdict.degraded:
+        return "regressed"
+    if verdict.drift_fraction is not None and verdict.drift_fraction < 0:
+        return "warning"
+    return "healthy"
+
+
 def baseline_path(gpu: str, directory: str) -> str:
     """Return the absolute path of the baseline file for ``gpu``.
 
@@ -464,6 +501,8 @@ def _baseline_from_dict(data: Any) -> Baseline | None:
         score=score,
         recorded_at=recorded_at,
         source=source,
+        model_identity=data.get("model_identity") if isinstance(data.get("model_identity"), str) else None,
+        hardware_identity=data.get("hardware_identity") if isinstance(data.get("hardware_identity"), str) else None,
     )
 
 
