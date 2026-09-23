@@ -50,10 +50,14 @@ def baseline_from_campaign(record: CampaignRecord, *, recorded_at: float) -> Bas
     source = provenance.get("source")
     if not isinstance(source, str) or not source:
         return None
+    adapter_identity = record.workload.get("throughput_source")
+    if not isinstance(adapter_identity, str) or not adapter_identity:
+        adapter_identity = None
     return Baseline(
         gpu=gpu, voltage_offset_mv=proposal.get("voltage_offset_mv"),
         power_cap_w=proposal.get("power_cap_w"), score_key=score_key, score=float(score),
         recorded_at=recorded_at, source=source,
+        adapter_identity=adapter_identity,
         model_identity=_identity(record.workload), hardware_identity=_identity(record.hardware),
     )
 
@@ -91,8 +95,14 @@ class OptimizationController:
 
     async def adopt_proposal(self) -> AdoptionReceipt:
         record, proposal, gpu = self._proposal_and_gpu()
+        if record.outcome != "completed":
+            raise ValueError("refusing adoption because campaign was not completed")
         if not record.restore.confirmed:
             raise ValueError("refusing adoption because campaign restore was not confirmed")
+        adopted_at = float(self._now())
+        baseline = baseline_from_campaign(record, recorded_at=adopted_at)
+        if baseline is None:
+            raise ValueError("confirmed adoption lacks a comparable measured baseline")
         saved = await self.rpc.request(METHOD_SAVE_PROFILE, {"profile": proposal})
         if not isinstance(saved, Mapping):
             raise ValueError("daemon returned an invalid saved profile")
@@ -109,11 +119,8 @@ class OptimizationController:
         name = saved.get("name")
         if not isinstance(name, str) or not name:
             raise ValueError("saved proposal has no profile name")
-        receipt = AdoptionReceipt(record.id, name, True, float(self._now()))
+        receipt = AdoptionReceipt(record.id, name, True, adopted_at)
         self.record = dataclasses.replace(record, adoption=receipt.to_dict())
-        baseline = baseline_from_campaign(self.record, recorded_at=receipt.adopted_at)
-        if baseline is None:
-            raise ValueError("confirmed adoption lacks a comparable measured baseline")
         save_baseline(baseline, self.baseline_directory)
         return receipt
 

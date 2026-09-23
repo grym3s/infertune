@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import dataclasses
+
 import pytest
 
 from client.campaign import (
     CAMPAIGN_SCHEMA_VERSION, CampaignRecord, CampaignSample, CampaignSpec,
     RestoreOutcome, finalise_campaign,
 )
-from client.optimization import OptimizationController
+from client.optimization import OptimizationController, baseline_from_campaign
+from client.regression import compare
 from shared.protocol import METHOD_APPLY_PROFILE, METHOD_SAVE_PROFILE
 
 
@@ -30,11 +33,11 @@ class FakeRpc:
         raise AssertionError(method)
 
 
-def campaign() -> CampaignRecord:
+def campaign(campaign_id: str = "c1", *, throughput_source: str = "metrics") -> CampaignRecord:
     return finalise_campaign(CampaignRecord(
-        schema_version=CAMPAIGN_SCHEMA_VERSION, id="c1",
+        schema_version=CAMPAIGN_SCHEMA_VERSION, id=campaign_id,
         spec=CampaignSpec("AI", 0, 1, 0, 1, False, 90),
-        workload={"model_ids": ["model-a"], "throughput_source": "metrics"},
+        workload={"model_ids": ["model-a"], "throughput_source": throughput_source},
         hardware={"gpu": "gpu-0", "device": "R9700"}, driver={"name": "mock"},
         profile_inputs={"power_cap_w": 200}, randomized_order=[-20], seed=1,
         samples=[CampaignSample(0, -20, 0, True, True, 190, 70, tokens_per_joule=5.0)],
@@ -70,3 +73,55 @@ async def test_adopt_saves_applies_confirms_and_then_creates_baseline(tmp_path):
     with pytest.raises(TypeError):
         controller.record.adoption["readback_confirmed"] = False
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ("aborted", "failed"))
+async def test_adopt_refuses_non_completed_campaign_before_daemon_calls(tmp_path, outcome):
+    rpc = FakeRpc()
+    controller = OptimizationController(rpc, str(tmp_path), now=lambda: 100.0)
+    controller.review(dataclasses.replace(campaign(), outcome=outcome))
+
+    with pytest.raises(ValueError, match="completed"):
+        await controller.adopt_proposal()
+
+    assert rpc.calls == []
+
+
+@pytest.mark.asyncio
+async def test_adopt_validates_baseline_before_saving_or_applying_profile(tmp_path):
+    rpc = FakeRpc()
+    controller = OptimizationController(rpc, str(tmp_path), now=lambda: 100.0)
+    unusable = dataclasses.replace(
+        campaign(),
+        proposed_profile={
+            "name": "invalid-baseline", "power_cap_w": 200,
+            "voltage_offset_mv": -20, "clock_offset_mhz": None,
+            "provenance": {"source": "campaign-c1.json", "score_key": "tokens_per_joule", "score_value": 0},
+        },
+    )
+    controller.review(unusable)
+
+    with pytest.raises(ValueError, match="comparable measured baseline"):
+        await controller.adopt_proposal()
+
+    assert rpc.calls == []
+
+
+def test_campaign_baselines_compare_across_evidence_files_for_same_workload_adapter():
+    baseline = baseline_from_campaign(campaign("campaign-a"), recorded_at=100.0)
+    current = baseline_from_campaign(campaign("campaign-b"), recorded_at=200.0)
+
+    assert baseline is not None and current is not None
+    assert baseline.source != current.source
+    assert baseline.adapter_identity == current.adapter_identity == "metrics"
+    assert compare(baseline, current).compared is True
+
+
+def test_campaign_baselines_refuse_different_workload_adapters():
+    baseline = baseline_from_campaign(campaign("campaign-a", throughput_source="metrics-a"), recorded_at=100.0)
+    current = baseline_from_campaign(campaign("campaign-b", throughput_source="metrics-b"), recorded_at=200.0)
+
+    assert baseline is not None and current is not None
+    verdict = compare(baseline, current)
+    assert verdict.compared is False
+    assert "adapter" in verdict.reason.lower()

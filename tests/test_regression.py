@@ -365,12 +365,12 @@ def test_verdict_label_distinguishes_healthy_warning_and_regressed(drift, label)
     assert verdict_label(compare(baseline, make_baseline(score=100.0 * (1 + drift)))) == label
 
 
-@pytest.mark.parametrize("field", ("gpu", "model_identity", "hardware_identity", "source"))
+@pytest.mark.parametrize("field", ("gpu", "adapter_identity", "model_identity", "hardware_identity"))
 def test_compare_refuses_different_measurement_identity(field):
     baseline = make_baseline(source="campaign-a")
     current = make_baseline(source="campaign-a")
-    baseline = Baseline(**{**baseline.__dict__, "model_identity": "model-a", "hardware_identity": "R9700"})
-    current = Baseline(**{**current.__dict__, "model_identity": "model-a", "hardware_identity": "R9700"})
+    baseline = Baseline(**{**baseline.__dict__, "adapter_identity": "metrics", "model_identity": "model-a", "hardware_identity": "R9700"})
+    current = Baseline(**{**current.__dict__, "adapter_identity": "metrics", "model_identity": "model-a", "hardware_identity": "R9700"})
     changed = {**current.__dict__, field: "different"}
     verdict = compare(baseline, Baseline(**changed))
     assert verdict_label(verdict) == "not-comparable"

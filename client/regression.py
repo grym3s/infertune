@@ -106,9 +106,10 @@ class Baseline:
 
     ``score_key`` says which column ``score`` was taken from, so a later
     comparison can refuse to mix a proxy with real throughput. ``source``
-    records where the baseline came from (a sweep file name) for the user's
-    benefit, and ``recorded_at`` is epoch seconds so a degraded verdict can
-    name the moment it is measuring against.
+    records the evidence file for the user's benefit; ``adapter_identity``
+    is the stable workload adapter identifier used for comparison.
+    ``recorded_at`` is epoch seconds so a degraded verdict can name the
+    moment it is measuring against.
     """
 
     gpu: str
@@ -118,6 +119,7 @@ class Baseline:
     score: float
     recorded_at: float
     source: str
+    adapter_identity: str | None = None
     # Optional identities preserve compatibility with baselines written before
     # campaign provenance existed.  When known, they make comparison fail
     # closed instead of comparing measurements from different environments.
@@ -141,6 +143,8 @@ class Baseline:
             data["model_identity"] = self.model_identity
         if self.hardware_identity is not None:
             data["hardware_identity"] = self.hardware_identity
+        if self.adapter_identity is not None:
+            data["adapter_identity"] = self.adapter_identity
         return data
 
 
@@ -284,9 +288,9 @@ def compare(
 
     for label, recorded, observed in (
         ("GPU", baseline.gpu, current.gpu),
+        ("adapter", baseline.adapter_identity, current.adapter_identity),
         ("model", baseline.model_identity, current.model_identity),
         ("hardware", baseline.hardware_identity, current.hardware_identity),
-        ("source", baseline.source, current.source),
     ):
         # Unknown legacy identity is not invented.  A known mismatch is an
         # explicit refusal, never a potentially misleading drift verdict.
@@ -503,6 +507,7 @@ def _baseline_from_dict(data: Any) -> Baseline | None:
         source=source,
         model_identity=data.get("model_identity") if isinstance(data.get("model_identity"), str) else None,
         hardware_identity=data.get("hardware_identity") if isinstance(data.get("hardware_identity"), str) else None,
+        adapter_identity=data.get("adapter_identity") if isinstance(data.get("adapter_identity"), str) else None,
     )
 
 
