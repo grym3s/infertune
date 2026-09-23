@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QFrame, QLabel, QScrollArea, QVBoxLayout, QWidget
 
 from ...workload_identity import WorkloadSelection
+from .. import tokens
+from ..primitives import Card
 
 
 class WorkloadFlow(QWidget):
@@ -15,16 +17,40 @@ class WorkloadFlow(QWidget):
         self.models = models
         self.headroom = headroom
         self.binner = binner
-        layout = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        outer.addWidget(scroll)
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(tokens.SPACE_2, tokens.SPACE_2, tokens.SPACE_2, tokens.SPACE_2)
+        layout.setSpacing(tokens.CARD_GAP)
+        selection_card = Card("Selected workload", dense=True)
         self.correlation_label = QLabel("No workload selected.")
         self.correlation_label.setWordWrap(True)
         self.evidence_label = QLabel("Select a scanned model server to inspect its evidence.")
         self.evidence_label.setWordWrap(True)
-        layout.addWidget(self.correlation_label)
-        layout.addWidget(self.evidence_label)
-        layout.addWidget(models)
-        layout.addWidget(headroom)
-        layout.addWidget(binner)
+        selection_card.body.addWidget(self.correlation_label)
+        selection_card.body.addWidget(self.evidence_label)
+        layout.addWidget(selection_card)
+        for title, widget, note in (
+            ("Models: what is resident", models, "probed on demand; nothing here is inferred"),
+            ("Headroom: what still fits", headroom, "the eviction guard's own measurement"),
+            ("Binner: what was measured", binner, "a sweep writes only through the daemon"),
+        ):
+            card = Card(title, dense=True)
+            heading = getattr(widget, "heading", None)
+            if heading is not None:
+                heading.setVisible(False)
+            card.body.addWidget(widget)
+            card.set_note(note)
+            layout.addWidget(card)
+        layout.addStretch(1)
+        scroll.setWidget(content)
+        self.scroll_area = scroll
+        self.content = content
         models.workload_selected.connect(self.select)
 
     def select(self, selection: WorkloadSelection) -> None:

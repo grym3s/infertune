@@ -79,3 +79,8 @@ def test_unavailable_gpu_never_retargets_headroom_to_an_implicit_default(flow):
     flow.select(selection)
     assert flow.headroom.gpu == "GPU 9"
     assert "process maps to multiple gpus" in flow.correlation_label.text().lower()
+
+
+def test_workload_flow_stays_shrinkable_while_its_tall_cards_scroll(flow):
+    """A non-current Workload page must not raise the window minimum height."""
+    assert flow.minimumSizeHint().height() < 608
