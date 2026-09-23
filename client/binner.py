@@ -65,6 +65,7 @@ from PySide6.QtCore import QObject, QThread, Signal, Slot
 from shared.protocol import (
     GpuState,
     JsonRpcError,
+    METHOD_DAEMON_STATUS,
     METHOD_GET_STATE,
     METHOD_GET_TELEMETRY,
     METHOD_MOCK_LOAD,
@@ -500,6 +501,14 @@ class BinnerRunner(QObject):
                     message = f"failed to restore pre-campaign state: {restore.reason}"
                     campaign_errors.append(message)
                     self.error.emit(message)
+            reapply_history: list | None = None
+            try:
+                status = await client.request(METHOD_DAEMON_STATUS, {})
+                evidence = status.get("runtime_evidence", {}).get(self.gpu)
+                if isinstance(evidence, dict):
+                    reapply_history = list(evidence.get("reapply_history", []))
+            except Exception:  # noqa: BLE001 - re-apply evidence is supplementary
+                pass
             try:
                 phase = "close"
                 _unused, cancelled = await self._bounded_finalization(client.close())
@@ -518,6 +527,7 @@ class BinnerRunner(QObject):
             outcome = self._campaign_outcome(self._stop_requested, campaign_errors)
             campaign = self._campaign_record(
                 results, pre_campaign_state, daemon_info, restore, campaign_errors, outcome, started_at,
+                reapply_history,
             )
             campaign = finalise_campaign(campaign)
             profile = None
@@ -614,6 +624,7 @@ class BinnerRunner(QObject):
     def _campaign_record(
         self, results: list[BinnerStepResult], pre_state: GpuState | None, daemon_info: dict[str, Any],
         restore: RestoreOutcome, errors: list[str], outcome: str, started_at: str,
+        reapply_history: list | None = None,
     ) -> CampaignRecord:
         plan = self._measurement_plan()
         samples = tuple(
@@ -628,6 +639,9 @@ class BinnerRunner(QObject):
                 error=result.driver_error or result.watchdog_event,
             ) for result in results
         )
+        analysis: dict[str, Any] = {}
+        if reapply_history is not None:
+            analysis["reapply_history"] = reapply_history
         return CampaignRecord(
             schema_version=CAMPAIGN_SCHEMA_VERSION,
             id=datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%f"),
@@ -640,6 +654,7 @@ class BinnerRunner(QObject):
             errors=tuple(errors), outcome=outcome, restore=restore, started_at=started_at,
             finished_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
             pre_campaign_state=pre_state.to_dict() if pre_state is not None else {},
+            analysis=analysis,
         )
 
     def _measurement_plan(self) -> list[tuple[int, int]]:

@@ -367,6 +367,12 @@ def finalise_campaign(record: CampaignRecord) -> CampaignRecord:
         )
         proposal = profile.to_dict()
 
+    # Re-apply history is observed evidence the runner captured from the
+    # daemon; recomputing analysis must not erase it. Absent stays absent —
+    # the report renders that as unavailable, never as "nothing re-applied".
+    if "reapply_history" in record.analysis:
+        analysis["reapply_history"] = record.analysis["reapply_history"]
+
     data = record.to_dict()
     data["analysis"] = analysis
     data["proposed_profile"] = proposal
