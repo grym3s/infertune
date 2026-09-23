@@ -49,9 +49,10 @@ state file alone cannot identify a live sibling, so it is corroboration only.
 5. A non-refused startup then selects the driver at `daemon/tunerd.py:211`,
    wires the watchdog to IPC notifications at `daemon/tunerd.py:220`, and
    starts watchdog then server at `daemon/tunerd.py:244`.
-6. The watchdog starts by adopting only recorded PM holds and recovering state
-   (`daemon/watchdog.py:382`); its run loop logs ordinary, wake, and guard
-   check failures while continuing (`daemon/watchdog.py:610`).
+6. The watchdog starts by adopting only recorded PM holds or an exact
+   transaction-tagged installer handover, synchronously establishes
+   fail-closed guard readiness, then recovers state
+   (`daemon/watchdog.py:406-450`, `daemon/watchdog.py:488-532`).
 
 ## If you change this
 

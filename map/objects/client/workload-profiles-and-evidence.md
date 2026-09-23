@@ -26,7 +26,7 @@ and its source adapters only read HTTP/files. A missing measurement stays
 - `ModelsPage` is wired into the Workload page and, by default, scans candidate
   listeners in a Qt thread-pool; `ModelServerScanner` reports only identified
   model servers and never accesses the daemon or render node.
-  Citations: `client/ui/main_window.py:595`, `client/ui/main_window.py:608`, `client/ui/widgets/models_page.py:121`, `client/models.py:1`
+  Citations: `client/ui/main_window.py:659-674`, `client/ui/widgets/models_page.py:121`, `client/models.py:1`
 - `BinnerPage` builds a `BinnerRunner` from user settings and can save its
   returned profile through `save_profile`; the save acknowledgement explicitly
   is not a device read-back or an apply.
@@ -62,7 +62,7 @@ and its source adapters only read HTTP/files. A missing measurement stays
 ## If you change this
 
 - **Hits:** Workload-page composition and Binner controls
-  (`client/ui/main_window.py:608`, `client/ui/widgets/binner_page.py:202`);
+  (`client/ui/main_window.py:659-674`, `client/ui/widgets/binner_page.py:202`);
   sweep sequencing/restore and its JSON schema (`client/binner.py:296`,
   `client/binner.py:641`); throughput adapter semantics (`client/workload.py:181`);
   model-scan identity/budgets (`client/models.py:105`); profile provenance or

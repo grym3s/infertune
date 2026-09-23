@@ -34,31 +34,25 @@ make a held GPU look idle and permit the eviction freeze.
 
 ## Steps
 
-1. `daemon/drivers/linux_sysfs.py:1823` refuses a sleeping mutation without
-   `wake`; with it, `daemon/drivers/linux_sysfs.py:1844` resumes the card.
-2. `daemon/drivers/linux_sysfs.py:1773` writes a momentary hold and waits for
-   `runtime_status=active`; `daemon/drivers/linux_sysfs.py:1800` releases it
-   on a failed wake, while `daemon/drivers/linux_sysfs.py:1832` releases it on
-   context exit after the mutation.
-3. `daemon/watchdog.py:1294` first checks PM state without waking a suspended
-   GPU; `daemon/watchdog.py:1321` takes PM-safe VRAM/GTT measurements only
-   when awake, then `daemon/watchdog.py:1354` evaluates the guard.
-4. `shared/safety.py:516` engages at the configured GTT margin and
-   `shared/safety.py:568` releases only at the lower hysteresis threshold;
-   an unavailable input preserves an existing hold at `shared/safety.py:541`.
-5. On a changed decision, `daemon/watchdog.py:1386` applies the guard hold or
-   `daemon/watchdog.py:1398` releases it. The driver-owned reference counting
-   keeps this separate from the mutation hold (`daemon/watchdog.py:1203`).
-6. At shutdown, `daemon/watchdog.py:506` remeasures; `daemon/watchdog.py:521`
-   keeps an unsafe or incomplete hold for the next daemon, otherwise
-   `daemon/watchdog.py:535` releases it. Startup adopts only its recorded
-   hold (`daemon/watchdog.py:411`, `daemon/state.py:184`) and leaves an
-   unproven external hold untouched (`daemon/watchdog.py:480`).
+1. `daemon/drivers/linux_sysfs.py:1873-1902` refuses a sleeping mutation
+   without `wake`; with it, `daemon/drivers/linux_sysfs.py:1824-1871` takes a
+   temporary hold, waits for active, and releases it on every failed wake.
+2. `daemon/watchdog.py:1290-1577` first checks PM state without waking a
+   suspended GPU, takes PM-safe VRAM/GTT measurements only when awake, then
+   evaluates and applies the guard decision.
+4. `shared/safety.py:506-575` engages at the configured GTT margin and
+   releases only at the lower hysteresis threshold; an unavailable input
+   preserves an existing hold at `shared/safety.py:541-563`.
+5. The driver reference-counts guard and mutation holds separately
+   (`daemon/drivers/linux_sysfs.py:1214-1294`).
+6. At startup, the watchdog adopts only its recorded hold or the exact
+   transaction-tagged installer handover; it leaves an unproven external hold
+   untouched (`daemon/watchdog.py:488-532`, `daemon/state.py:213-258`).
 7. Separately, wake detection invokes reapply in the watchdog loop
-   (`daemon/watchdog.py:616`); the power-cap path verifies before rewriting
-   (`daemon/watchdog.py:1147`, `daemon/watchdog.py:1167`) and records a
-   bounded reapply event (`daemon/watchdog.py:1177`). This is not a PM-hold
-   release.
+   (`daemon/watchdog.py:1068-1078`); the reapply path refreshes limits, then
+   verifies the power cap before rewriting and records bounded history
+   (`daemon/watchdog.py:1116-1180`, `daemon/watchdog.py:1238-1268`). This is
+   not a PM-hold release.
 
 ## If you change this
 

@@ -24,14 +24,16 @@ coverage confirmation rather than turning observation into a permanent wake.
 - Watchdog uses subscriber samples or PM-safe awake checks; it never wakes a
   sleeping GPU merely to inspect temperature.
 - On a detected wake it settles, refreshes formerly unknown limits once, and
-  re-applies volatile voltage/power state with bounded retries.
+  re-applies volatile voltage/power state with bounded retries. At startup it
+  adopts only a state-proven RadeonTune hold or the exact installer handover
+  transaction; other external holds remain untouched.
 - The guard holds `power/control` when VRAM is near configured total-GTT
   margin, preserves a hold while suspended, and reference-counts its hold with
   a mutation's temporary wake hold.
 - Linux VRAM accounting is procfs DRM fdinfo; coverage confirmation that must
   read VRAM is rate-limited. The headroom client only renders daemon status.
 
-Citations: `daemon/watchdog.py:17`, `daemon/watchdog.py:32`, `daemon/watchdog.py:136`, `daemon/watchdog.py:1199`, `daemon/drivers/procfs_vram.py:1`, `daemon/drivers/linux_sysfs.py:1766`, `client/headroom.py:1`
+Citations: `daemon/watchdog.py:357-394`, `daemon/watchdog.py:406-450`, `daemon/watchdog.py:488-532`, `daemon/watchdog.py:1290-1577`, `daemon/drivers/procfs_vram.py:1-85`, `daemon/drivers/linux_sysfs.py:1095-1148`, `client/headroom.py:1`
 
 ## Connected to
 

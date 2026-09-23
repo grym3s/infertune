@@ -30,8 +30,9 @@ it exercises: mock and fake-sysfs proof never become physical-card proof.
   file counts and SHA-256 content were verified into the ignored
   `_archive/legacy-worktrees/` shelf on 2026-09-23; the loose originals are
   recoverable from Trash.
-- `/home/grymes/Projects/radeontune-pmfix` is temporarily `live` because it
-  holds verified, uncommitted PM-safety work awaiting integration.
+- `/home/grymes/Projects/radeontune-pmfix` is a retained, integrated editing
+  surface: its PM-safety patch is in the canonical branch.  Task 5 owns its
+  removal; it is not a live source or an integration candidate.
 - Never implement directly from a ghost worktree.
 
 ## Process

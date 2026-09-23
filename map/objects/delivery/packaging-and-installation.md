@@ -24,9 +24,13 @@ proof before it supports a release claim.
 - `pyproject.toml` defines the package and three console entry points.
   Citations: `pyproject.toml:5-10`, `pyproject.toml:26-32`.
 - System Linux install copies source to `/opt/radeontune`, creates the group,
-  installs/enables `tunerd.service`, and installs desktop assets. Citations:
-  `packaging/install-linux.sh:36-49`, `packaging/install-linux.sh:51-84`,
-  `packaging/install-linux.sh:87-106`.
+  installs/enables `tunerd.service`, and installs desktop assets.  If a live
+  legacy `r9700-tunerd.service` owns a held exact GPU, an explicit
+  `--handover-legacy` transaction preserves that hold, starts the replacement
+  only after the sibling is down, and requires guard readiness; rollback stops
+  the replacement before restoring the legacy owner. Citations:
+  `packaging/install-linux.sh:43-74`, `packaging/install-linux.sh:235-273`,
+  `packaging/install-linux.sh:411-489`.
 - The system unit runs the privileged daemon from `/opt/radeontune`; the user
   unit is deliberately mock-only. Citations: `packaging/tunerd.service:6-24`,
   `packaging/tunerd-user.service:12-20`.
@@ -67,7 +71,7 @@ proof before it supports a release claim.
 
 ## See
 
-- Source: `packaging/install-linux.sh:51-84`
+- Source: `packaging/install-linux.sh:411-489`
 - Source: `packaging/uninstall-linux.sh:146-200`
 - Source: `tests/test_packaging_uninstall.py:285-314`
 - Acceptance gates: `docs/superpowers/specs/2026-09-23-radeontune-ai-first-1.0-design.md:296-306`

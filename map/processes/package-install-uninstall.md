@@ -32,42 +32,49 @@ cleanup from widening into unrelated system or user files.
 
 ## Steps
 
-1. **System install gates and access.** `packaging/install-linux.sh:26-29`
-   refuses a non-root caller; `packaging/install-linux.sh:36-49` creates or
+1. **System install gates and access.** `packaging/install-linux.sh:38-84`
+   parses the root-only invocation; `packaging/install-linux.sh:359-372` creates or
    reuses the `tunerd` group and adds the invoking sudo user, whose new group
    membership requires a new login session.
-2. **System install tree and daemon.** `packaging/install-linux.sh:51-71`
+2. **System install tree and daemon.** `packaging/install-linux.sh:374-404`
    copies selected source inputs to the requested prefix, builds its venv, and
-   creates `/var/lib/tunerd` with `root:tunerd` ownership. `packaging/install-linux.sh:73-84`
+   creates `/var/lib/tunerd` with `root:tunerd` ownership. `packaging/install-linux.sh:460-489`
    renders, reloads, enables, and restarts `tunerd.service`; its privileged
    command and runtime/state directories are defined by `packaging/tunerd.service:6-28`.
-3. **System desktop surface.** `packaging/install-linux.sh:86-106` installs
+3. **Legacy-owner handover.** When a live `r9700-tunerd.service` is detected,
+   `packaging/install-linux.sh:411-489` requires explicit handover, validates
+   exact held-GPU evidence, stops the sibling before starting RadeonTune, and
+   waits for `daemon.readiness`; `packaging/install-linux.sh:235-273` rolls
+   back by stopping RadeonTune before revoking only its transaction and
+   restoring the legacy owner. This is fake-system/installer-test evidence,
+   not a live maintenance-window proof.
+4. **System desktop surface.** `packaging/install-linux.sh:491-519` installs
    the icon and a launcher with the prefix substituted, then refreshes desktop
    and icon caches when their helpers are present. The resulting launcher starts
    the installed `run.py`, which connects to an existing daemon before trying a
    child (`run.py:267-333`).
-4. **User install is mock-only.** `packaging/install-user.sh:32-46` rejects
+5. **User install is mock-only.** `packaging/install-user.sh:32-46` rejects
    root and derives its XDG data/config destinations. `packaging/install-user.sh:67-82`
    copies the same selected sources and installs a private venv; `packaging/install-user.sh:84-96`
    renders but does not enable or start the user unit. That unit always invokes
    `tunerd --mock`, because the user session has no sysfs write access
    (`packaging/tunerd-user.service:7-20`). `packaging/install-user.sh:98-120`
    writes its desktop assets and tells the owner how to opt in.
-5. **User uninstall.** `packaging/install-user.sh:52-62` removes its XDG
+6. **User uninstall.** `packaging/install-user.sh:52-62` removes its XDG
    prefix, desktop entry, icon, and user unit only, then tells the owner to
    disable a previously enabled user service before retrying. It does not stop
    or delete the service itself.
-6. **System uninstall validation.** `packaging/uninstall-linux.sh:76-125`
+7. **System uninstall validation.** `packaging/uninstall-linux.sh:76-125`
    parses `--prefix`, `--dry-run`, and `--keep-data`, requires root, and rejects
    empty or `/` targets. `packaging/uninstall-linux.sh:127-143` treats absent
    paths as a successful no-op and makes dry-run report without mutation.
-7. **System uninstall effects.** `packaging/uninstall-linux.sh:151-210`
+8. **System uninstall effects.** `packaging/uninstall-linux.sh:151-210`
    stops/disables and removes this `tunerd.service`, reloads systemd, removes
    the configured application/runtime/desktop/icon paths, refreshes caches,
    and either removes or preserves the state directory. `packaging/uninstall-linux.sh:213-270`
    removes only `SUDO_USER` from `tunerd` and deletes the group only when no
    members remain.
-8. **Current proof boundary.** `tests/test_packaging_uninstall.py:263-278`
+9. **Current proof boundary.** `tests/test_packaging_uninstall.py:263-278`
    proves dry-run behavior in a throwaway tree, while
    `tests/test_packaging_uninstall.py:285-363` proves simulated-root scoped
    removal, preserved unrelated files, `--keep-data`, and idempotence. This is

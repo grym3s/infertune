@@ -33,8 +33,8 @@ becoming a current source or release fact.
   historical mock/fake-binding limits; the roadmap is grounded in `main` at an
   older commit. Citations: `docs/BUILD-REPORT-2026-09-05.md:36-63`,
   `docs/ROADMAP-AI-FIRST.md:1-12`.
-- **Proposed design record:** the `docs/superpowers/` design is an approved
-  direction awaiting owner review, not executable product state.
+- **Approved design record:** the `docs/superpowers/` design is the
+  owner-approved release direction, not executable product state.
   Citations: `docs/superpowers/specs/2026-09-23-radeontune-ai-first-1.0-design.md:3-6`,
   `docs/superpowers/specs/2026-09-23-radeontune-ai-first-1.0-design.md:17-20`.
 - **External observation:** RadeonTune is currently uninstalled during this
@@ -72,4 +72,4 @@ becoming a current source or release fact.
 - Live guide: `README.md:241-258`
 - Mixed procedure: `docs/ACCEPTANCE-RADEONTUNE.md:546-560`
 - Leftover report: `docs/BUILD-REPORT-2026-09-05.md:54-63`
-- Release design: `docs/superpowers/specs/2026-09-23-radeontune-ai-first-1.0-design.md:284-306`
+- Release design: `docs/superpowers/specs/2026-09-23-radeontune-ai-first-1.0-design.md:298-320`

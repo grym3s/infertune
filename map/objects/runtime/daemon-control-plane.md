@@ -25,13 +25,13 @@ so an unprivileged client cannot bypass policy or race another tuner.
   no hardware.
 - Startup also probes its endpoint and returns rather than creating a second
   `tunerd`; it then wires driver, state, IPC server, and watchdog.
-- `DaemonState` atomically stores applied state, PM holds, and bounded
-  re-apply history; IPC constrains the Unix socket to mock 0600 or production
-  0660/root:`tunerd`.
+- `DaemonState` atomically stores applied state, PM holds, bounded re-apply
+  history, and a transaction-tagged handover record; IPC constrains the Unix
+  socket to mock 0600 or production 0660/root:`tunerd`.
 - SIGTERM/SIGINT stops the watchdog/server and forces fan auto for an
   emergency-locked GPU.
 
-Citations: `daemon/tunerd.py:146`, `daemon/tunerd.py:203`, `daemon/tunerd.py:220`, `daemon/tunerd.py:254`, `daemon/state.py:64`, `daemon/state.py:80`, `daemon/ipc_server.py:223`
+Citations: `daemon/tunerd.py:146-245`, `daemon/state.py:144-157`, `daemon/state.py:213-258`, `daemon/ipc_server.py:223`
 
 ## Connected to
 
