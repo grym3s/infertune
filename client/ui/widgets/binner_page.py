@@ -196,18 +196,18 @@ class BinnerPage(QWidget):
         form.addRow("Randomise order", self.randomise_check)
 
         self.workload_edit = QLineEdit()
-        self.workload_edit.setPlaceholderText("shell command, e.g. glmark2 (blank = built-in mock load)")
+        self.workload_edit.setPlaceholderText("shell command, e.g. glmark2 (blank = selected existing workload)")
         form.addRow("Workload command", self.workload_edit)
 
         self.throughput_edit = QLineEdit()
         self.throughput_edit.setPlaceholderText(
-            "llamacpp (default router) | llamacpp:host:port | http://host:port | blank = power/temp only"
+            "llamacpp (default router) | llamacpp:host:port | http://host:port | blank = no workload source"
         )
         self.throughput_edit.setToolTip(
             "Where to read real tokens/second from. A llama.cpp server publishes\n"
             "counters on its /metrics endpoint; with one configured the sweep\n"
             "scores each step in tokens per joule instead of the proxy.\n"
-            "Leave blank and the sweep records power, temperature and clock only."
+            "With a selected source, a blank workload command measures that existing workload; otherwise the sweep fails closed."
         )
         self.throughput_edit.textEdited.connect(self._mark_throughput_override)
         form.addRow("Throughput source", self.throughput_edit)
