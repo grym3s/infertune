@@ -403,6 +403,9 @@ if [[ "$HANDOVER_LEGACY" -eq 1 ]]; then
     if unit_is_active "$NEW_UNIT"; then new_was_active=1; fi
     if unit_is_enabled "$NEW_UNIT"; then new_was_enabled=1; fi
     handover_started=1
+    if [[ "$new_was_active" -eq 1 ]]; then
+        handover_abort "$NEW_UNIT is already active; refusing an overlapping handover"
+    fi
     trap 'handover_rollback_on_exit' EXIT
     # An interrupt that arrived while the flags above were being captured is
     # already pending: do not begin the transaction on top of it.

@@ -104,7 +104,6 @@ from shared.protocol import (
 from .config import DaemonConfig, load_daemon_config
 from .drivers.base import BaseDriver, VramInUseMeasurement
 from .state import DaemonState
-from . import handover
 
 log = logging.getLogger("tunerd.watchdog")
 
@@ -503,12 +502,6 @@ class Watchdog:
         there would drop somebody else's hold behind their back. Nothing here
         writes to the device.
         """
-        try:
-            transferred = handover.load(self._state.state_dir)
-        except ValueError as exc:
-            self._handover_invalid = True
-            await self._log("error", f"runtime PM handover is invalid; refusing transfer adoption: {exc}")
-            transferred = {}
         for gpu in list(self._gpu_ids):
             try:
                 control = await self._call_driver(self._driver.read_pm_control, gpu)
@@ -522,13 +515,14 @@ class Watchdog:
             # The installer is the only producer of this manifest. It names
             # exact legacy-held devices and owes `auto`; no other `on` value
             # is eligible for this path.
-            if recorded is None and gpu.lower() in transferred:
+            transfer = self._state.handover_restore(gpu)
+            if recorded is None and transfer is not None:
                 if control != "on":
                     await self._log("error", f"runtime PM handover: {gpu} is no longer held; refusing transfer")
                     continue
-                self._state.record_pm_hold(gpu, "auto")
+                transaction, _restore = transfer
+                self._state.claim_handover(gpu, transaction)
                 recorded = "auto"
-                handover.consume(self._state.state_dir, gpu)
                 await self._log("info", f"runtime PM handover: adopted installer-transferred hold for {gpu}")
             decision = safety.evaluate_pm_hold_startup(
                 control=control, ours_recorded=recorded is not None

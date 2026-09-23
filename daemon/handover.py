@@ -6,6 +6,8 @@ import json
 import os
 import re
 import tempfile
+import uuid
+from .state import DaemonState
 
 VERSION = 1
 FILENAME = "legacy-pm-handover.json"
@@ -32,7 +34,7 @@ def create(state_dir: str, gpus: list[str]) -> None:
     normalized = sorted({gpu.lower() for gpu in gpus})
     if not normalized or any(not _PCI.fullmatch(gpu) for gpu in normalized):
         raise ValueError("handover GPUs must be exact PCI IDs")
-    _write(state_dir, {"version": VERSION, "holds": {gpu: "auto" for gpu in normalized}})
+    state = DaemonState(state_dir); state.create_handover(str(uuid.uuid4()), normalized)
 
 
 def load(state_dir: str) -> dict[str, str]:
@@ -58,8 +60,8 @@ def consume(state_dir: str, gpu: str) -> str | None:
 
 
 def revoke(state_dir: str) -> None:
-    try: os.unlink(path(state_dir))
-    except FileNotFoundError: pass
+    state = DaemonState(state_dir)
+    if state._handover: state.revoke_handover(state._handover["id"])
 
 
 def main(argv: list[str] | None = None) -> int:

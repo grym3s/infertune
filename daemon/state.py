@@ -104,7 +104,8 @@ class DaemonState:
         #: Presence means "we wrote that `on`"; absence means the value on
         #: disk is not ours to write to. In-memory and on disk, because the
         #: record has to survive the process that made it.
-        self._pm_hold: dict[str, str] = {}
+        self._pm_hold: dict[str, str | dict[str, str]] = {}
+        self._handover: dict | None = None
         #: How many times each GPU's last-applied state has been recorded in
         #: this process. Lets a reader (the watchdog's fan controller) tell a
         #: fresh apply from the state it already acted on: an apply wrote the
@@ -136,8 +137,10 @@ class DaemonState:
         pm_hold = raw.get("pm_hold", {})
         if isinstance(pm_hold, dict):
             for gpu_id, restore in pm_hold.items():
-                if isinstance(gpu_id, str) and gpu_id and isinstance(restore, str) and restore:
+                if isinstance(gpu_id, str) and gpu_id and ((isinstance(restore, str) and restore) or (isinstance(restore, dict) and restore.get("restore") == "auto" and isinstance(restore.get("transaction"), str))):
                     self._pm_hold[gpu_id] = restore
+        handover = raw.get("handover")
+        if isinstance(handover, dict) and handover.get("version") == 1 and isinstance(handover.get("id"), str) and isinstance(handover.get("holds"), dict): self._handover = handover
         for entry in raw.get("reapply_history", []):
             cleaned = _clean_reapply_entry(entry)
             if cleaned is not None:
@@ -148,6 +151,7 @@ class DaemonState:
             "applied": {gpu_id: state.to_dict() for gpu_id, state in self._applied.items()},
             "auto_switch": [rule.to_dict() for rule in self._auto_switch],
             "pm_hold": dict(self._pm_hold),
+            "handover": self._handover,
             "reapply_history": list(self._reapply_history),
         }
         _atomic_write_json(self._path, data)
@@ -201,7 +205,28 @@ class DaemonState:
     def pm_hold_recorded(self, gpu: str) -> str | None:
         """The `power/control` value this daemon owes `gpu`, or None when the
         state file records no hold of ours on it."""
-        return self._pm_hold.get(gpu)
+        value = self._pm_hold.get(gpu)
+        return value if isinstance(value, str) else (value or {}).get("restore")
+
+    def create_handover(self, transaction: str, gpus: list[str]) -> None:
+        if not transaction or not gpus: raise ValueError("invalid handover")
+        self._handover = {"version": 1, "id": transaction, "holds": {gpu: "pending" for gpu in gpus}}
+        self._save()
+
+    def handover_restore(self, gpu: str) -> tuple[str, str] | None:
+        if not self._handover: return None
+        state = self._handover["holds"].get(gpu)
+        return (self._handover["id"], "auto") if state in ("pending", "claimed") else None
+
+    def claim_handover(self, gpu: str, transaction: str) -> None:
+        self._pm_hold[gpu] = {"restore": "auto", "transaction": transaction}
+        self._handover["holds"][gpu] = "claimed"
+        self._save()
+
+    def revoke_handover(self, transaction: str) -> None:
+        if self._handover and self._handover.get("id") == transaction:
+            self._pm_hold = {g: v for g, v in self._pm_hold.items() if not (isinstance(v, dict) and v.get("transaction") == transaction)}
+            self._handover = None; self._save()
 
     def clear_pm_hold(self, gpu: str) -> None:
         """Drop `gpu`'s record: the hold is released, or it was never ours."""
