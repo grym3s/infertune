@@ -144,6 +144,7 @@ handover_done=0
 handover_rollback_ran=0
 interrupted=0
 held_devices=()
+handover_gpus=()
 dropin_dir="$RUN_SYSTEMD_DIR/$LEGACY_UNIT.d"
 dropin_file="$dropin_dir/$HANDOVER_DROPIN_NAME"
 
@@ -157,6 +158,7 @@ snapshot_held_devices() {
         [[ -f "$dev/power/control" ]] || continue
         if [[ "$(cat "$dev/power/control" 2>/dev/null)" == "on" ]]; then
             held_devices+=("$dev")
+            handover_gpus+=("$(basename "$dev")")
         fi
     done
 }
@@ -234,6 +236,9 @@ handover_rollback() {
             return 1
         fi
     fi
+    # This manifest belongs only to this transaction; normal daemon holds
+    # remain in state.json and are never cleared here.
+    "$PREFIX/venv/bin/python" -m daemon.handover revoke --state-dir "$STATE_DIR" >/dev/null 2>&1 || true
     restore_holds
     if [[ "$legacy_was_active" -eq 1 ]]; then
         if "$SYSTEMCTL" start "$LEGACY_UNIT" >/dev/null 2>&1 && unit_is_active "$LEGACY_UNIT"; then
@@ -408,6 +413,7 @@ if [[ "$HANDOVER_LEGACY" -eq 1 ]]; then
         echo "==> no device currently reports power/control=on; nothing to preserve through the swap"
     else
         echo "==> preserving the hold on: $(basename -a "${held_devices[@]}" | tr '\n' ' ')"
+        "$PREFIX/venv/bin/python" -m daemon.handover create --state-dir "$STATE_DIR" $(printf ' --gpu %q' "${handover_gpus[@]}")
     fi
 
     if [[ "$legacy_was_active" -eq 1 ]]; then
@@ -440,6 +446,7 @@ if [[ "$handover_started" -eq 1 ]]; then
         handover_abort "$NEW_UNIT did not become active within ${HANDOVER_TIMEOUT_S}s"
     fi
     echo "==> $NEW_UNIT is active; waiting for its eviction-guard readiness"
+    for gpu in "${handover_gpus[@]}"; do readiness_argv+=(--require-gpu "$gpu"); done
     if ! wait_for_guard_ready; then
         handover_abort "$NEW_UNIT did not prove eviction-guard readiness within ${READINESS_TIMEOUT_S}s (${readiness_last_error:-no output})"
     fi

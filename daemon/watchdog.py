@@ -104,6 +104,7 @@ from shared.protocol import (
 from .config import DaemonConfig, load_daemon_config
 from .drivers.base import BaseDriver, VramInUseMeasurement
 from .state import DaemonState
+from . import handover
 
 log = logging.getLogger("tunerd.watchdog")
 
@@ -330,6 +331,7 @@ class Watchdog:
         self._guard_ready = False
         self._guard_ready_reason = "the eviction guard has not been evaluated yet"
         self._guard_failed: dict[str, bool] = {gpu: False for gpu in self._gpu_ids}
+        self._handover_invalid = False
 
         #: Last value seen of each GPU's monotonic `runtime_suspended_time`
         #: counter (PM-safe, docs/SAFETY.md S2), or None until first looked
@@ -427,6 +429,8 @@ class Watchdog:
             await self._announce_guard_readiness()
             return True
         failures: list[str] = []
+        if self._handover_invalid:
+            failures.append("the runtime-PM handover record is invalid")
         if not self._gpu_ids:
             failures.append("no GPUs were discovered")
         for gpu in self._gpu_ids:
@@ -499,6 +503,12 @@ class Watchdog:
         there would drop somebody else's hold behind their back. Nothing here
         writes to the device.
         """
+        try:
+            transferred = handover.load(self._state.state_dir)
+        except ValueError as exc:
+            self._handover_invalid = True
+            await self._log("error", f"runtime PM handover is invalid; refusing transfer adoption: {exc}")
+            transferred = {}
         for gpu in list(self._gpu_ids):
             try:
                 control = await self._call_driver(self._driver.read_pm_control, gpu)
@@ -509,6 +519,17 @@ class Watchdog:
                 )
                 continue
             recorded = self._state.pm_hold_recorded(gpu)
+            # The installer is the only producer of this manifest. It names
+            # exact legacy-held devices and owes `auto`; no other `on` value
+            # is eligible for this path.
+            if recorded is None and gpu.lower() in transferred:
+                if control != "on":
+                    await self._log("error", f"runtime PM handover: {gpu} is no longer held; refusing transfer")
+                    continue
+                self._state.record_pm_hold(gpu, "auto")
+                recorded = "auto"
+                handover.consume(self._state.state_dir, gpu)
+                await self._log("info", f"runtime PM handover: adopted installer-transferred hold for {gpu}")
             decision = safety.evaluate_pm_hold_startup(
                 control=control, ours_recorded=recorded is not None
             )

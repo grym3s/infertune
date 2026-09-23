@@ -53,7 +53,7 @@ PROBE_VERSION = "0.1.0"
 DEFAULT_TIMEOUT_S = 5.0
 
 
-def evaluate_status(status: object) -> tuple[bool, str]:
+def evaluate_status(status: object, required_gpus: tuple[str, ...] = ()) -> tuple[bool, str]:
     """Decide whether a `daemon_status` answer satisfies the readiness
     contract, and describe the answer either way.
 
@@ -73,6 +73,13 @@ def evaluate_status(status: object) -> tuple[bool, str]:
         reason = guard.get("ready_reason") or "the daemon reported no reason"
         return False, f"the eviction guard is not ready: {reason}"
     gpus = guard.get("gpus")
+    if required_gpus:
+        if not isinstance(gpus, dict):
+            return False, "the daemon did not report required GPUs"
+        for gpu in required_gpus:
+            info = gpus.get(gpu)
+            if not isinstance(info, dict) or info.get("evaluated") is not True or info.get("holding") is not True:
+                return False, f"required handover GPU is not evaluated and held: {gpu}"
     if isinstance(gpus, dict) and gpus:
         unevaluated = sorted(
             gpu for gpu, info in gpus.items() if not (isinstance(info, dict) and info.get("evaluated") is True)
@@ -96,7 +103,7 @@ async def _connect(socket_path: str):
     return await asyncio.open_unix_connection(path=socket_path)
 
 
-async def probe(socket_path: str, *, timeout: float = DEFAULT_TIMEOUT_S) -> tuple[int, str]:
+async def probe(socket_path: str, *, timeout: float = DEFAULT_TIMEOUT_S, required_gpus: tuple[str, ...] = ()) -> tuple[int, str]:
     """Ask the daemon at `socket_path` for its status and evaluate it."""
     try:
         reader, writer = await asyncio.wait_for(_connect(socket_path), timeout=timeout)
@@ -119,7 +126,7 @@ async def probe(socket_path: str, *, timeout: float = DEFAULT_TIMEOUT_S) -> tupl
 
     if "error" in response:
         return EXIT_NOT_READY, f"tunerd refused the status request: {response['error']}"
-    ready, detail = evaluate_status(response.get("result"))
+    ready, detail = evaluate_status(response.get("result"), required_gpus)
     return (EXIT_READY if ready else EXIT_NOT_READY), detail
 
 
@@ -140,6 +147,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"per-step timeout in seconds (default {DEFAULT_TIMEOUT_S})",
     )
     parser.add_argument("--json", action="store_true", help="print the guard block as JSON")
+    parser.add_argument("--require-gpu", action="append", default=[], help="require this exact GPU to be evaluated and held")
     return parser
 
 
@@ -147,7 +155,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     socket_path = args.socket or resolve_endpoint(args.mock)
     try:
-        code, detail = asyncio.run(probe(socket_path, timeout=args.timeout))
+        code, detail = asyncio.run(probe(socket_path, timeout=args.timeout, required_gpus=tuple(args.require_gpu)))
     except KeyboardInterrupt:
         return EXIT_UNREACHABLE
     if args.json:
