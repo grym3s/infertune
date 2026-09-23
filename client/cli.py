@@ -13,12 +13,18 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import datetime
 import json
+import os
 import sys
 from typing import Any
 from urllib.parse import urlsplit
 
 from client.discovery import ListeningEndpoint
+from client.campaign import finalise_campaign, load_campaign
+from client.optimization import baseline_from_campaign
+from client.regression import DEFAULT_DRIFT_THRESHOLD, DriftVerdict, compare, load_baseline, verdict_label
+from client.report import write_report
 from client.headroom import assess_from_status
 from client.models import ModelServerScanner
 from client.workload_identity import WorkloadIdentity, build_workload_identity
@@ -150,6 +156,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_workload_inspect.add_argument("endpoint", help="model-server endpoint URL")
     p_workload_headroom = workload_sub.add_parser("headroom", help="assess VRAM headroom from daemon evidence")
     p_workload_headroom.add_argument("--gpu", dest="workload_gpu", default=None, help="GPU id to assess")
+
+    p_campaign = sub.add_parser("campaign", help="inspect saved AI campaign evidence")
+    campaign_sub = p_campaign.add_subparsers(dest="campaign_action", required=True)
+    p_campaign_show = campaign_sub.add_parser("show", help="show a saved campaign without a daemon")
+    p_campaign_show.add_argument("path", help="campaign JSON path")
+    p_campaign_report = campaign_sub.add_parser("report", help="write Markdown and HTML campaign reports")
+    p_campaign_report.add_argument("path", help="campaign JSON path")
+    p_campaign_report.add_argument("--out", required=True, help="report output directory")
+    p_campaign_regression = campaign_sub.add_parser("regression", help="compare a campaign with an adopted baseline")
+    p_campaign_regression.add_argument("path", help="campaign JSON path")
+    p_campaign_regression.add_argument("--baseline-dir", default=None, help="baseline directory (default: sibling baselines directory)")
 
     return parser
 
@@ -557,6 +574,74 @@ _HANDLERS = {
 }
 
 
+def _run_campaign_offline(args: argparse.Namespace) -> int:
+    """Read a durable campaign without requiring or waking a GPU daemon."""
+    try:
+        record = load_campaign(args.path)
+    except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    if args.campaign_action == "report":
+        try:
+            markdown_path, html_path = write_report(args.path, args.out)
+        except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return EXIT_ERROR
+        if args.json:
+            print(_fmt({"markdown": markdown_path, "html": html_path}))
+        else:
+            print(markdown_path)
+            print(html_path)
+        return EXIT_OK
+    if args.campaign_action == "regression":
+        directory = args.baseline_dir or os.path.join(os.path.dirname(os.path.abspath(args.path)), "baselines")
+        gpu = record.hardware.get("gpu") or record.hardware.get("id")
+        baseline = load_baseline(gpu, directory) if isinstance(gpu, str) else None
+        if baseline is None:
+            verdict = DriftVerdict(False, None, DEFAULT_DRIFT_THRESHOLD, False, False,
+                                   "Not comparable: no adopted baseline exists for this GPU.")
+        elif record.outcome != "completed":
+            verdict = DriftVerdict(False, None, DEFAULT_DRIFT_THRESHOLD, False, False,
+                                   "Not comparable: this campaign did not complete.")
+        else:
+            current_record = record if record.proposed_profile is not None else finalise_campaign(record)
+            try:
+                measured_at = datetime.datetime.fromisoformat(
+                    (current_record.finished_at or current_record.started_at).replace("Z", "+00:00")
+                ).timestamp()
+            except ValueError:
+                measured_at = None
+            current = (
+                baseline_from_campaign(current_record, recorded_at=measured_at)
+                if measured_at is not None else None
+            )
+            verdict = (
+                compare(baseline, current) if current is not None else
+                DriftVerdict(False, None, DEFAULT_DRIFT_THRESHOLD, False, False,
+                             "Not comparable: this campaign has no valid measured proposal or timestamp.")
+            )
+        label = verdict_label(verdict)
+        if args.json:
+            print(_fmt({"label": label, "verdict": verdict.to_dict()}))
+        else:
+            print(f"{label}: {verdict.reason}")
+        return EXIT_OK
+    if args.json:
+        print(_fmt(record.to_dict()))
+        return EXIT_OK
+
+    models = record.workload.get("model_ids", ())
+    model_text = ", ".join(str(model) for model in models) if models else "unavailable"
+    print(f"campaign: {record.id}")
+    print(f"outcome: {record.outcome}")
+    print(f"gpu: {record.hardware.get('gpu') or record.hardware.get('id') or 'unavailable'}")
+    print(f"model: {model_text}")
+    print(f"analysis: {record.analysis.get('reason') or 'unavailable'}")
+    print(f"restore: {'confirmed' if record.restore.confirmed else 'not confirmed'}")
+    print(f"proposal: {'available for review' if record.proposed_profile else 'unavailable'}")
+    return EXIT_OK
+
+
 async def _run(args: argparse.Namespace) -> int:
     endpoint = args.socket or resolve_endpoint(args.mock)
     try:
@@ -585,6 +670,8 @@ async def _run(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "campaign":
+        return _run_campaign_offline(args)
     try:
         return asyncio.run(_run(args))
     except KeyboardInterrupt:

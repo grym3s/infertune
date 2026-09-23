@@ -15,6 +15,7 @@ from dataclasses import dataclass
 import pytest
 
 from client import cli
+from client.campaign import CampaignRecord, CampaignSpec, RestoreOutcome, save_campaign
 from daemon.drivers import select_driver
 from daemon.ipc_server import IpcServer
 from daemon.state import DaemonState
@@ -380,3 +381,84 @@ async def test_set_power_cap_no_wake_refuses_with_the_gpu_asleep_error(daemon_en
     assert code == cli.EXIT_ERROR
     assert "GpuAsleep" in captured.err
     assert model.awake is False, "a refused mutation must not wake the card"
+
+
+def _saved_cli_campaign(tmp_path):
+    record = CampaignRecord(
+        schema_version=1,
+        id="cli-campaign-1",
+        spec=CampaignSpec("AI soak", 0.0, 1.0, 0.0, 1, False, 90.0),
+        workload={"model_ids": ["model-a"], "source": "llama.cpp"},
+        hardware={"gpu": "gpu-0"},
+        driver={"name": "amdgpu"},
+        profile_inputs={},
+        randomized_order=(),
+        seed=None,
+        samples=(),
+        errors=(),
+        outcome="completed",
+        restore=RestoreOutcome(True, True, "Before", None),
+        started_at="2026-09-23T00:00:00Z",
+        finished_at="2026-09-23T00:01:00Z",
+        analysis={"reason": "No measured gain"},
+    )
+    return record, save_campaign(record, str(tmp_path))
+
+
+def test_campaign_show_reads_saved_evidence_without_daemon(tmp_path, capsys):
+    record, path = _saved_cli_campaign(tmp_path)
+
+    code = cli.main(["--socket", str(tmp_path / "missing.sock"), "campaign", "show", path])
+
+    captured = capsys.readouterr()
+    assert code == cli.EXIT_OK
+    assert captured.err == ""
+    for fact in (record.id, "model-a", "completed", "No measured gain", "confirmed"):
+        assert fact in captured.out
+
+
+def test_campaign_show_json_is_canonical_record_without_daemon(tmp_path, capsys):
+    record, path = _saved_cli_campaign(tmp_path)
+
+    code = cli.main(["--json", "campaign", "show", path])
+
+    assert code == cli.EXIT_OK
+    assert json.loads(capsys.readouterr().out) == record.to_dict()
+
+
+def test_campaign_report_writes_both_canonical_formats_without_daemon(tmp_path, capsys):
+    record, path = _saved_cli_campaign(tmp_path)
+    output = tmp_path / "reports"
+
+    code = cli.main(["campaign", "report", path, "--out", str(output)])
+
+    assert code == cli.EXIT_OK
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    markdown = output / "campaign-cli-campaign-1.md"
+    html = output / "campaign-cli-campaign-1.html"
+    assert str(markdown) in captured.out
+    assert str(html) in captured.out
+    assert record.id in markdown.read_text()
+    assert record.id in html.read_text()
+    assert "model-a" in markdown.read_text()
+    assert "model-a" in html.read_text()
+
+
+def test_campaign_show_missing_file_reports_error_without_daemon(tmp_path, capsys):
+    code = cli.main(["campaign", "show", str(tmp_path / "missing.json")])
+
+    assert code == cli.EXIT_ERROR
+    assert "error:" in capsys.readouterr().err
+
+
+def test_campaign_regression_without_adopted_baseline_is_not_comparable(tmp_path, capsys):
+    _record, path = _saved_cli_campaign(tmp_path)
+
+    code = cli.main(["--json", "campaign", "regression", path])
+
+    assert code == cli.EXIT_OK
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["label"] == "not-comparable"
+    assert payload["verdict"]["compared"] is False
+    assert "baseline" in payload["verdict"]["reason"].lower()

@@ -32,7 +32,7 @@ import os
 import re
 from typing import Any, Mapping, Sequence
 
-from client.campaign import CampaignRecord
+from client.campaign import CampaignRecord, load_campaign
 
 #: Literal text used everywhere a value was not measured.
 NOT_MEASURED = "not measured"
@@ -633,6 +633,11 @@ def write_report(sweep_path: str, out_dir: str | None = None) -> tuple[str, str]
     absolute and the files are written as UTF-8.
     """
     sweep = load_sweep(sweep_path)
+    if "schema_version" in sweep:
+        # Campaign files are durable evidence, not legacy sweep dictionaries.
+        # Validate the schema before rendering rather than silently dropping
+        # unknown fields or a future-version record.
+        sweep = load_campaign(sweep_path)
     directory = out_dir if out_dir is not None else os.path.dirname(os.path.abspath(sweep_path))
     os.makedirs(directory, exist_ok=True)
     stem = os.path.splitext(os.path.basename(sweep_path))[0]
