@@ -196,6 +196,19 @@ def measure_vram_in_use_bytes(
             0, f"no DRM client fd is open under {proc_root}, so nothing is resident"
         )
 
+    if drm_fds_seen and blocks_parsed == 0:
+        # DRM fds were found, but not one of their fdinfo blocks could be
+        # read. Nothing about their contents is known -- not even whether
+        # they carried a `drm-pdev` -- so saying "no block exposed a
+        # drm-pdev field" here would assert a fact this scan never saw.
+        # The honest answer is that the blocks could not be read.
+        return VramInUseMeasurement(
+            None,
+            f"DRM fdinfo under {proc_root} could not be read "
+            f"({unreadable_blocks} block(s), {unreadable_fd_dirs} process fd "
+            "director(ies)), so VRAM in use is unknown",
+        )
+
     if drm_fds_seen and not pdev_seen:
         return VramInUseMeasurement(
             None,

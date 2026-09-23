@@ -82,8 +82,20 @@ Profile        {name, description, power_cap_w|null, voltage_offset_mv|null,
                 created:str, source:"user"|"builtin"|"binner"}
 AutoSwitchRule {process:str, profile:str, enabled:bool}
 DaemonStatus   {uptime_s, connections:int, driver, gpus:[id], watchdog:{armed,
-                last_event|null}, applied:{gpu:GpuState}}
+                last_event|null}, applied:{gpu:GpuState},
+                eviction_guard:{enabled:bool, margin:float,
+                                gpus:{gpu:{holding:bool, vram_used_bytes|null,
+                                           gtt_total_bytes|null, evaluated:bool}}}}
 ```
+
+`daemon_status.eviction_guard` is the VRAM eviction guard's read-only state
+(docs/SAFETY.md S7), purely additive to `DaemonStatus`. `holding` is whether
+the guard currently pins that GPU awake via `power/control=on`; `evaluated` is
+`false` for a GPU the guard has not looked at yet, so "never ran" is never
+reported as a fabricated measurement; `vram_used_bytes`/`gtt_total_bytes` are
+the last values the guard saw while the card was awake (null until then, and
+null rather than 0 whenever the PM-safe fdinfo measurement cannot be taken).
+It reports state only: it never reads hardware and never changes enforcement.
 
 ## Errors (JSON-RPC `error.code`)
 

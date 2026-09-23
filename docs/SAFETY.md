@@ -112,12 +112,24 @@ VRAM than GTT could absorb inside the resume path.
   and normal runtime PM (`power/control=auto`) resumes unchanged. The gap
   between the two thresholds is deliberate hysteresis: it stops the guard
   flapping around a single line.
-- Both measurements (`mem_info_vram_used` and `mem_info_gtt_total`) are read
-  only while the card is awake, per S2. A suspended card is never measured:
-  an existing hold is kept using the last value seen while awake, and no new
-  hold is engaged.
+- Both measurements are PM-safe. VRAM in use is aggregated from the DRM
+  fdinfo blocks under `/proc/<pid>/fdinfo/<fd>` (`daemon/drivers/procfs_vram.py`),
+  never from `mem_info_vram_used`: reading that attribute takes a runtime-PM
+  reference and re-arms the card's 5 s autosuspend timer, which pinned the
+  card awake for a whole 90 s window when the guard polled it once a second
+  (measured; see the project KB note). Procfs opens no device, so it is safe
+  to read at any rate, including while the card is suspended. Total GTT comes
+  from the static `mem_info_gtt_total`, read **at most once per device and
+  only while the card is awake**, then cached: total GTT cannot change while
+  the machine is up, so the poll tick never touches `mem_info_*` again. While
+  the card is runtime-suspended nothing is measured with a PM-referencing
+  read at all: an existing hold is kept using the last values seen while
+  awake, and no new hold is engaged.
 - A missing measurement is `None`, never a fabricated 0, and a cannot-evaluate
-  result never drops an existing hold.
+  result never drops an existing hold. An unavailable PM-safe source is
+  reported as unknown with its reason (once per distinct reason, so a poll
+  every second cannot flood the log); the guard never falls back to a
+  PM-referencing read to fill the gap.
 - The guard only ever writes `power/control`; it never touches fan, voltage or
   power cap, so it can never block or suppress the S1 thermal emergency
   response.

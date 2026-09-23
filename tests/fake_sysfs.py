@@ -58,6 +58,13 @@ DEFAULT_POWER_CAP_MAX_UW = 300_000_000
 DEFAULT_POWER_CAP_DEFAULT_UW = 250_000_000
 DEFAULT_POWER_CAP_UW = 250_000_000
 
+#: The hazard card's total GTT as BIOS-halved in the freeze incident
+#: ([[dgpu-vram-eviction-hazard]]): 16.6 GB, i.e. 15.5 GiB. Real amdgpu
+#: exposes it as `mem_info_gtt_total`, which is the eviction guard's second
+#: input (docs/SAFETY.md S7); a card in the fake tree must carry it for the
+#: guard to be evaluable at all. Matches `mock_driver.DEFAULT_GTT_TOTAL_BYTES`.
+DISCRETE_GTT_TOTAL_BYTES = 16_600_000_000
+
 #: Realistic `gpu_od/fan_ctrl/fan_curve` text (RDNA3/4 OD fan-curve
 #: interface): up to 5 "N: <temp>C <pwm>%" point lines plus an OD_RANGE
 #: block. Modeled on the real kernel's amdgpu_pm.c format for this file.
@@ -162,6 +169,13 @@ def _build_discrete_card(device_dir: pathlib.Path, sysfs_root: pathlib.Path, sus
     _write(device_dir / "gpu_busy_percent", "17\n")
     _write(device_dir / "mem_info_vram_used", str(2 * 1024 * 1024 * 1024) + "\n")
     _write(device_dir / "mem_info_vram_total", str(32 * 1024 * 1024 * 1024) + "\n")
+    #: The eviction guard's second input (docs/SAFETY.md S7): the static total
+    #: GTT. Real amdgpu exposes it next to the mem_info_vram_* attributes, and
+    #: its absence here would leave the guard unable to evaluate at all (a
+    #: missing measurement is None, never a fabricated 0). 16.6 GB is the
+    #: hazard card's BIOS-halved GTT from the freeze incident
+    #: ([[dgpu-vram-eviction-hazard]], DEFAULT_GTT_TOTAL_BYTES).
+    _write(device_dir / "mem_info_gtt_total", str(DISCRETE_GTT_TOTAL_BYTES) + "\n")
     _write(device_dir / "pp_od_clk_voltage", OD_CLK_VOLTAGE_TEXT)
     _write(
         device_dir / "pp_dpm_sclk",
@@ -246,6 +260,9 @@ def _build_od_fan_card(device_dir: pathlib.Path, sysfs_root: pathlib.Path, suspe
     _write(device_dir / "gpu_busy_percent", "22\n")
     _write(device_dir / "mem_info_vram_used", str(2 * 1024 * 1024 * 1024) + "\n")
     _write(device_dir / "mem_info_vram_total", str(32 * 1024 * 1024 * 1024) + "\n")
+    # Same real-hardware fact as the discrete card above: amdgpu exposes the
+    # static total GTT the eviction guard needs (docs/SAFETY.md S7).
+    _write(device_dir / "mem_info_gtt_total", str(DISCRETE_GTT_TOTAL_BYTES) + "\n")
     _write(device_dir / "pp_od_clk_voltage", OD_CLK_VOLTAGE_TEXT)
     _write(device_dir / "pp_dpm_sclk", "0: 500Mhz\n1: 1200Mhz\n2: 2400Mhz *\n")
     _write(device_dir / "pp_dpm_mclk", "0: 900Mhz\n1: 1400Mhz *\n")
