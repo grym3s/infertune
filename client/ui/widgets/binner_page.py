@@ -10,7 +10,9 @@ the resulting Profile is persisted daemon-side like any other profile
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 
 import pyqtgraph as pg
 from PySide6.QtCore import Qt, Signal
@@ -41,7 +43,10 @@ from ...binner import (
     DEFAULT_REPEATS,
     DEFAULT_SECONDS,
     DEFAULT_STEP_MV,
+    default_results_dir,
 )
+from ...campaign import CampaignRecord
+from ...optimization import OptimizationController
 from ...workload import NullThroughput, build_throughput_source
 from ...workload_identity import WorkloadSelection
 from ..primitives import stamp_hhmm
@@ -80,8 +85,15 @@ class BinnerPage(QWidget):
         self._last_profile: Profile | None = None
         self._workload_selection: WorkloadSelection | None = None
         self._throughput_override = False
+        self._campaign: CampaignRecord | None = None
+        self._baseline_directory = os.path.join(default_results_dir(), "baselines")
+        self._daemon_connected = False
+        self._review_operation_running = False
 
         self._build_ui()
+        if self._bridge is not None:
+            self._bridge.connected.connect(self._on_daemon_connected)
+            self._bridge.disconnected.connect(self._on_daemon_disconnected)
         self._update_buttons(running=False)
 
     # -- external wiring ---------------------------------------------------
@@ -215,6 +227,26 @@ class BinnerPage(QWidget):
         button_row.addStretch(1)
         layout.addLayout(button_row)
 
+        review_box = QGroupBox("Campaign review")
+        review_layout = QVBoxLayout(review_box)
+        self.campaign_outcome_label = QLabel("No campaign evidence available.")
+        self.restore_label = QLabel("")
+        self.analysis_label = QLabel("")
+        self.proposal_label = QLabel("")
+        for label in (self.campaign_outcome_label, self.restore_label, self.analysis_label, self.proposal_label):
+            label.setWordWrap(True)
+            review_layout.addWidget(label)
+        review_buttons = QHBoxLayout()
+        self.save_proposal_button = QPushButton("Save proposal")
+        self.save_proposal_button.clicked.connect(self._on_save_proposal_clicked)
+        self.adopt_proposal_button = QPushButton("Adopt / apply proposal")
+        self.adopt_proposal_button.clicked.connect(self._on_adopt_proposal_clicked)
+        review_buttons.addWidget(self.save_proposal_button)
+        review_buttons.addWidget(self.adopt_proposal_button)
+        review_buttons.addStretch(1)
+        review_layout.addLayout(review_buttons)
+        layout.addWidget(review_box)
+
         self.status_label = QLabel("Idle.")
         layout.addWidget(self.status_label)
 
@@ -267,6 +299,7 @@ class BinnerPage(QWidget):
         )
         self._runner.progress.connect(self._on_progress)
         self._runner.finished.connect(self._on_finished)
+        self._runner.campaign_finished.connect(self._on_campaign_finished)
         self._runner.error.connect(self._on_error)
         self._runner.log.connect(self._on_log)
         self._update_buttons(running=True)
@@ -281,6 +314,22 @@ class BinnerPage(QWidget):
         self.start_button.setEnabled(not running)
         self.stop_button.setEnabled(running)
         self.save_button.setEnabled(self._last_profile is not None and not running)
+        self._update_review_controls()
+
+    def _update_review_controls(self) -> None:
+        record = self._campaign
+        has_proposal = record is not None and record.proposed_profile is not None
+        connected = self._daemon_connected and self._bridge is not None
+        self.save_proposal_button.setEnabled(bool(has_proposal and connected and not self._review_operation_running))
+        adoptable = bool(
+            has_proposal
+            and record is not None
+            and record.outcome == "completed"
+            and record.restore.confirmed
+            and connected
+            and not self._review_operation_running
+        )
+        self.adopt_proposal_button.setEnabled(adoptable)
 
     # -- runner signal handlers ----------------------------------------------
 
@@ -331,6 +380,91 @@ class BinnerPage(QWidget):
             self._runner.close()
             self._runner.deleteLater()
             self._runner = None
+
+    def _on_daemon_connected(self, _info: object) -> None:
+        self._daemon_connected = True
+        self._update_review_controls()
+
+    def _on_daemon_disconnected(self, _reason: str) -> None:
+        self._daemon_connected = False
+        self._update_review_controls()
+
+    def _on_campaign_finished(self, campaign: object) -> None:
+        if not isinstance(campaign, CampaignRecord):
+            return
+        self._campaign = campaign
+        if self._runner is not None:
+            self._baseline_directory = os.path.join(self._runner.results_dir, "baselines")
+        self.campaign_outcome_label.setText(f"Campaign outcome: {campaign.outcome} (id: {campaign.id}).")
+        restore = campaign.restore
+        restore_text = "confirmed" if restore.confirmed else "NOT confirmed"
+        restore_reason = f" Reason: {restore.reason}" if restore.reason else ""
+        self.restore_label.setText(f"Pre-campaign restore: {restore_text}.{restore_reason}")
+        rejected = campaign.analysis.get("rejected_samples", {})
+        reasons = "; ".join(f"{offset} mV: {reason}" for offset, reason in rejected.items()) if rejected else "none"
+        errors = "; ".join(campaign.errors) if campaign.errors else "none"
+        self.analysis_label.setText(f"Analysis/rejections: {reasons}. Campaign errors: {errors}.")
+        proposal = campaign.proposed_profile
+        if proposal is None:
+            withheld = (
+                f"campaign outcome is {campaign.outcome}"
+                if campaign.outcome != "completed"
+                else "pre-campaign restore was not confirmed"
+            )
+            self.proposal_label.setText(
+                f"Proposed values/provenance: no proposal was produced because {withheld}."
+            )
+        else:
+            values = ", ".join(
+                f"{key}={proposal[key]}" for key in ("power_cap_w", "voltage_offset_mv", "clock_offset_mhz")
+                if proposal.get(key) is not None
+            ) or "no tunable values"
+            provenance = proposal.get("provenance", {})
+            self.proposal_label.setText(
+                f"Proposed values: {values}. Provenance: {json.dumps(dict(provenance), sort_keys=True)}"
+            )
+        self._update_review_controls()
+
+    def _run_review_operation(self, action: str) -> None:
+        record = self._campaign
+        if record is None or self._bridge is None:
+            return
+        if action == "adopt" and (record.outcome != "completed" or not record.restore.confirmed):
+            return
+        self._review_operation_running = True
+        self._update_review_controls()
+
+        async def operation(rpc):
+            controller = OptimizationController(rpc, self._baseline_directory)
+            controller.review(record)
+            return await (controller.save_proposal() if action == "save" else controller.adopt_proposal())
+
+        def succeeded(result: object) -> None:
+            self._review_operation_running = False
+            if action == "save":
+                name = result.get("name", "proposal") if isinstance(result, dict) else "proposal"
+                self.status_label.setText(f"Proposal saved as {name!r}; it was not applied.")
+            else:
+                name = getattr(result, "profile_name", "proposal")
+                self.status_label.setText(f"Proposal {name!r} adopted after daemon read-back confirmation.")
+            self._update_review_controls()
+
+        def failed(message: str) -> None:
+            self._review_operation_running = False
+            self.status_label.setText(f"Proposal {action} failed: {message}")
+            self._update_review_controls()
+
+        call_operation = getattr(self._bridge, "call_operation", None)
+        if not callable(call_operation):
+            failed("review operations are unavailable until the daemon bridge is ready")
+            return
+        call_operation(operation, succeeded, failed)
+
+    def _on_save_proposal_clicked(self) -> None:
+        self._run_review_operation("save")
+
+    def _on_adopt_proposal_clicked(self) -> None:
+        self._run_review_operation("adopt")
 
     def _on_error(self, message: str) -> None:
         self.status_label.setText(f"Error: {message}")
