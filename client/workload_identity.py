@@ -32,8 +32,12 @@ class ProcessIdentity:
         for name, value in (("command", self.command), ("executable", self.executable)):
             if value is not None and not _has_text(value):
                 raise ValueError(f"{name} must be a non-empty string when provided")
+        if self.reason is not None and not _has_reason(self.reason):
+            raise ValueError("reason must be a non-empty string when provided")
         if self.pid is not None and (not _has_text(self.command) or not _has_text(self.executable)):
             raise ValueError("available process identity requires command and executable")
+        if self.pid is not None and self.reason is not None:
+            raise ValueError("available process identity requires no reason")
         if self.pid is None and not _has_reason(self.reason):
             raise ValueError("partial or unavailable process identity requires a reason")
 

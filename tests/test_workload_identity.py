@@ -107,6 +107,22 @@ def test_available_process_identity_requires_positive_integer_and_text_fields(pi
         ProcessIdentity(pid=pid, command=command, executable=executable)
 
 
+@pytest.mark.parametrize("reason", ([], {"reason"}, object(), "contradiction"))
+def test_pid_present_process_identity_rejects_any_reason(reason):
+    with pytest.raises(ValueError, match="reason"):
+        ProcessIdentity(pid=1, command="server", executable="/usr/bin/server", reason=reason)
+
+
+def test_pid_present_process_identity_rejects_mutable_reason_before_it_can_change():
+    reason: list[str] = []
+
+    with pytest.raises(ValueError, match="reason"):
+        ProcessIdentity(pid=1, command="server", executable="/usr/bin/server", reason=reason)
+
+    reason.append("later mutation")
+    assert reason == ["later mutation"]
+
+
 @pytest.mark.parametrize("field", (["server"], {"command": "server"}, {"server"}, object()))
 @pytest.mark.parametrize("name", ("command", "executable"))
 def test_pid_absent_process_identity_rejects_non_text_known_fields(name, field):
