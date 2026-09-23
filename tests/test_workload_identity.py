@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 
 import pytest
 
@@ -14,6 +15,14 @@ from client.workload_identity import (
     WorkloadSelection,
 )
 from shared.evidence import EvidenceDatum
+
+
+@dataclass(frozen=True)
+class _FrozenMutableWrapper:
+    values: list[str]
+
+    def to_dict(self) -> dict[str, object]:
+        return {"values": list(self.values)}
 
 
 def test_evidence_keeps_unavailable_distinct_from_zero():
@@ -66,6 +75,16 @@ def test_evidence_rejects_mutable_values(value):
         EvidenceDatum.available(value, source="procfs", at=1.0)
 
 
+def test_evidence_rejects_frozen_wrapper_with_mutable_field_before_it_can_change():
+    wrapper = _FrozenMutableWrapper(values=["model-a"])
+
+    with pytest.raises(TypeError, match="immutable"):
+        EvidenceDatum.available(wrapper, source="procfs", at=1.0)
+
+    wrapper.values.append("model-b")
+    assert wrapper.values == ["model-a", "model-b"]
+
+
 def test_evidence_serializes_tuples_and_frozen_typed_values_as_json():
     process = ProcessIdentity(pid=123, command="server", executable="/usr/bin/server")
     evidence = EvidenceDatum.available(("model", process), source="procfs", at=1.0)
@@ -86,6 +105,33 @@ def test_workload_identity_requires_reason_for_non_verified_gpu():
 def test_available_process_identity_requires_positive_integer_and_text_fields(pid, command, executable):
     with pytest.raises(ValueError):
         ProcessIdentity(pid=pid, command=command, executable=executable)
+
+
+@pytest.mark.parametrize("field", (["server"], {"command": "server"}, {"server"}, object()))
+@pytest.mark.parametrize("name", ("command", "executable"))
+def test_pid_absent_process_identity_rejects_non_text_known_fields(name, field):
+    kwargs = {"command": None, "executable": None, name: field}
+    with pytest.raises(ValueError, match=name):
+        ProcessIdentity(pid=None, reason="procfs inaccessible", **kwargs)
+
+
+def test_partial_process_identity_remains_json_safe_when_carried_by_workload_identity():
+    process = ProcessIdentity(pid=None, command="server", executable=None, reason="pid unavailable")
+    identity = WorkloadIdentity(
+        endpoint="http://127.0.0.1:1248",
+        adapter="vllm:http://127.0.0.1:1248",
+        server_kind="openai-compatible",
+        model_ids=("model-a",),
+        context=EvidenceDatum.available(0, source="server", at=2.0),
+        slots=EvidenceDatum.available(1, source="server", at=2.0),
+        process=EvidenceDatum.available(process, source="procfs", at=2.0),
+        gpu=GpuCorrelation(gpu="GPU 0", confidence="verified"),
+        model_file=ModelFileEvidence(path="/models/a.gguf", state="present", mountpoint="/models"),
+        observed_at=2.0,
+    )
+
+    assert identity.process.value is process
+    json.dumps(identity.to_dict())
 
 
 @pytest.mark.parametrize(

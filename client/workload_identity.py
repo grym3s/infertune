@@ -29,6 +29,9 @@ class ProcessIdentity:
             isinstance(self.pid, bool) or not isinstance(self.pid, int) or self.pid <= 0
         ):
             raise ValueError("pid must be a positive integer when available")
+        for name, value in (("command", self.command), ("executable", self.executable)):
+            if value is not None and not _has_text(value):
+                raise ValueError(f"{name} must be a non-empty string when provided")
         if self.pid is not None and (not _has_text(self.command) or not _has_text(self.executable)):
             raise ValueError("available process identity requires command and executable")
         if self.pid is None and not _has_reason(self.reason):

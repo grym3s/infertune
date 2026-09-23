@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import Literal
 
 
@@ -90,6 +90,8 @@ def _validate_value(value: object | None) -> None:
             _validate_value(item)
         return
     if _is_frozen_typed_value(value):
+        for field in fields(value):
+            _validate_value(getattr(value, field.name))
         try:
             _validate_json_value(value.to_dict())
         except (TypeError, ValueError) as error:
