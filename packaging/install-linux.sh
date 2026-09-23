@@ -108,6 +108,7 @@ TUNERD_SOCKET="${TUNERD_SOCKET:-/run/tunerd/tunerd.sock}"
 READINESS_TIMEOUT_S="${READINESS_TIMEOUT_S:-30}"
 HANDOVER_TIMEOUT_S="${HANDOVER_TIMEOUT_S:-30}"
 LEGACY_UNIT="${LEGACY_UNIT:-r9700-tunerd.service}"
+LEGACY_STATE_PATH="${LEGACY_STATE_PATH:-/run/r9700-tunerd/state}"
 NEW_UNIT="${NEW_UNIT:-tunerd.service}"
 HANDOVER_DROPIN_NAME="zz-radeontune-handover.conf"
 
@@ -152,15 +153,16 @@ dropin_file="$dropin_dir/$HANDOVER_DROPIN_NAME"
 # device files, in a test harness a synthetic tree.
 snapshot_held_devices() {
     held_devices=()
-    local base="$SYSFS_ROOT/bus/pci/devices" dev
-    [[ -d "$base" ]] || return 0
-    for dev in "$base"/*; do
-        [[ -f "$dev/power/control" ]] || continue
-        if [[ "$(cat "$dev/power/control" 2>/dev/null)" == "on" ]]; then
-            held_devices+=("$dev")
-            handover_gpus+=("$(basename "$dev")")
-        fi
-    done
+    handover_gpus=()
+    [[ -r "$LEGACY_STATE_PATH" ]] || return 1
+    local gpu dev
+    gpu="$(sed -nE 's/.*(^|[[:space:]])pci=([0-9A-Fa-f]{4}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.[0-7])([[:space:]]|$).*/\2/p' "$LEGACY_STATE_PATH" | head -1)"
+    [[ -n "$gpu" ]] || return 1
+    dev="$SYSFS_ROOT/bus/pci/devices/$gpu"
+    [[ -r "$dev/vendor" && -r "$dev/class" && -r "$dev/power/control" ]] || return 1
+    [[ "$(cat "$dev/vendor")" == "0x1002" && "$(cat "$dev/class")" == 0x03* ]] || return 1
+    [[ "$(cat "$dev/power/control")" == "on" ]] || return 1
+    held_devices=("$dev"); handover_gpus=("$gpu")
 }
 
 holds_still_on() {
@@ -411,7 +413,9 @@ if [[ "$HANDOVER_LEGACY" -eq 1 ]]; then
     # already pending: do not begin the transaction on top of it.
     check_interrupted
 
-    snapshot_held_devices
+    if ! snapshot_held_devices; then
+        handover_abort "active legacy daemon supplied no valid exact GPU evidence at $LEGACY_STATE_PATH"
+    fi
     if (( ${#held_devices[@]} == 0 )); then
         echo "==> no device currently reports power/control=on; nothing to preserve through the swap"
     else
