@@ -170,6 +170,9 @@ class _GuardState:
     #: words. None until the guard has measured this GPU once.
     last_complete: bool | None = None
     last_reason: str | None = None
+    #: Guard action/readiness explanation, separate from the measurement
+    #: provenance that `vram_reason` exposes to clients.
+    last_outcome_reason: str | None = None
     #: De-duplication keys for the two rate-limited reports. Each is a stable
     #: tuple of gap KINDS, never a rendered string: a report whose text
     #: carries a live byte count changes on nearly every poll, and keying on
@@ -392,8 +395,8 @@ class Watchdog:
     def _guard_reason(gpu: str, state: _GuardState) -> str:
         if not state.evaluated:
             return "the eviction guard has not evaluated this GPU yet"
-        if state.last_reason:
-            return state.last_reason
+        if state.last_outcome_reason:
+            return state.last_outcome_reason
         return "the eviction guard evaluated this GPU"
 
     # -- lifecycle --------------------------------------------------------
@@ -1049,7 +1052,7 @@ class Watchdog:
             awake = await self._call_driver(self._driver.is_awake, gpu)
         except Exception as exc:
             self._guard_failed[gpu] = True
-            state.last_reason = f"the PM-safe awake check failed ({exc})"
+            state.last_outcome_reason = f"the PM-safe awake check failed ({exc})"
             await self._handle_driver_reset(gpu, exc)
             return
         if not awake:
@@ -1384,7 +1387,7 @@ class Watchdog:
             if not held:
                 # Nothing to enforce: a suspended card cannot be measured
                 # and there is no hold to protect.
-                state.last_reason = "the card is runtime-suspended and no hold is engaged"
+                state.last_outcome_reason = "the card is runtime-suspended and no hold is engaged"
                 return
             decision = safety.evaluate_evict_guard(
                 vram_used_bytes=vram,
@@ -1397,7 +1400,7 @@ class Watchdog:
                 f"eviction guard: {gpu} is runtime-suspended; keeping the hold on the "
                 f"last known measurements ({decision.reason})",
             )
-            state.last_reason = f"the card is runtime-suspended; the hold is kept ({decision.reason})"
+            state.last_outcome_reason = f"the card is runtime-suspended; the hold is kept ({decision.reason})"
             return
 
         try:
@@ -1405,7 +1408,7 @@ class Watchdog:
             gtt_now = await self._call_driver(self._driver.read_gtt_total_bytes, gpu)
         except Exception as exc:
             self._guard_failed[gpu] = True
-            state.last_reason = f"the PM-safe VRAM measurement failed ({exc})"
+            state.last_outcome_reason = f"the PM-safe VRAM measurement failed ({exc})"
             await self._handle_driver_reset(gpu, exc)
             return
         measurement = await self._confirm_coverage(gpu, measurement, state)
@@ -1428,7 +1431,7 @@ class Watchdog:
             await self._report_guard_unknown(
                 gpu, measurement.reason, decision.reason, ("measurement",) + measurement.gaps
             )
-            state.last_reason = f"VRAM in use is unknown ({measurement.reason}); {decision.reason}"
+            state.last_outcome_reason = f"VRAM in use is unknown ({measurement.reason}); {decision.reason}"
             return
 
         vram = measurement.bytes
@@ -1453,7 +1456,7 @@ class Watchdog:
                 decision.reason,
                 ("gtt",),
             )
-            state.last_reason = f"total GTT is not known yet; {decision.reason}"
+            state.last_outcome_reason = f"total GTT is not known yet; {decision.reason}"
             return
 
         release_source = ""
@@ -1501,7 +1504,7 @@ class Watchdog:
                 )
             if release_decision is None or not release_decision.released:
                 await self._report_guard_incomplete(gpu, measurement, decision.reason, held)
-                state.last_reason = f"measurement is not device-wide; {decision.reason}"
+                state.last_outcome_reason = f"measurement is not device-wide; {decision.reason}"
                 return
             # Fall out to the release below, decided on the device-wide figure
             # rather than on the larger per-client sum. It is smaller than a
@@ -1518,11 +1521,11 @@ class Watchdog:
                 await self._call_driver(self._driver.set_pm_hold, gpu, True)
             except Exception as exc:
                 self._guard_failed[gpu] = True
-                state.last_reason = f"the hold could not be engaged ({exc})"
+                state.last_outcome_reason = f"the hold could not be engaged ({exc})"
                 await self._log("error", f"eviction guard: failed to hold {gpu} awake: {exc}")
                 return
             state.held = True
-            state.last_reason = f"holding the card awake; {decision.reason}"
+            state.last_outcome_reason = f"holding the card awake; {decision.reason}"
             coverage = "" if measurement.complete else " (on a measurement that is not device-wide)"
             await self._log(
                 "warning",
@@ -1533,17 +1536,17 @@ class Watchdog:
                 await self._call_driver(self._driver.set_pm_hold, gpu, False)
             except Exception as exc:
                 self._guard_failed[gpu] = True
-                state.last_reason = f"the hold could not be released ({exc})"
+                state.last_outcome_reason = f"the hold could not be released ({exc})"
                 await self._log("error", f"eviction guard: failed to release the hold on {gpu}: {exc}")
                 return
             state.held = False
-            state.last_reason = f"released the hold; {decision.reason}{release_source}"
+            state.last_outcome_reason = f"released the hold; {decision.reason}{release_source}"
             await self._log(
                 "info",
                 f"eviction guard: released the hold on {gpu}; {decision.reason}{release_source}",
             )
         else:
-            state.last_reason = decision.reason
+            state.last_outcome_reason = decision.reason
 
     async def _report_guard_unknown(
         self, gpu: str, source_reason: str, decision_reason: str, key: tuple
