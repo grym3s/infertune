@@ -1131,12 +1131,18 @@ def test_screenshots_of_every_page_and_every_hard_state(qtbot, daemon_thread):
         _hold_live_feed(True)
         fan.set_gpu(gpu)
         fan.update_telemetry(_telemetry(gpu, ts=datetime.datetime.now().timestamp()))
-        fan.on_state_changed(
-            _state(gpu, verified_at=verification_stamp(datetime.datetime.now().timestamp()))
-        )
         window.select_page("Fan")
+        # The verified capture must follow FanCurveEditor.apply() through the
+        # mock daemon's set-curve/set-mode callbacks; injecting a state would
+        # prove only the renderer can display a receipt-shaped state.
+        fan.apply()
+        qtbot.waitUntil(
+            lambda: fan.acknowledgement_text().startswith("Saved. Read back: fan curve ="),
+            timeout=10000,
+        )
         QApplication.processEvents()
         assert fan.verification.state is VerificationState.FRESH
+        assert fan.ack_label.isVisible()
         # The three state heroes, rendered by the real stylesheet: the 34 px
         # hero treatment (spec sec 2) and the semantic caption that says which
         # sensor each number came from, so `61 °C` is not ambiguous in the PNG.

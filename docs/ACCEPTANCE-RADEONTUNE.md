@@ -326,10 +326,11 @@ PASS / FAIL: ______
 
 **(c) released again below 32 C.** Stop the load, let the junction fall to
 32 C or lower. Expected: the daemon releases the table, `fan_curve` returns to
-its firmware form, and RPM falls back to 0. Watch the JUNCTION for this, not the
-edge (`radeontune-cli telemetry --follow` prints `junction=`): the edge sits
-2-3 C lower, so an edge reading of 31 C still has the gate above the release
-point with the table correctly committed.
+its firmware form, and RPM falls back to 0 while the card remains awake in D0;
+record the runtime state so a later suspend-path stop is not substituted. Watch
+the JUNCTION for this, not the edge (`radeontune-cli telemetry --follow` prints
+`junction=`): the edge sits 2-3 C lower, so an edge reading of 31 C still has
+the gate above the release point with the table correctly committed.
 
 PASS / FAIL: ______
 
@@ -354,8 +355,9 @@ more often than the 5 s autosuspend window:
 * the subscriber telemetry loop read sensors on its 9 s idle floor, which is
   longer than the autosuspend window only for a card that is already asleep: on
   a card that is already awake, each read re-arms it, so the card sat in D0 for
-  five seconds of every nine and the fan (which stops only in D3cold) never
-  stopped.
+  five seconds of every nine and the card never reached its D3cold path. That
+  observation is not evidence for Step 4b(a): its authoritative criterion is
+  the separately captured 0 RPM while awake in active D0.
 
 Fixed in the daemon: `daemon_status` answers from the driver's cached
 discovery (`BaseDriver.known_gpu_ids()`), and while the OD fan table is
@@ -400,11 +402,11 @@ for the hold.
 
 #### 4b.2 A stale runtime-PM pin (t_a6d2400e)
 
-A card held awake (`power/control=on`) cannot runtime-suspend, and the
-firmware's automatic fan mode reaches true 0 RPM only in the idle/D3cold path
-(`r9700-tunerd` docs/AMDGPU-R9700-NOTES.md; every other lever on this card is
-refused). So a pin with nobody behind it is a sufficient explanation for a fan
-that never stops on a cool, idle card. Found live 2026-09-14: 25 C, 2043 RPM,
+A card held awake (`power/control=on`) cannot runtime-suspend, so it prevents
+the firmware's D3cold zero-RPM path. That path is distinct from Step 4b(a)'s
+authoritative active-D0 0 RPM artifact and cannot substitute for it. A pin with
+nobody behind it can still explain a fan that never stops on a cool, idle card.
+Found live 2026-09-14: 25 C, 2043 RPM,
 `power/control=on`, `runtime_status=active`, 41 MB of VRAM resident, while the
 running daemon reported `holding: false`.
 
@@ -419,8 +421,9 @@ echo auto | sudo tee /sys/bus/pci/devices/0000:c7:00.0/power/control
 ```
 
 Expected if the premise holds: `suspended` within about 5 s, and the fan
-falling toward 0 RPM. If it does not, the firmware's zero-RPM path has another
-gate and this step stays open.
+falling toward 0 RPM. This is evidence only for the D3cold path, not for
+Step 4b(a)'s awake-D0 criterion. If it does not, the firmware's suspend-path
+zero-RPM behavior has another gate and this step stays open.
 
 **Daemon-side, no root** (the code half, covered by
 `tests/test_evict_guard.py::test_watchdog_adopts_the_hold_its_previous_life_left_and_releases_it`
