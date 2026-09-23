@@ -10,6 +10,8 @@
 
 **Spec:** `docs/superpowers/specs/2026-09-23-radeontune-ai-first-1.0-design.md`
 
+**User interface reference (2026-09-23):** The owner prefers the working R9700 Tuner desktop UI at `/home/grymes/Projects/AI Projects/r9700-tunerd/ui/index.html` over the current RadeonTune presentation. Carry forward its clear fan point table, engagement threshold, live PWM/RPM marker, and explicit firmware-control action. RadeonTune must still label the exact target GPU and distinguish requested settings from daemon-confirmed read-back; never copy the reference UI's default or simulated values as live evidence.
+
 ## Global Constraints
 
 - Critical actions work without a mouse.
@@ -25,6 +27,8 @@
 - A 200% scale layout may scroll but must not clip the active control or action receipt.
 - Error, stale, partial, unsupported, and disconnected states need distinct text, not just different colors.
 - Dialog confirmation and cancellation must have predictable focus and Escape behavior.
+- Fan, tuning, workload, and adoption actions must keep a visible `Target: GPU name · PCI ID` label current before activation. A stale draft or receipt may not appear to target a newly selected GPU.
+- Fan policy must show the requested curve, the daemon-confirmed curve or firmware ownership, and live PWM/RPM/junction only when measured. The reference UI's readable controls are the visual target; RadeonTune's explicit verification states remain authoritative.
 
 ---
 
