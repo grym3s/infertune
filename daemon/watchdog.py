@@ -1436,6 +1436,8 @@ class Watchdog:
         if gtt_now is not None:
             gtt = gtt_now
             state.last_gtt = gtt_now
+        # A pass is eligible for readiness only with both threshold inputs.
+        state.coverage_ready = bool(state.coverage_ready and gtt is not None and gtt > 0)
 
         if measurement.bytes is None:
             # Neither the PM-safe source nor the confirm could produce a
@@ -1544,6 +1546,7 @@ class Watchdog:
                 await self._log("error", f"eviction guard: failed to hold {gpu} awake: {exc}")
                 return
             state.held = True
+            self._guard_failed[gpu] = False
             state.last_outcome_reason = f"holding the card awake; {decision.reason}"
             coverage = "" if measurement.complete else " (on a measurement that is not device-wide)"
             await self._log(
@@ -1559,6 +1562,7 @@ class Watchdog:
                 await self._log("error", f"eviction guard: failed to release the hold on {gpu}: {exc}")
                 return
             state.held = False
+            self._guard_failed[gpu] = False
             state.last_outcome_reason = f"released the hold; {decision.reason}{release_source}"
             await self._log(
                 "info",
@@ -1566,6 +1570,7 @@ class Watchdog:
             )
         else:
             state.last_outcome_reason = decision.reason
+            self._guard_failed[gpu] = False
         if self._armed:
             await self._refresh_guard_readiness()
 

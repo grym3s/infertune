@@ -350,8 +350,9 @@ That makes running both at once worse than duplicated tuning:
 
 The interlock is a **read-only** startup check. Before any hardware access
 (ahead of driver selection and `list_gpus()`), `tunerd` calls
-`detect_sibling_daemon()` and refuses to start when either piece of
-independent evidence fires:
+`detect_sibling_daemon()` treats the state file as corroborative only. A live
+process or an active/activating unit decides exit 4; a fresh file alone never
+blocks startup:
 
 - `state-file-fresh`: the sibling's state file (default
   `/run/r9700-tunerd/state`) exists, is non-empty, and was written within
