@@ -41,7 +41,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ...discovery import DEFAULT_PROC_ROOT, MAX_DISCOVERED_ENDPOINTS, scan_listening_sockets
+from ...discovery import DEFAULT_PROC_ROOT, MAX_DISCOVERED_ENDPOINTS
 from ...discovery import ListeningEndpoint
 from ...models import (
     DEFAULT_SCAN_BUDGET_S,
@@ -286,8 +286,7 @@ class ModelsPage(QWidget):
 
     def _render(self, result: ScanResult) -> None:
         self._last_result = result
-        listeners = scan_listening_sockets(self._proc_root).endpoints
-        endpoints = {endpoint.base_url: endpoint for endpoint in listeners}
+        endpoints = {endpoint.base_url: endpoint for endpoint in result.listener_endpoints}
         self._identities = {
             server.base_url: self._identity_for(server, endpoints.get(server.base_url))
             for server in result.model_servers

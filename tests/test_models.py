@@ -24,6 +24,7 @@ from client.models import (
     DEFAULT_SERVER_URLS,
     DiscoveredServer,
     LlamaServerProbe,
+    ScanResult,
     ServerInfo,
     check_file_present,
 )
@@ -486,6 +487,42 @@ def test_models_page_selection_keeps_scan_socket_and_cached_gpu_evidence(qtbot, 
         assert identity.gpu.confidence == "verified"
     finally:
         server.stop()
+
+
+def test_models_page_selection_uses_retained_scan_endpoint_without_rescanning(qtbot, tmp_path, monkeypatch):
+    """A later port rebind cannot replace the inode recorded by this scan."""
+    inode = 771
+    endpoint = ListeningEndpoint("tcp", "127.0.0.1", 1248, inode)
+    server = DiscoveredServer(
+        endpoint.base_url, "listening", "openai-compatible", True,
+        None, None, ("model-a",), 4096, 1, 0, None,
+    )
+    result = ScanResult(1, 1, (server,), (), True, None, listener_endpoints=(endpoint,))
+
+    class Scanner:
+        def scan(self):
+            return result
+
+    fd = tmp_path / "42" / "fd"
+    fd.mkdir(parents=True)
+    (fd / "3").symlink_to(f"socket:[{inode}]")
+    (tmp_path / "42" / "cmdline").write_bytes(b"server\0")
+    (tmp_path / "42" / "exe").symlink_to("/usr/bin/server")
+    import client.ui.widgets.models_page as models_page
+
+    monkeypatch.setattr(
+        models_page, "scan_listening_sockets", lambda *_: pytest.fail("must not rescan procfs"),
+        raising=False,
+    )
+    page = ModelsPage(scanner=Scanner(), proc_root=str(tmp_path))
+    qtbot.addWidget(page)
+    page.set_daemon_status({"runtime_evidence": {"GPU 7": {"pids": [42]}}})
+    page.refresh()
+    with qtbot.waitSignal(page.workload_selected, timeout=1000) as emitted:
+        page.table.selectRow(0)
+    identity = emitted.args[0].identity
+    assert identity.process.value is not None and identity.process.value.pid == 42
+    assert identity.gpu.gpu == "GPU 7"
 
 
 def test_models_page_refresh_button_reprobes(qtbot):

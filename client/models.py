@@ -250,6 +250,10 @@ class ScanResult:
     discovery_enabled: bool
     note: str | None
     answered_not_model_urls: tuple[str, ...] = ()
+    #: Exact listener records read for this scan, including their procfs
+    #: inodes. Kept additively so a later selection never needs a second
+    #: socket-table read that could observe a rebind instead.
+    listener_endpoints: tuple[ListeningEndpoint, ...] = ()
 
     @property
     def model_servers(self) -> tuple[DiscoveredServer, ...]:
@@ -954,6 +958,7 @@ class ModelServerScanner:
             discovery_enabled=self.discover,
             note=" ".join(notes) if notes else None,
             answered_not_model_urls=tuple(answered_not_model),
+            listener_endpoints=endpoints,
         )
 
     def _probe_candidates(
