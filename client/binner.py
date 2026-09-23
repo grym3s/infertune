@@ -428,6 +428,8 @@ class BinnerRunner(QObject):
                 results.append(step)
                 self.progress.emit(step.to_dict())
 
+                self._record_step_failure(step, campaign_errors)
+
                 if not step.stable:
                     self.log.emit(f"binner: step {index} at {applied_mv}mV unstable, backing off")
                     break
@@ -441,12 +443,19 @@ class BinnerRunner(QObject):
             self.error.emit(str(exc))
         finally:
             if connected:
-                _final_state, restore = await self._restore_pre_campaign_state(client, pre_campaign_state)
+                try:
+                    _final_state, restore = await self._restore_pre_campaign_state(client, pre_campaign_state)
+                except Exception as exc:  # transport failure must not skip finalization
+                    restore = RestoreOutcome(
+                        True, False,
+                        pre_campaign_state.profile if pre_campaign_state is not None else None,
+                        str(exc),
+                    )
                 if not restore.confirmed:
                     message = f"failed to restore pre-campaign state: {restore.reason}"
                     campaign_errors.append(message)
                     self.error.emit(message)
-            outcome = "aborted" if self._stop_requested else ("failed" if campaign_errors else "completed")
+            outcome = self._campaign_outcome(self._stop_requested, campaign_errors)
             campaign = self._campaign_record(
                 results, pre_campaign_state, daemon_info, restore, campaign_errors, outcome, started_at,
             )
@@ -455,10 +464,27 @@ class BinnerRunner(QObject):
                 self.log.emit(f"binner: campaign written to {path}")
             except Exception as exc:  # noqa: BLE001 - recording a failure must not strand the runner
                 self.error.emit(f"failed to persist campaign: {exc}")
-            await client.close()
-            self._running = False
-            self.campaign_finished.emit(campaign)
-            self.finished.emit(profile)
+            try:
+                await client.close()
+            except Exception as exc:  # close is best-effort; completion signals still matter
+                self.error.emit(f"failed to close binner connection: {exc}")
+            finally:
+                self._running = False
+                self.campaign_finished.emit(campaign)
+                self.finished.emit(profile)
+
+    @staticmethod
+    def _record_step_failure(step: BinnerStepResult, errors: list[str]) -> None:
+        """Retain incomplete measurement evidence so it cannot look completed."""
+        if step.driver_error:
+            errors.append(f"step {step.index}: {step.driver_error}")
+        elif step.samples == 0:
+            errors.append(f"step {step.index}: no telemetry samples")
+
+    @staticmethod
+    def _campaign_outcome(stop_requested: bool, errors: list[str]) -> str:
+        """An explicit abort wins; otherwise any campaign error is a failure."""
+        return "aborted" if stop_requested else ("failed" if errors else "completed")
 
     async def _warmup(self, client: AsyncIpcClient) -> bool:
         """Run an unmeasured warmup, stopping promptly without leaving load set."""
@@ -496,7 +522,7 @@ class BinnerRunner(QObject):
                 {"gpu": self.gpu, "mv": pre_state.voltage_offset_mv, "wake": True},
             )
             readback = GpuState.from_dict(await client.request(METHOD_GET_STATE, {"gpu": self.gpu}))
-        except (JsonRpcError, ValueError, KeyError) as exc:
+        except (ConnectionError, JsonRpcError, ValueError, KeyError) as exc:
             return None, RestoreOutcome(True, False, profile, str(exc))
         confirmed = readback.voltage_offset_mv == pre_state.voltage_offset_mv
         reason = None if confirmed else "daemon read-back did not match pre-campaign voltage offset"

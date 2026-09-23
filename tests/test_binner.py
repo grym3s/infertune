@@ -17,8 +17,9 @@ import pytest
 
 pytest.importorskip("pytestqt")
 
-from client.binner import BinnerRunner
+from client.binner import BinnerRunner, BinnerStepResult
 from client.campaign import CampaignRecord
+from client.ipc_client import ConnectionClosed
 from client.ui.widgets.binner_page import BinnerPage
 from client.workload_identity import (
     GpuCorrelation,
@@ -39,7 +40,7 @@ from daemon.drivers import select_driver
 from daemon.ipc_server import IpcServer
 from daemon.state import DaemonState
 from daemon.watchdog import Watchdog
-from shared.protocol import Profile
+from shared.protocol import FanState, GpuState, Profile, RuntimePmState
 
 
 def test_selected_workload_sets_adapter_without_overwriting_expert_override(qtbot):
@@ -63,6 +64,38 @@ def test_selected_workload_sets_adapter_without_overwriting_expert_override(qtbo
     page.throughput_edit.setText("cmd:/tmp/throughput.log")
     page.set_workload(WorkloadSelection(identity, "vllm:http://127.0.0.1:8000"))
     assert page.throughput_edit.text() == "cmd:/tmp/throughput.log"
+
+
+def test_restore_connection_loss_is_recorded_instead_of_escaping_finalization():
+    """A dropped daemon during either restore request still yields a receipt."""
+    runner = BinnerRunner.__new__(BinnerRunner)
+    runner.gpu = "gpu-0"
+
+    class DroppedDaemon:
+        async def request(self, *_args, **_kwargs):
+            raise ConnectionClosed("daemon disconnected during restore")
+
+    state = GpuState(
+        gpu="gpu-0", power_cap_w=None, voltage_offset_mv=0, clock_offset_mhz=None,
+        fan=FanState(mode="auto", pwm_pct=None, curve=None), profile="Before",
+        runtime_pm=RuntimePmState(status="active", control="auto"), stock=True, ts=0.0,
+    )
+    _readback, restore = asyncio.run(runner._restore_pre_campaign_state(DroppedDaemon(), state))
+    assert restore.attempted is True
+    assert restore.confirmed is False
+    assert "disconnected" in (restore.reason or "")
+
+
+def test_incomplete_measurement_makes_campaign_outcome_failed():
+    incomplete = BinnerStepResult(
+        index=0, voltage_offset_mv=0, mean_power_w=None, max_junction_c=None,
+        mean_gfx_clock_mhz=None, mean_busy_pct=None, stable=False, efficiency=None,
+        watchdog_event=None, driver_error="connection closed", samples=0,
+    )
+    errors: list[str] = []
+    BinnerRunner._record_step_failure(incomplete, errors)
+    assert errors == ["step 0: connection closed"]
+    assert BinnerRunner._campaign_outcome(False, errors) == "failed"
 
 
 class _DaemonThread:
