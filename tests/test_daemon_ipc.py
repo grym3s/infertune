@@ -259,7 +259,7 @@ async def test_daemon_status_bounds_reapply_history_and_keeps_gpu_confirmed_time
     server, driver, socket_path, gpu_ids, stopped = daemon_env
     gpu = gpu_ids[0]
     for index in range(25):
-        server.state.record_reapply("voltage_offset_mv", -index, float(index), "wake from D3cold")
+        server.state.record_reapply("voltage_offset_mv", -index, float(index), "wake from D3cold", gpu=gpu)
     server.state.record_applied(driver.get_state(gpu))
 
     client = await _connect(socket_path)
@@ -269,6 +269,16 @@ async def test_daemon_status_bounds_reapply_history_and_keeps_gpu_confirmed_time
     assert evidence["reapply_history"][0]["at"] == 5.0
     assert evidence["confirmed_at"] is not None
     client.writer.close()
+
+
+def test_runtime_history_is_filtered_to_the_requested_gpu_and_omits_unattributed_legacy_events(tmp_path):
+    state = DaemonState(str(tmp_path / "state"))
+    state.record_reapply("voltage_offset_mv", -50, 1.0, "wake", gpu="gpu-a")
+    state.record_reapply("power_cap_w", 200, 2.0, "wake", gpu="gpu-b")
+    state.record_reapply("fan_curve", [], 3.0, "legacy wake")
+
+    assert [event["setting"] for event in state.recent_reapply_history("gpu-a")] == ["voltage_offset_mv"]
+    assert [event["setting"] for event in state.recent_reapply_history("gpu-b")] == ["power_cap_w"]
 
 
 @pytest.mark.asyncio

@@ -13,6 +13,7 @@ from __future__ import annotations
 import dataclasses
 import datetime
 import json
+import math
 import os
 import platform as _platform
 import sys
@@ -975,8 +976,10 @@ class RuntimeEvidence:
             raise ValueError("guard_coverage must be complete, partial, or unavailable")
         if self.held_awake_reason is not None and not isinstance(self.held_awake_reason, str):
             raise ValueError("held_awake_reason must be a string or null")
-        if self.confirmed_at is not None and not isinstance(self.confirmed_at, (int, float)):
-            raise ValueError("confirmed_at must be a number or null")
+        if self.confirmed_at is not None and (
+            isinstance(self.confirmed_at, bool) or not isinstance(self.confirmed_at, (int, float)) or not math.isfinite(self.confirmed_at)
+        ):
+            raise ValueError("confirmed_at must be a finite number or null")
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self) | {"memory": self.memory.to_dict()}
@@ -988,10 +991,27 @@ class RuntimeEvidence:
         if not isinstance(memory, dict):
             raise ValueError("memory must be an object")
         _require_keys(memory, ("value", "availability", "source", "observed_at", "reason"), "EvidenceDatum")
+        history = d["reapply_history"]
+        if not isinstance(history, (list, tuple)) or len(history) > 20:
+            raise ValueError("reapply_history must be a bounded sequence")
+        validated_history: list[dict[str, Any]] = []
+        for entry in history:
+            if not isinstance(entry, dict):
+                raise ValueError("reapply history entries must be objects")
+            _require_keys(entry, ("setting", "value", "at", "reason"), "reapply history entry")
+            if not isinstance(entry["setting"], str) or not entry["setting"]:
+                raise ValueError("reapply history setting must be non-empty")
+            if not isinstance(entry["reason"], str) or not entry["reason"]:
+                raise ValueError("reapply history reason must be non-empty")
+            if isinstance(entry["at"], bool) or not isinstance(entry["at"], (int, float)) or not math.isfinite(entry["at"]):
+                raise ValueError("reapply history timestamp must be finite")
+            if "gpu" in entry and (not isinstance(entry["gpu"], str) or not entry["gpu"]):
+                raise ValueError("reapply history gpu must be non-empty")
+            validated_history.append(dict(entry))
         return cls(
             memory=EvidenceDatum(**memory), guard_ready=bool(d["guard_ready"]),
             guard_coverage=d["guard_coverage"], held_awake_reason=d["held_awake_reason"],
-            reapply_history=list(d["reapply_history"]), confirmed_at=d["confirmed_at"],
+            reapply_history=validated_history, confirmed_at=d["confirmed_at"],
         )
 
 

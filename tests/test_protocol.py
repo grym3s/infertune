@@ -4,6 +4,7 @@ error codes, framing, message helpers, and endpoint resolution."""
 from __future__ import annotations
 
 import json
+import math
 import os
 
 import pytest
@@ -403,6 +404,23 @@ def test_runtime_evidence_preserves_partial_zero_and_stale_memory_round_trip():
         "reapply_history": [{"setting": "voltage", "value": -50, "at": 4.0, "reason": "wake"}], "confirmed_at": 3.0,
     })
     assert proto.RuntimeEvidence.from_dict(stale.to_dict()) == stale
+
+
+@pytest.mark.parametrize("history,confirmed_at", [
+    ("not a history", None),
+    ({"setting": "voltage"}, None),
+    ([{"setting": "voltage", "value": -50, "at": "soon", "reason": "wake"}], None),
+    ([{"setting": "voltage", "value": -50, "at": 1.0, "reason": "wake"}], True),
+    ([{"setting": "voltage", "value": -50, "at": 1.0, "reason": "wake"}], math.inf),
+])
+def test_runtime_evidence_rejects_malformed_history_and_confirmed_timestamp(history, confirmed_at):
+    payload = {
+        "memory": {"value": 1, "availability": "available", "reason": None, "observed_at": 1.0, "source": "cache"},
+        "guard_ready": True, "guard_coverage": "complete", "held_awake_reason": None,
+        "reapply_history": history, "confirmed_at": confirmed_at,
+    }
+    with pytest.raises((TypeError, ValueError)):
+        proto.RuntimeEvidence.from_dict(payload)
 
 
 def test_dataclass_from_dict_missing_keys_raises():

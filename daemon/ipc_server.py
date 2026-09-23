@@ -903,7 +903,6 @@ class IpcServer:
 
             watchdog_state = WatchdogState(armed=False, last_event=None)
         runtime_snapshots = self.watchdog.runtime_evidence_snapshot() if self.watchdog is not None else {}
-        history = self.state.recent_reapply_history()
         runtime_evidence = {}
         from shared.protocol import RuntimeEvidence
         for gpu in gpu_ids:
@@ -915,7 +914,8 @@ class IpcServer:
                 }
             applied = self.state.last_applied(gpu)
             runtime_evidence[gpu] = RuntimeEvidence.from_dict(snapshot | {
-                "reapply_history": history, "confirmed_at": applied.ts if applied is not None else None,
+                "reapply_history": self.state.recent_reapply_history(gpu),
+                "confirmed_at": applied.ts if applied is not None else None,
             })
         status = DaemonStatus(
             uptime_s=time.monotonic() - self._start_ts,

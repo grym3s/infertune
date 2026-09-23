@@ -61,7 +61,13 @@ def _clean_reapply_entry(entry: object) -> dict | None:
         return None
     if not isinstance(reason, str) or not reason:
         return None
-    return {"setting": setting, "value": entry.get("value"), "at": float(at), "reason": reason}
+    cleaned = {"setting": setting, "value": entry.get("value"), "at": float(at), "reason": reason}
+    gpu = entry.get("gpu")
+    if gpu is not None:
+        if not isinstance(gpu, str) or not gpu:
+            return None
+        cleaned["gpu"] = gpu
+    return cleaned
 
 
 def _atomic_write_json(path: str, data: dict) -> None:
@@ -261,7 +267,7 @@ class DaemonState:
 
     # -- re-apply history (bounded) ---------------------------------------
 
-    def record_reapply(self, setting: str, value: object, at: float, reason: str) -> None:
+    def record_reapply(self, setting: str, value: object, at: float, reason: str, *, gpu: str | None = None) -> None:
         """Append one durable re-apply event and persist immediately.
 
         `value` is whatever was applied (a number, a mode string, a curve
@@ -276,9 +282,12 @@ class DaemonState:
             raise ValueError("re-apply reason must be a non-empty string")
         if isinstance(at, bool) or not isinstance(at, (int, float)) or not math.isfinite(at):
             raise ValueError("re-apply time must be a finite number of epoch seconds")
-        self._reapply_history.append(
-            {"setting": setting, "value": value, "at": float(at), "reason": reason}
-        )
+        if gpu is not None and (not isinstance(gpu, str) or not gpu):
+            raise ValueError("re-apply gpu must be a non-empty string or null")
+        entry = {"setting": setting, "value": value, "at": float(at), "reason": reason}
+        if gpu is not None:
+            entry["gpu"] = gpu
+        self._reapply_history.append(entry)
         if len(self._reapply_history) > MAX_REAPPLY_HISTORY:
             self._reapply_history = self._reapply_history[-MAX_REAPPLY_HISTORY:]
         self._save()
@@ -287,9 +296,16 @@ class DaemonState:
         """Return a copy of the stored re-apply events, oldest first."""
         return [dict(entry) for entry in self._reapply_history]
 
-    def recent_reapply_history(self, limit: int = MAX_STATUS_REAPPLY_HISTORY) -> list[dict]:
-        """Return a response-bounded copy of the newest durable events."""
-        return [dict(entry) for entry in self._reapply_history[-max(0, min(limit, MAX_STATUS_REAPPLY_HISTORY)):]]
+    def recent_reapply_history(self, gpu: str, limit: int = MAX_STATUS_REAPPLY_HISTORY) -> list[dict]:
+        """Return a response-bounded copy of newest events attributed to `gpu`.
+
+        Legacy entries without an identity are deliberately omitted: assigning
+        them to every card would invent attribution.
+        """
+        if not isinstance(gpu, str) or not gpu:
+            raise ValueError("runtime history gpu must be a non-empty string")
+        matching = [entry for entry in self._reapply_history if entry.get("gpu") == gpu]
+        return [dict(entry) for entry in matching[-max(0, min(limit, MAX_STATUS_REAPPLY_HISTORY)):]]
 
     # -- auto-switch rules -------------------------------------------
 

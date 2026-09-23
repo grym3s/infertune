@@ -1254,7 +1254,7 @@ class Watchdog:
                 continue
             try:
                 self._state.record_reapply(
-                    "voltage_offset_mv", mv, time.time(), "wake from D3cold"
+                    "voltage_offset_mv", mv, time.time(), "wake from D3cold", gpu=gpu
                 )
             except Exception:
                 pass
@@ -1290,7 +1290,7 @@ class Watchdog:
             await self._log("warning", f"wake re-apply: rewriting the power cap of {gpu} failed: {exc}")
             return False
         try:
-            self._state.record_reapply("power_cap_w", cap_w, time.time(), "wake from D3cold")
+            self._state.record_reapply("power_cap_w", cap_w, time.time(), "wake from D3cold", gpu=gpu)
         except Exception:
             pass
         return True
