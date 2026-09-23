@@ -245,6 +245,29 @@ PRESETS: dict[str, FanPreset] = {
 }
 
 
+# User-facing policy names are intentionally separate from workload classes.
+# The former are stable choices suitable for UI and IPC; the latter describe
+# observed workload evidence.  Keeping this table as aliases prevents a second
+# set of hand-maintained curves from drifting out of validation.
+FAN_POLICY_AI_SUSTAINED = "ai-sustained"
+FAN_POLICY_GAMING = "gaming"
+FAN_POLICY_QUIET = "quiet"
+FAN_POLICY_STOCK = "stock"
+
+FAN_POLICY_NAMES = (
+    FAN_POLICY_AI_SUSTAINED,
+    FAN_POLICY_GAMING,
+    FAN_POLICY_QUIET,
+    FAN_POLICY_STOCK,
+)
+
+_POLICY_PRESET_WORKLOADS: dict[str, str] = {
+    FAN_POLICY_AI_SUSTAINED: WORKLOAD_INFERENCE,
+    FAN_POLICY_GAMING: WORKLOAD_GAMING,
+    FAN_POLICY_QUIET: WORKLOAD_IDLE,
+}
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -289,6 +312,38 @@ def preset_names() -> tuple[str, ...]:
     ordered = [workload for workload in WORKLOAD_PRECEDENCE if workload in PRESETS]
     extra = sorted(workload for workload in PRESETS if workload not in WORKLOAD_PRECEDENCE)
     return tuple(ordered + extra)
+
+
+def fan_policy_names() -> tuple[str, ...]:
+    """Return stable user-facing fan-policy names in display order.
+
+    ``stock`` is present even though it has no curve: it returns control to
+    firmware automatic mode rather than inventing a zero-PWM curve.
+    """
+    return FAN_POLICY_NAMES
+
+
+def preset_for_policy(name: str) -> FanPreset | None:
+    """Return the validated preset behind a user-facing policy, if any.
+
+    ``stock`` and unknown names deliberately return ``None``.  Stock is not
+    an idle curve; it means firmware automatic mode owns the fan table.
+    """
+    workload = _POLICY_PRESET_WORKLOADS.get(name)
+    return PRESETS.get(workload) if workload is not None else None
+
+
+def fan_policy_fan_dict(name: str) -> dict[str, Any] | None:
+    """Shape a policy into daemon fan fields without doing I/O.
+
+    The curve policies reuse :func:`to_fan_dict` exactly.  ``stock`` is the
+    explicit firmware-release request, never a zero-PWM curve.  Unknown names
+    return ``None`` so callers must reject them instead of guessing.
+    """
+    if name == FAN_POLICY_STOCK:
+        return {"mode": "auto", "pwm_pct": None, "curve": None}
+    preset = preset_for_policy(name)
+    return to_fan_dict(preset) if preset is not None else None
 
 
 def validate_preset(preset: FanPreset) -> tuple[str, ...]:

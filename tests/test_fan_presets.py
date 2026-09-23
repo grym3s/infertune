@@ -15,11 +15,18 @@ import pytest
 
 from shared import safety
 from shared.fan_presets import (
+    FAN_POLICY_AI_SUSTAINED,
+    FAN_POLICY_GAMING,
+    FAN_POLICY_QUIET,
+    FAN_POLICY_STOCK,
     FAN_PRESET_ENGAGE_MAX_C,
     FAN_PRESET_HYSTERESIS_MAX_C,
     FanPreset,
     PRESETS,
     describe_preset,
+    fan_policy_fan_dict,
+    fan_policy_names,
+    preset_for_policy,
     preset_for,
     preset_names,
     to_fan_dict,
@@ -96,6 +103,33 @@ def test_presets_cover_exactly_the_three_workload_classes():
     assert isinstance(preset_names(), tuple)
     # precedence order from shared.profiles, so callers can rely on it
     assert preset_names() == (WORKLOAD_INFERENCE, WORKLOAD_GAMING, WORKLOAD_IDLE)
+
+
+def test_user_facing_policy_names_reuse_validated_curves_and_stock_releases_firmware():
+    """Policy labels are stable UI/IPC names, while Stock is deliberately
+    not a curve: it asks the daemon to return the fan table to firmware auto.
+    """
+    assert fan_policy_names() == (
+        FAN_POLICY_AI_SUSTAINED,
+        FAN_POLICY_GAMING,
+        FAN_POLICY_QUIET,
+        FAN_POLICY_STOCK,
+    )
+    assert preset_for_policy(FAN_POLICY_AI_SUSTAINED) is PRESETS[WORKLOAD_INFERENCE]
+    assert preset_for_policy(FAN_POLICY_GAMING) is PRESETS[WORKLOAD_GAMING]
+    assert preset_for_policy(FAN_POLICY_QUIET) is PRESETS[WORKLOAD_IDLE]
+    assert preset_for_policy(FAN_POLICY_STOCK) is None
+    assert preset_for_policy("unknown") is None
+
+    for name in fan_policy_names()[:-1]:
+        shaped = fan_policy_fan_dict(name)
+        assert shaped == to_fan_dict(preset_for_policy(name))
+        assert validate_preset(preset_for_policy(name)) == ()
+
+    stock = fan_policy_fan_dict(FAN_POLICY_STOCK)
+    assert stock == {"mode": "auto", "pwm_pct": None, "curve": None}
+    assert stock["curve"] is not [[0.0, 0.0]]
+    assert fan_policy_fan_dict("unknown") is None
 
 
 @pytest.mark.parametrize("workload", WORKLOAD_IDS)
