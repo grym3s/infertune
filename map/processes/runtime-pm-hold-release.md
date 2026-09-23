@@ -40,15 +40,15 @@ make a held GPU look idle and permit the eviction freeze.
 2. `daemon/watchdog.py:1290-1577` first checks PM state without waking a
    suspended GPU, takes PM-safe VRAM/GTT measurements only when awake, then
    evaluates and applies the guard decision.
-4. `shared/safety.py:506-575` engages at the configured GTT margin and
+3. `shared/safety.py:506-575` engages at the configured GTT margin and
    releases only at the lower hysteresis threshold; an unavailable input
    preserves an existing hold at `shared/safety.py:541-563`.
-5. The driver reference-counts guard and mutation holds separately
+4. The driver reference-counts guard and mutation holds separately
    (`daemon/drivers/linux_sysfs.py:1214-1294`).
-6. At startup, the watchdog adopts only its recorded hold or the exact
+5. At startup, the watchdog adopts only its recorded hold or the exact
    transaction-tagged installer handover; it leaves an unproven external hold
    untouched (`daemon/watchdog.py:488-532`, `daemon/state.py:213-258`).
-7. Separately, wake detection invokes reapply in the watchdog loop
+6. Separately, wake detection invokes reapply in the watchdog loop
    (`daemon/watchdog.py:1068-1078`); the reapply path refreshes limits, then
    verifies the power cap before rewriting and records bounded history
    (`daemon/watchdog.py:1116-1180`, `daemon/watchdog.py:1238-1268`). This is

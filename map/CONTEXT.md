@@ -30,9 +30,11 @@ it exercises: mock and fake-sysfs proof never become physical-card proof.
   file counts and SHA-256 content were verified into the ignored
   `_archive/legacy-worktrees/` shelf on 2026-09-23; the loose originals are
   recoverable from Trash.
-- `/home/grymes/Projects/radeontune-pmfix` is a retained, integrated editing
-  surface: its PM-safety patch is in the canonical branch.  Task 5 owns its
-  removal; it is not a live source or an integration candidate.
+- Candidate behavior and commits from `radeontune-pmfix` and the candidate
+  worktrees were reconciled into the canonical branch in Tasks 1–3.  Their
+  retirement proof is still pending Task 5: it must resolve or record patch
+  identity/ancestry with `git cherry` before any removal.  Do not treat a
+  retained worktree as a live source while that gate remains open.
 - Never implement directly from a ghost worktree.
 
 ## Process

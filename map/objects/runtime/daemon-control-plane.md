@@ -31,7 +31,7 @@ so an unprivileged client cannot bypass policy or race another tuner.
 - SIGTERM/SIGINT stops the watchdog/server and forces fan auto for an
   emergency-locked GPU.
 
-Citations: `daemon/tunerd.py:146-245`, `daemon/state.py:144-157`, `daemon/state.py:213-258`, `daemon/ipc_server.py:223`
+Citations: `daemon/tunerd.py:146-245`, `daemon/state.py:144-157`, `daemon/state.py:213-258`, `daemon/ipc_server.py:229-250`
 
 ## Connected to
 

@@ -28,7 +28,7 @@ and callbacks to Qt; the CLI opens one `AsyncIpcClient` per command. Both ask
 - `MainWindow` hosts five navigation pages, constructs the live widgets, and
   fans bridge signals into their display handlers; changing GPU retargets all
   GPU-aware widgets and subscribes at 2 Hz.
-  Citations: `client/ui/main_window.py:605-675`, `client/ui/main_window.py:817-845`
+  Citations: `client/ui/main_window.py:605-675`, `client/ui/main_window.py:701-736`, `client/ui/main_window.py:817-851`
 - `IpcBridge` owns the asynchronous connection/reconnect loop, converts typed
   notifications to Qt signals, and schedules `call()` callbacks on the GUI
   thread.
@@ -56,7 +56,7 @@ and callbacks to Qt; the CLI opens one `AsyncIpcClient` per command. Both ask
 - **Hits:** command grammar/output and exit handling (`client/cli.py:435`);
   GUI lifecycle and daemon-launch affordances (`client/app.py:157`); widget
   composition, selected-GPU propagation, and signal rendering
-  (`client/ui/main_window.py:605-675`, `client/ui/main_window.py:824-845`); IPC
+  (`client/ui/main_window.py:605-675`, `client/ui/main_window.py:701-736`, `client/ui/main_window.py:824-851`); IPC
   callback/thread affinity (`client/ipc_client.py:474`).
 - **Does not hit:** JSON-RPC method semantics, daemon-side safety validation,
   driver access, or profile persistence; those remain behind the IPC and
@@ -76,5 +76,6 @@ and callbacks to Qt; the CLI opens one `AsyncIpcClient` per command. Both ask
 - Source: `client/app.py:157`
 - Source: `client/cli.py:74`
 - Source: `client/ipc_client.py:346`
-- Source: `client/ui/main_window.py:605-675`
+- Source: `client/ui/main_window.py:701-736`
+- Source: `client/ui/main_window.py:824-851`
 - Tests: `tests/test_cli.py`, `tests/test_ipc_bridge.py`, `tests/test_full_app.py`

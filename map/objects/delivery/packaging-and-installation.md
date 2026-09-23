@@ -29,8 +29,9 @@ proof before it supports a release claim.
   `--handover-legacy` transaction preserves that hold, starts the replacement
   only after the sibling is down, and requires guard readiness; rollback stops
   the replacement before restoring the legacy owner. Citations:
-  `packaging/install-linux.sh:43-74`, `packaging/install-linux.sh:235-273`,
-  `packaging/install-linux.sh:411-489`.
+  `packaging/install-linux.sh:359-404`, `packaging/install-linux.sh:411-489`,
+  `packaging/install-linux.sh:491-519`; rollback is
+  `packaging/install-linux.sh:235-273`.
 - The system unit runs the privileged daemon from `/opt/radeontune`; the user
   unit is deliberately mock-only. Citations: `packaging/tunerd.service:6-24`,
   `packaging/tunerd-user.service:12-20`.
@@ -71,6 +72,7 @@ proof before it supports a release claim.
 
 ## See
 
+- Source: `packaging/install-linux.sh:359-404`
 - Source: `packaging/install-linux.sh:411-489`
 - Source: `packaging/uninstall-linux.sh:146-200`
 - Source: `tests/test_packaging_uninstall.py:285-314`

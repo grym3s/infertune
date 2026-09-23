@@ -33,7 +33,7 @@ coverage confirmation rather than turning observation into a permanent wake.
 - Linux VRAM accounting is procfs DRM fdinfo; coverage confirmation that must
   read VRAM is rate-limited. The headroom client only renders daemon status.
 
-Citations: `daemon/watchdog.py:357-394`, `daemon/watchdog.py:406-450`, `daemon/watchdog.py:488-532`, `daemon/watchdog.py:1290-1577`, `daemon/drivers/procfs_vram.py:1-85`, `daemon/drivers/linux_sysfs.py:1095-1148`, `client/headroom.py:1`
+Citations: `daemon/watchdog.py:357-394`, `daemon/watchdog.py:406-450`, `daemon/watchdog.py:488-532`, `daemon/watchdog.py:1057-1078`, `daemon/watchdog.py:1080-1180`, `daemon/watchdog.py:1188-1236`, `daemon/watchdog.py:1238-1268`, `daemon/watchdog.py:1290-1577`, `daemon/drivers/procfs_vram.py:1-85`, `daemon/drivers/linux_sysfs.py:1095-1148`, `client/headroom.py:1`
 
 ## Connected to
 

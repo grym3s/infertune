@@ -39,8 +39,9 @@ avoids putting sensor reads or runtime-PM wake pressure in the UI process.
    considered, and `run.py:293` starts only when the endpoint did not answer.
 2. `run.py:321` invokes the GUI with the effective mock/socket/GPU arguments;
    `client/ipc_client.py:407` starts the bridge reconnect loop.
-3. `client/ui/main_window.py:817-845` records the selected GPU, retargets the
-   GPU-aware widgets, and calls `IpcBridge.subscribe`.
+3. `client/ui/main_window.py:701-736` wires bridge notifications, and
+   `client/ui/main_window.py:817-851` records the selected GPU, subscribes,
+   and retargets every GPU-aware widget including Binner, Headroom, and PM.
 4. `client/ipc_client.py:535` retains the requested rate and sends `subscribe`
    when connected; `client/ipc_client.py:430` repeats retained subscriptions
    after reconnect.

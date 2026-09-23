@@ -32,22 +32,24 @@ cleanup from widening into unrelated system or user files.
 
 ## Steps
 
-1. **System install gates and access.** `packaging/install-linux.sh:38-84`
-   parses the root-only invocation; `packaging/install-linux.sh:359-372` creates or
+1. **System install gates and access.** `packaging/install-linux.sh:115-118`
+   rejects non-root callers; `packaging/install-linux.sh:359-372` creates or
    reuses the `tunerd` group and adds the invoking sudo user, whose new group
    membership requires a new login session.
-2. **System install tree and daemon.** `packaging/install-linux.sh:374-404`
+2. **System install tree and unit.** `packaging/install-linux.sh:374-404`
    copies selected source inputs to the requested prefix, builds its venv, and
    creates `/var/lib/tunerd` with `root:tunerd` ownership. `packaging/install-linux.sh:460-489`
    renders, reloads, enables, and restarts `tunerd.service`; its privileged
    command and runtime/state directories are defined by `packaging/tunerd.service:6-28`.
-3. **Legacy-owner handover.** When a live `r9700-tunerd.service` is detected,
-   `packaging/install-linux.sh:411-489` requires explicit handover, validates
-   exact held-GPU evidence, stops the sibling before starting RadeonTune, and
-   waits for `daemon.readiness`; `packaging/install-linux.sh:235-273` rolls
-   back by stopping RadeonTune before revoking only its transaction and
-   restoring the legacy owner. This is fake-system/installer-test evidence,
-   not a live maintenance-window proof.
+3. **Legacy-owner handover.** `packaging/install-linux.sh:156-176` accepts
+   only one exact PCI BDF with readable AMD/display-class evidence and an
+   existing `power/control=on` hold. When a live `r9700-tunerd.service` is
+   detected, `packaging/install-linux.sh:411-454` creates the handover and
+   stops the sibling before RadeonTune starts; `packaging/install-linux.sh:462-489`
+   waits for readiness before retiring it. `packaging/install-linux.sh:235-273`
+   stops RadeonTune before revoking only its transaction and restoring the
+   legacy owner on rollback. This is fake-system/installer-test evidence, not
+   a live maintenance-window proof.
 4. **System desktop surface.** `packaging/install-linux.sh:491-519` installs
    the icon and a launcher with the prefix substituted, then refreshes desktop
    and icon caches when their helpers are present. The resulting launcher starts
