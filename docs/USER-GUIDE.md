@@ -94,6 +94,9 @@ radeontune-cli --mock telemetry --follow --hz 2
 radeontune-cli set power-cap 180
 radeontune-cli profile apply Efficiency
 radeontune-cli fan curve-set "30:20,60:40,90:85"
+radeontune-cli workload discover
+radeontune-cli workload inspect http://127.0.0.1:1248
+radeontune-cli workload headroom --gpu GPU-0
 ```
 
 Add `--mock` to any command to talk to the dev/mock endpoint instead of a
@@ -105,6 +108,14 @@ hold), applies the change, and releases it, and the CLI prints that it did
 (`<gpu> was runtime-suspended: tunerd resumed it ...`). Pass `--no-wake` to
 get the refusal instead, which is what you want when you are checking what
 the daemon would do to an idle card without touching its power state.
+
+`workload` commands are read-only. `discover` scans configured and local
+loopback model servers and reports correlation evidence; `inspect ENDPOINT`
+returns one discovered endpoint; and `headroom --gpu GPU` evaluates the
+daemon's eviction-guard evidence for that GPU. When more than one GPU has
+headroom evidence, the command refuses to pick one: pass `--gpu` explicitly.
+Human output retains each value's availability, source, observation time, and
+reason; `--json` emits the canonical evidence serializer output.
 
 ## Troubleshooting
 

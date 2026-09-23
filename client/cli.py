@@ -6,7 +6,7 @@ lifetime of a single command via `asyncio.run()`.
 Exit codes:
     0  success
     1  the command ran but the daemon returned an error (or invalid input)
-    2  could not connect to tunerd; a launch hint is printed to stderr
+    2  could not connect to tunerd, or invalid command usage
 """
 
 from __future__ import annotations
@@ -16,7 +16,12 @@ import asyncio
 import json
 import sys
 from typing import Any
+from urllib.parse import urlsplit
 
+from client.discovery import ListeningEndpoint
+from client.headroom import assess_from_status
+from client.models import ModelServerScanner
+from client.workload_identity import WorkloadIdentity, build_workload_identity
 from shared.profiles import BUILTIN_PROFILE_NAMES
 from shared.protocol import (
     JsonRpcError,
@@ -44,6 +49,7 @@ from .ipc_client import AsyncIpcClient, ConnectionClosed
 EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_CANNOT_CONNECT = 2
+EXIT_USAGE = 2
 
 #: docs/PROTOCOL.md error 1005: a mutation on a runtime-suspended GPU is
 #: refused unless the request offers to wake it. The CLI offers that by
@@ -136,6 +142,14 @@ def build_parser() -> argparse.ArgumentParser:
     daemon_sub = p_daemon.add_subparsers(dest="daemon_action", required=True)
     daemon_sub.add_parser("status", help="show daemon status (alias of top-level status)")
     daemon_sub.add_parser("shutdown", help="ask the daemon to shut down")
+
+    p_workload = sub.add_parser("workload", help="read-only AI workload evidence")
+    workload_sub = p_workload.add_subparsers(dest="workload_action", required=True)
+    workload_sub.add_parser("discover", help="discover local model-server workload evidence")
+    p_workload_inspect = workload_sub.add_parser("inspect", help="inspect one discovered model-server endpoint")
+    p_workload_inspect.add_argument("endpoint", help="model-server endpoint URL")
+    p_workload_headroom = workload_sub.add_parser("headroom", help="assess VRAM headroom from daemon evidence")
+    p_workload_headroom.add_argument("--gpu", dest="workload_gpu", default=None, help="GPU id to assess")
 
     return parser
 
@@ -432,6 +446,105 @@ async def _cmd_daemon(client: AsyncIpcClient, args: argparse.Namespace) -> int:
     raise AssertionError(f"unhandled daemon action {args.daemon_action!r}")
 
 
+async def _daemon_status(client: AsyncIpcClient) -> dict:
+    """Read daemon evidence once; this command group never mutates hardware."""
+    return await client.request(METHOD_DAEMON_STATUS)
+
+
+def _listener_for_endpoint(endpoint: str) -> ListeningEndpoint:
+    """Build the identity builder's endpoint descriptor without guessing an inode."""
+    parts = urlsplit(endpoint)
+    host = parts.hostname or "127.0.0.1"
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    return ListeningEndpoint("tcp6" if ":" in host else "tcp", host, port)
+
+
+def _workload_identities(status: dict) -> list[WorkloadIdentity]:
+    result = ModelServerScanner().scan()
+    return [
+        build_workload_identity(server, _listener_for_endpoint(server.base_url), daemon_status=status)
+        for server in result.model_servers
+    ]
+
+
+def _print_evidence(value: object, *, indent: int = 0) -> None:
+    """Render canonical evidence dicts without hiding unavailable facts."""
+    prefix = " " * indent
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if isinstance(item, (dict, list)):
+                print(f"{prefix}{key}:")
+                _print_evidence(item, indent=indent + 2)
+            else:
+                print(f"{prefix}{key}: {item}")
+    elif isinstance(value, list):
+        for item in value:
+            if isinstance(item, (dict, list)):
+                print(f"{prefix}-")
+                _print_evidence(item, indent=indent + 2)
+            else:
+                print(f"{prefix}- {item}")
+    else:
+        print(f"{prefix}{value}")
+
+
+def _headroom_for_gpu(status: dict, gpu: str):
+    """Use the canonical assessor against exactly one explicit guard entry."""
+    guard = status.get("eviction_guard") if isinstance(status, dict) else None
+    entries = guard.get("gpus") if isinstance(guard, dict) else None
+    selected = entries.get(gpu) if isinstance(entries, dict) else None
+    scoped = dict(status) if isinstance(status, dict) else {}
+    scoped_guard = dict(guard) if isinstance(guard, dict) else {}
+    scoped_guard["gpus"] = {gpu: selected} if isinstance(selected, dict) else {}
+    scoped["eviction_guard"] = scoped_guard
+    return assess_from_status(scoped)
+
+
+async def _cmd_workload(client: AsyncIpcClient, args: argparse.Namespace) -> int:
+    status = await _daemon_status(client)
+    if args.workload_action in {"discover", "inspect"}:
+        identities = _workload_identities(status)
+        if args.workload_action == "inspect":
+            endpoint = args.endpoint.rstrip("/")
+            identities = [identity for identity in identities if identity.endpoint.rstrip("/") == endpoint]
+            if not identities:
+                print(f"no discovered workload endpoint matches {args.endpoint!r}", file=sys.stderr)
+                return EXIT_ERROR
+        payload: object = [identity.to_dict() for identity in identities]
+        if args.workload_action == "inspect":
+            payload = payload[0]
+        if args.json:
+            print(_fmt(payload))
+        else:
+            _print_evidence(payload)
+        return EXIT_OK
+
+    if args.workload_action == "headroom":
+        guard = status.get("eviction_guard") if isinstance(status, dict) else None
+        entries = guard.get("gpus") if isinstance(guard, dict) else None
+        gpu_ids = sorted(key for key in entries if isinstance(key, str)) if isinstance(entries, dict) else []
+        gpu = args.workload_gpu
+        if gpu is None and len(gpu_ids) > 1:
+            print("multiple GPUs have headroom evidence; choose --gpu GPU", file=sys.stderr)
+            return EXIT_USAGE
+        if gpu is None and len(gpu_ids) == 1:
+            gpu = gpu_ids[0]
+        assessment = _headroom_for_gpu(status, gpu or "unknown")
+        if args.json:
+            print(_fmt(assessment.to_dict()))
+        else:
+            _print_evidence({
+                "value": assessment.to_dict(),
+                "availability": "available" if assessment.known else "unavailable",
+                "source": "daemon eviction_guard",
+                "observed_at": None,
+                "reason": assessment.reason,
+            })
+        return EXIT_OK
+
+    raise AssertionError(f"unhandled workload action {args.workload_action!r}")
+
+
 _HANDLERS = {
     "status": _cmd_status,
     "gpus": _cmd_gpus,
@@ -440,6 +553,7 @@ _HANDLERS = {
     "fan": _cmd_fan,
     "profile": _cmd_profile,
     "daemon": _cmd_daemon,
+    "workload": _cmd_workload,
 }
 
 

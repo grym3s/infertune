@@ -10,6 +10,7 @@ import asyncio
 import io
 import json
 import os
+from dataclasses import dataclass
 
 import pytest
 
@@ -18,6 +19,14 @@ from daemon.drivers import select_driver
 from daemon.ipc_server import IpcServer
 from daemon.state import DaemonState
 from daemon.watchdog import Watchdog
+from client.discovery import ListeningEndpoint
+from client.models import DiscoveredServer, KIND_LLAMA_CPP, ScanResult, SOURCE_LISTENING
+from client.workload_identity import (
+    GpuCorrelation,
+    ModelFileEvidence,
+    WorkloadIdentity,
+)
+from shared.evidence import EvidenceDatum
 
 
 @pytest.fixture
@@ -47,6 +56,105 @@ async def _run_cli(argv: list[str], capsys) -> int:
     parser = cli.build_parser()
     args = parser.parse_args(argv)
     return await cli._run(args)
+
+
+@dataclass
+class _StaticScanner:
+    result: ScanResult
+
+    def scan(self) -> ScanResult:
+        return self.result
+
+
+def _discovered_server(endpoint: str = "http://127.0.0.1:1248") -> DiscoveredServer:
+    return DiscoveredServer(
+        base_url=endpoint,
+        source=SOURCE_LISTENING,
+        kind=KIND_LLAMA_CPP,
+        reachable=True,
+        role="router",
+        build="test",
+        model_ids=("test-model",),
+        n_ctx=8192,
+        slots_total=1,
+        slots_busy=0,
+        note=None,
+    )
+
+
+def _discovered_identity(endpoint: str = "http://127.0.0.1:1248") -> WorkloadIdentity:
+    return WorkloadIdentity(
+        endpoint=endpoint,
+        adapter=f"llama.cpp:{endpoint}",
+        server_kind="llama.cpp",
+        model_ids=("test-model",),
+        context=EvidenceDatum.available(8192, source="server", at=12.0),
+        slots=EvidenceDatum.available(1, source="server", at=12.0),
+        process=EvidenceDatum.unavailable(source="procfs", reason="test process unavailable", at=12.0),
+        gpu=GpuCorrelation(gpu="GPU 0", confidence="inferred", reason="only reported GPU is not a verified process link"),
+        model_file=ModelFileEvidence(path=None, state="unavailable", mountpoint=None, reason="model path unavailable"),
+        observed_at=12.0,
+    )
+
+
+def _two_gpu_status() -> dict:
+    return {
+        "eviction_guard": {
+            "margin": 0.9,
+            "gpus": {
+                "GPU 0": {"vram_used_bytes": 1, "gtt_total_bytes": 10},
+                "GPU 1": {"vram_used_bytes": 1, "gtt_total_bytes": 10},
+            },
+        }
+    }
+
+
+@pytest.mark.asyncio
+async def test_workload_discover_json_keeps_correlation_reason(daemon_env, capsys, monkeypatch):
+    server, driver, socket_path, gpu_ids, stopped = daemon_env
+    discovered = _discovered_server()
+    identity = _discovered_identity()
+    result = ScanResult(1, 1, (discovered,), (), True, None)
+    monkeypatch.setattr(cli, "ModelServerScanner", lambda: _StaticScanner(result))
+    monkeypatch.setattr(cli, "build_workload_identity", lambda *args, **kwargs: identity)
+
+    code = await _run_cli(["--socket", socket_path, "--json", "workload", "discover"], capsys)
+
+    assert code == cli.EXIT_OK
+    payload = json.loads(capsys.readouterr().out)
+    assert payload[0]["gpu"]["confidence"] == "inferred"
+    assert payload[0]["gpu"]["reason"]
+
+
+@pytest.mark.asyncio
+async def test_workload_inspect_human_output_includes_evidence_fields(daemon_env, capsys, monkeypatch):
+    server, driver, socket_path, gpu_ids, stopped = daemon_env
+    discovered = _discovered_server()
+    identity = _discovered_identity()
+    result = ScanResult(1, 1, (discovered,), (), True, None)
+    monkeypatch.setattr(cli, "ModelServerScanner", lambda: _StaticScanner(result))
+    monkeypatch.setattr(cli, "build_workload_identity", lambda *args, **kwargs: identity)
+
+    code = await _run_cli(["--socket", socket_path, "workload", "inspect", identity.endpoint], capsys)
+
+    assert code == cli.EXIT_OK
+    output = capsys.readouterr().out
+    for label in ("value:", "availability:", "source:", "observed_at:", "reason:"):
+        assert label in output
+
+
+@pytest.mark.asyncio
+async def test_workload_headroom_requires_explicit_gpu_when_multiple_exist(daemon_env, capsys, monkeypatch):
+    server, driver, socket_path, gpu_ids, stopped = daemon_env
+
+    async def status(*args, **kwargs):
+        return _two_gpu_status()
+
+    monkeypatch.setattr(cli, "_daemon_status", status)
+    code = await _run_cli(["--socket", socket_path, "workload", "headroom"], capsys)
+
+    assert code == cli.EXIT_CANNOT_CONNECT
+    assert "choose --gpu" in capsys.readouterr().err
 
 
 @pytest.mark.asyncio
