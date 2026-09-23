@@ -453,8 +453,8 @@ class Watchdog:
         return self._guard_ready
 
     async def _announce_guard_readiness(self) -> None:
-        if not self._gpu_ids:
-            await self._announce_one("info", "eviction guard ready: no GPUs were discovered, so there is nothing to evaluate")
+        if not self._guard_ready:
+            await self._announce_one("error", f"eviction guard not ready: {self._guard_ready_reason}")
             return
         if not self._guard.evict_guard:
             await self._announce_one("info", "eviction guard ready: disabled by configuration, no hold is established by this daemon")

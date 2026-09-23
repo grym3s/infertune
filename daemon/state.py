@@ -214,6 +214,10 @@ class DaemonState:
         normalized = sorted(set(gpu.lower() for gpu in gpus if isinstance(gpu, str)))
         if not isinstance(transaction, str) or not transaction or not normalized or any(not _PCI.fullmatch(gpu) for gpu in normalized):
             raise ValueError("invalid handover")
+        if self._handover is not None:
+            raise ValueError("handover transaction already exists")
+        if any(isinstance(record, dict) and isinstance(record.get("transaction"), str) for record in self._pm_hold.values()):
+            raise ValueError("transaction-tagged PM ownership exists")
         self._handover = {"version": 1, "id": transaction, "holds": {gpu: "pending" for gpu in normalized}}
         self._save()
 
@@ -236,14 +240,10 @@ class DaemonState:
         self._save()
 
     def revoke_handover(self, transaction: str) -> None:
-        if self._handover and self._handover.get("id") == transaction:
-            self._pm_hold = {g: v for g, v in self._pm_hold.items() if not (isinstance(v, dict) and v.get("transaction") == transaction)}
-            self._handover = None; self._save()
-
-    def revoke_current_handover(self) -> None:
-        """Revoke the sole state-owned installer transaction, if any."""
-        if self._handover:
-            self.revoke_handover(self._handover["id"])
+        if not self._handover or self._handover.get("id") != transaction:
+            raise ValueError("handover transaction does not match")
+        self._pm_hold = {g: v for g, v in self._pm_hold.items() if not (isinstance(v, dict) and v.get("transaction") == transaction)}
+        self._handover = None; self._save()
 
     def clear_pm_hold(self, gpu: str) -> None:
         """Drop `gpu`'s record: the hold is released, or it was never ours."""

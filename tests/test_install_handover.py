@@ -155,6 +155,9 @@ if [[ "${1:-}" == "-m" && "${2:-}" == "venv" && -n "${3:-}" ]]; then
     cat > "${3}/bin/python" <<'PYTHON'
 #!/usr/bin/env bash
 printf '%s\n' "venv-python $*" >> "${FAKE_LOG}"
+if [[ "${1:-}" == "-m" && "${2:-}" == "daemon.handover" && "${3:-}" == "create" ]]; then
+    printf '%s\n' "${FAKE_HANDOVER_TRANSACTION}"
+fi
 exit 0
 PYTHON
     printf '#!/bin/sh\nexit 0\n' > "${3}/bin/pip"
@@ -263,6 +266,7 @@ def _make_tree(
         "FAKE_GPU": GPU,
         "FAKE_READINESS_EXIT": str(readiness_exit),
         "FAKE_ALWAYS_RELEASE": "1" if always_release else "0",
+        "FAKE_HANDOVER_TRANSACTION": "11111111-1111-1111-1111-111111111111",
     }
     if readiness_sleep:
         env["FAKE_READINESS_SLEEP"] = readiness_sleep
@@ -486,6 +490,19 @@ def test_handover_rejects_invalid_legacy_gpu_evidence_before_stopping_or_startin
 
 
 @requires_root_sim
+def test_preflight_abort_does_not_revoke_a_prior_handover_transaction(tmp_path):
+    tree = _make_tree(tmp_path, legacy_active=True, legacy_enabled=True, legacy_present=True)
+    pathlib.Path(tree.env["LEGACY_STATE_PATH"]).write_text("pci=invalid\n")
+    (tree.state_dir / "state.json").write_text(
+        '{"handover":{"version":1,"id":"prior","holds":{"0000:c7:00.0":"pending"}},"pm_hold":{}}\n'
+    )
+    result = _run(tree, ["--handover-legacy"], as_root=True)
+    assert result.returncode != 0
+    assert "daemon.handover revoke" not in _calls(tree)
+    assert '"id":"prior"' in (tree.state_dir / "state.json").read_text()
+
+
+@requires_root_sim
 def test_handover_transfers_only_the_exact_legacy_amd_display_gpu(tmp_path):
     """An unrelated AMD device or operator pin must not become part of a
     legacy transaction merely because it is also held awake."""
@@ -616,6 +633,8 @@ def test_a_new_daemon_that_never_proves_readiness_rolls_back(tmp_path):
     # The replacement is stopped again, so it cannot crash-loop next to the
     # restored legacy daemon.
     assert f"systemctl stop {NEW_UNIT}" in calls
+    assert "daemon.handover revoke" in calls
+    assert "--transaction 11111111-1111-1111-1111-111111111111" in calls
     assert not tree.dropin.exists()
     assert "handover aborted" in result.stderr
 

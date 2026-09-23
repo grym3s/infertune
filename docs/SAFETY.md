@@ -360,8 +360,10 @@ blocks startup:
 - `unit-active` / `unit-activating`: `systemctl is-active
   r9700-tunerd.service` reports `active` or `activating`.
 
-Every piece that fired is logged at error level, and the daemon exits with
-**exit code 4** (distinct from the existing-daemon code 3). A stale state
+Live-process or active-unit evidence is logged at error level, and the daemon
+exits with **exit code 4** (distinct from the existing-daemon code 3). A fresh
+state-file-only observation is corroborative and is logged without falsely
+claiming a refusal/error. A stale state
 file alone is deliberately **not** detection: a daemon that died hours ago
 leaves its file behind, and refusing to start forever because of a stale
 file would be its own bug (the reason string explains the staleness). The
@@ -397,8 +399,12 @@ With the flag, the transaction is ordered and fails closed:
    (`/run/systemd/system/r9700-tunerd.service.d/zz-radeontune-handover.conf`)
    sets `ExecStopPost=` for the legacy unit, so stopping it cannot release
    the hold, followed by `systemctl daemon-reload`;
-2. every device reporting `power/control=on` is snapshotted, the legacy unit
-   is stopped, and the run fails if any of them no longer reads `on`;
+2. exactly one PCI BDF from `LEGACY_STATE_PATH` is accepted: it must be an
+   AMD display GPU present in sysfs with readable `power/control=on`. Only
+   that exact device is snapshotted and later required by readiness; unrelated
+   AMD/non-display devices and operator `on` pins are outside the transfer.
+   The legacy unit is then stopped, and the run fails if that exact hold no
+   longer reads `on`;
 3. `tunerd` is enabled and started only now, then the installer waits for
    *both* an active unit *and* `daemon/readiness.py` reporting the new
    eviction guard ready;

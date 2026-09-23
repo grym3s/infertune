@@ -143,6 +143,8 @@ new_was_enabled=0
 handover_started=0
 handover_done=0
 handover_rollback_ran=0
+handover_transaction_created=0
+handover_transaction=""
 interrupted=0
 held_devices=()
 handover_gpus=()
@@ -246,9 +248,13 @@ handover_rollback() {
             return 1
         fi
     fi
-    # This manifest belongs only to this transaction; normal daemon holds
-    # remain in state.json and are never cleared here.
-    "$PREFIX/venv/bin/python" -m daemon.handover revoke --state-dir "$STATE_DIR" >/dev/null 2>&1 || true
+    # Revoke only the generation this invocation created. A mismatch means
+    # another owner changed state; preserve the hold and refuse to restart the
+    # legacy writer rather than guessing which transaction to clear.
+    if [[ "$handover_transaction_created" -eq 1 ]] && ! "$PREFIX/venv/bin/python" -m daemon.handover revoke --state-dir "$STATE_DIR" --transaction "$handover_transaction"; then
+        warn "could not reconcile handover transaction $handover_transaction; leaving $LEGACY_UNIT stopped and the drop-in in place"
+        return 1
+    fi
     restore_holds
     if [[ "$legacy_was_active" -eq 1 ]]; then
         if "$SYSTEMCTL" start "$LEGACY_UNIT" >/dev/null 2>&1 && unit_is_active "$LEGACY_UNIT"; then
@@ -412,23 +418,24 @@ if [[ "$HANDOVER_LEGACY" -eq 1 ]]; then
     if unit_is_enabled "$LEGACY_UNIT"; then legacy_was_enabled=1; fi
     if unit_is_active "$NEW_UNIT"; then new_was_active=1; fi
     if unit_is_enabled "$NEW_UNIT"; then new_was_enabled=1; fi
-    handover_started=1
     if [[ "$new_was_active" -eq 1 ]]; then
-        handover_abort "$NEW_UNIT is already active; refusing an overlapping handover"
+        warn "$NEW_UNIT is already active; refusing an overlapping handover"
+        exit 1
     fi
+    if [[ "$legacy_was_active" -eq 1 ]] && ! snapshot_held_devices; then
+        warn "active legacy daemon supplied no valid exact GPU evidence at $LEGACY_STATE_PATH"
+        exit 1
+    fi
+    handover_started=1
     trap 'handover_rollback_on_exit' EXIT
-    # An interrupt that arrived while the flags above were being captured is
-    # already pending: do not begin the transaction on top of it.
     check_interrupted
-
-    if ! snapshot_held_devices; then
-        handover_abort "active legacy daemon supplied no valid exact GPU evidence at $LEGACY_STATE_PATH"
-    fi
     if (( ${#held_devices[@]} == 0 )); then
         echo "==> no device currently reports power/control=on; nothing to preserve through the swap"
     else
         echo "==> preserving the hold on: $(basename -a "${held_devices[@]}" | tr '\n' ' ')"
-        "$PREFIX/venv/bin/python" -m daemon.handover create --state-dir "$STATE_DIR" $(printf ' --gpu %q' "${handover_gpus[@]}")
+        handover_transaction="$("$PREFIX/venv/bin/python" -m daemon.handover create --state-dir "$STATE_DIR" $(printf ' --gpu %q' "${handover_gpus[@]}"))" || handover_abort "could not create handover transaction"
+        [[ "$handover_transaction" =~ ^[0-9a-fA-F-]{36}$ ]] || handover_abort "handover create returned an invalid transaction ID"
+        handover_transaction_created=1
     fi
 
     if [[ "$legacy_was_active" -eq 1 ]]; then

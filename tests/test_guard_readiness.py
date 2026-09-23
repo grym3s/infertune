@@ -181,6 +181,39 @@ async def test_guard_status_is_not_ready_before_start_evaluated_anything(tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_no_gpu_readiness_log_uses_the_same_not_ready_predicate_as_status(tmp_path):
+    """A no-GPU startup is fail-closed, so its announcement cannot call it ready."""
+    notifier = _Notifier()
+    watchdog = _watchdog(MockDriver(), tmp_path, notifier, [])
+    await watchdog.start()
+    try:
+        status = watchdog.guard_status()
+        assert status["ready"] is False
+        assert "no GPUs" in status["ready_reason"]
+        assert any("not ready" in message and status["ready_reason"] in message for message in notifier.messages())
+        assert _ready_messages(notifier) == []
+    finally:
+        await watchdog.stop()
+
+
+@pytest.mark.asyncio
+async def test_missing_gtt_readiness_log_uses_the_same_not_ready_predicate_as_status(tmp_path):
+    driver = MockDriver()
+    gpu = driver.list_gpus()[0].id
+    driver.read_gtt_total_bytes = lambda _: None  # type: ignore[method-assign]
+    notifier = _Notifier()
+    watchdog = _watchdog(driver, tmp_path, notifier, [gpu])
+    await watchdog.start()
+    try:
+        status = watchdog.guard_status()
+        assert status["ready"] is False
+        assert any("not ready" in message and status["ready_reason"] in message for message in notifier.messages())
+        assert _ready_messages(notifier) == []
+    finally:
+        await watchdog.stop()
+
+
+@pytest.mark.asyncio
 async def test_a_disabled_guard_is_ready_with_an_honest_reason(tmp_path):
     """A guard disabled by configuration is a deliberate state, not an
     unknown: it reports ready with that reason and never touches the card."""

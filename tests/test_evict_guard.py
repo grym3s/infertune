@@ -2195,13 +2195,49 @@ def test_handover_rollback_revokes_only_its_claim_after_replacement_stops(tmp_pa
     state.record_pm_hold(IGPU_PCI_ID, "auto")
 
     replacement_events = ["stopped"]  # installer stops/verifies it before revoke
-    handover.revoke(str(state_dir))
+    handover.revoke(str(state_dir), transaction)
 
     restarted = DaemonState(str(state_dir))
     assert replacement_events == ["stopped"]
     assert restarted.handover_restore(DISCRETE_PCI_ID) is None
     assert restarted.pm_hold_recorded(DISCRETE_PCI_ID) is None
     assert restarted.pm_hold_recorded(IGPU_PCI_ID) == "auto"
+
+
+def test_handover_creation_refuses_to_replace_pending_or_claimed_generation(tmp_path):
+    state = DaemonState(str(tmp_path / "state"))
+    state.create_handover("generation-one", [DISCRETE_PCI_ID])
+    with pytest.raises(ValueError, match="handover transaction already exists"):
+        state.create_handover("generation-two", [IGPU_PCI_ID])
+    assert state.handover_restore(DISCRETE_PCI_ID) == ("generation-one", "auto")
+
+    state.claim_handover(DISCRETE_PCI_ID, "generation-one")
+    with pytest.raises(ValueError, match="handover transaction already exists"):
+        state.create_handover("generation-two", [IGPU_PCI_ID])
+    assert state.pm_hold_recorded(DISCRETE_PCI_ID) == "auto"
+    assert state.handover_restore(IGPU_PCI_ID) is None
+
+
+def test_handover_creation_refuses_orphan_tagged_ownership_then_succeeds_clean(tmp_path):
+    state = DaemonState(str(tmp_path / "state"))
+    state._pm_hold[DISCRETE_PCI_ID] = {"restore": "auto", "transaction": "orphan"}
+    state._save()
+    with pytest.raises(ValueError, match="transaction-tagged PM ownership exists"):
+        state.create_handover("generation-two", [IGPU_PCI_ID])
+
+    state.clear_pm_hold(DISCRETE_PCI_ID)
+    state.create_handover("generation-two", [IGPU_PCI_ID])
+    assert state.handover_restore(IGPU_PCI_ID) == ("generation-two", "auto")
+
+
+def test_handover_revoke_requires_its_exact_generation(tmp_path):
+    state_dir = tmp_path / "state"
+    transaction = handover.create(str(state_dir), [DISCRETE_PCI_ID])
+    with pytest.raises(ValueError, match="does not match"):
+        handover.revoke(str(state_dir), "wrong-generation")
+    assert DaemonState(str(state_dir)).handover_restore(DISCRETE_PCI_ID) == (transaction, "auto")
+    handover.revoke(str(state_dir), transaction)
+    assert DaemonState(str(state_dir)).handover_restore(DISCRETE_PCI_ID) is None
 
 
 def test_linux_driver_does_not_record_a_hold_it_found_already_taken(tmp_path):
