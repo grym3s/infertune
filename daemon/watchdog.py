@@ -82,6 +82,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import errno
+import logging
 import time
 from typing import Any, Awaitable, Callable
 
@@ -103,6 +104,8 @@ from shared.protocol import (
 from .config import DaemonConfig, load_daemon_config
 from .drivers.base import BaseDriver, VramInUseMeasurement
 from .state import DaemonState
+
+log = logging.getLogger("tunerd.watchdog")
 
 #: How often the watchdog polls each known GPU's telemetry, in seconds.
 DEFAULT_POLL_INTERVAL_S = 1.0
@@ -318,6 +321,11 @@ class Watchdog:
         #: coverage of those measurements, and its two report de-duplication
         #: keys. See `_GuardState`.
         self._guard_state: dict[str, _GuardState] = {gpu: _GuardState() for gpu in self._gpu_ids}
+        # Readiness is published only after the synchronous startup pass has
+        # established a documented outcome for every device.
+        self._guard_ready = False
+        self._guard_ready_reason = "the eviction guard has not been evaluated yet"
+        self._guard_failed: dict[str, bool] = {gpu: False for gpu in self._gpu_ids}
 
         #: Last value seen of each GPU's monotonic `runtime_suspended_time`
         #: counter (PM-safe, docs/SAFETY.md S2), or None until first looked
@@ -370,12 +378,23 @@ class Watchdog:
                 "evaluated": state.evaluated,
                 "vram_coverage_complete": state.last_complete,
                 "vram_reason": state.last_reason,
+                "reason": self._guard_reason(gpu, state),
             }
         return {
             "enabled": bool(self._guard.evict_guard),
             "margin": float(self._guard.evict_guard_margin),
+            "ready": self._guard_ready,
+            "ready_reason": self._guard_ready_reason,
             "gpus": gpus,
         }
+
+    @staticmethod
+    def _guard_reason(gpu: str, state: _GuardState) -> str:
+        if not state.evaluated:
+            return "the eviction guard has not evaluated this GPU yet"
+        if state.last_reason:
+            return state.last_reason
+        return "the eviction guard evaluated this GPU"
 
     # -- lifecycle --------------------------------------------------------
 
@@ -391,9 +410,58 @@ class Watchdog:
         else:
             await self._log("info", "eviction guard disabled by configuration")
         await self._adopt_pm_holds()
+        await self.initial_guard_evaluation()
         await self._recover_crash_state()
         self._armed = True
         self._task = asyncio.create_task(self._run(), name="tunerd-watchdog")
+
+    async def initial_guard_evaluation(self) -> bool:
+        """Synchronously establish the guard outcome used by installer handover."""
+        if not self._guard.evict_guard:
+            self._guard_ready = True
+            self._guard_ready_reason = "the eviction guard is disabled by configuration, so there is no hold to establish"
+            await self._announce_guard_readiness()
+            return True
+        failures: list[str] = []
+        for gpu in self._gpu_ids:
+            self._guard_failed[gpu] = False
+            try:
+                await self._check_evict_guard(gpu)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._guard_failed[gpu] = True
+                failures.append(f"{gpu}: the guard check itself raised ({exc})")
+        for gpu in self._gpu_ids:
+            if self._guard_failed.get(gpu) and not any(item.startswith(f"{gpu}:") for item in failures):
+                failures.append(f"{gpu}: {self._guard_reason(gpu, self._guard_state[gpu])}")
+        self._guard_ready = not failures
+        self._guard_ready_reason = (
+            "the initial eviction guard evaluation completed for every GPU"
+            if self._guard_ready else "; ".join(failures)
+        )
+        await self._announce_guard_readiness()
+        return self._guard_ready
+
+    async def _announce_guard_readiness(self) -> None:
+        if not self._gpu_ids:
+            await self._announce_one("info", "eviction guard ready: no GPUs were discovered, so there is nothing to evaluate")
+            return
+        if not self._guard.evict_guard:
+            await self._announce_one("info", "eviction guard ready: disabled by configuration, no hold is established by this daemon")
+            return
+        for gpu in self._gpu_ids:
+            state = self._guard_state[gpu]
+            line = (
+                f"eviction guard {'not ready' if self._guard_failed.get(gpu) else 'ready'}: "
+                f"gpu={gpu} evaluated={state.evaluated} holding={state.held} "
+                f"reason={self._guard_reason(gpu, state)}"
+            )
+            await self._announce_one("error" if self._guard_failed.get(gpu) else "info", line)
+
+    async def _announce_one(self, level: str, message: str) -> None:
+        getattr(log, level, log.info)("%s", message)
+        await self._log(level, message)
 
     async def stop(self) -> None:
         self._armed = False
@@ -980,6 +1048,8 @@ class Watchdog:
         try:
             awake = await self._call_driver(self._driver.is_awake, gpu)
         except Exception as exc:
+            self._guard_failed[gpu] = True
+            state.last_reason = f"the PM-safe awake check failed ({exc})"
             await self._handle_driver_reset(gpu, exc)
             return
         if not awake:
@@ -1303,6 +1373,7 @@ class Watchdog:
             if not held:
                 # Nothing to enforce: a suspended card cannot be measured
                 # and there is no hold to protect.
+                state.last_reason = "the card is runtime-suspended and no hold is engaged"
                 return
             decision = safety.evaluate_evict_guard(
                 vram_used_bytes=vram,
@@ -1315,12 +1386,15 @@ class Watchdog:
                 f"eviction guard: {gpu} is runtime-suspended; keeping the hold on the "
                 f"last known measurements ({decision.reason})",
             )
+            state.last_reason = f"the card is runtime-suspended; the hold is kept ({decision.reason})"
             return
 
         try:
             measurement = await self._call_driver(self._driver.measure_vram_in_use, gpu)
             gtt_now = await self._call_driver(self._driver.read_gtt_total_bytes, gpu)
         except Exception as exc:
+            self._guard_failed[gpu] = True
+            state.last_reason = f"the PM-safe VRAM measurement failed ({exc})"
             await self._handle_driver_reset(gpu, exc)
             return
         measurement = await self._confirm_coverage(gpu, measurement, state)
@@ -1343,6 +1417,7 @@ class Watchdog:
             await self._report_guard_unknown(
                 gpu, measurement.reason, decision.reason, ("measurement",) + measurement.gaps
             )
+            state.last_reason = f"VRAM in use is unknown ({measurement.reason}); {decision.reason}"
             return
 
         vram = measurement.bytes
@@ -1367,6 +1442,7 @@ class Watchdog:
                 decision.reason,
                 ("gtt",),
             )
+            state.last_reason = f"total GTT is not known yet; {decision.reason}"
             return
 
         if not measurement.complete and not decision.engaged:
@@ -1381,15 +1457,19 @@ class Watchdog:
             # idle card either, because the client it cannot see is precisely
             # the 17.7 GiB kind.
             await self._report_guard_incomplete(gpu, measurement, decision.reason, held)
+            state.last_reason = f"measurement is not device-wide; {decision.reason}"
             return
 
         if decision.engaged:
             try:
                 await self._call_driver(self._driver.set_pm_hold, gpu, True)
             except Exception as exc:
+                self._guard_failed[gpu] = True
+                state.last_reason = f"the hold could not be engaged ({exc})"
                 await self._log("error", f"eviction guard: failed to hold {gpu} awake: {exc}")
                 return
             state.held = True
+            state.last_reason = f"holding the card awake; {decision.reason}"
             coverage = "" if measurement.complete else " (on a measurement that is not device-wide)"
             await self._log(
                 "warning",
@@ -1399,10 +1479,15 @@ class Watchdog:
             try:
                 await self._call_driver(self._driver.set_pm_hold, gpu, False)
             except Exception as exc:
+                self._guard_failed[gpu] = True
+                state.last_reason = f"the hold could not be released ({exc})"
                 await self._log("error", f"eviction guard: failed to release the hold on {gpu}: {exc}")
                 return
             state.held = False
+            state.last_reason = f"released the hold; {decision.reason}"
             await self._log("info", f"eviction guard: released the hold on {gpu}; {decision.reason}")
+        else:
+            state.last_reason = decision.reason
 
     async def _report_guard_unknown(
         self, gpu: str, source_reason: str, decision_reason: str, key: tuple
