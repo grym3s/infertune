@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import tempfile
 
 from shared.profiles import ProfileStore
@@ -33,6 +34,7 @@ LIMITS_FILE_PREFIX = "limits-"
 #: grow without bound; the oldest entries are dropped once this many are on
 #: disk, keeping the most recent ones.
 MAX_REAPPLY_HISTORY = 200
+_PCI = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$")
 
 
 def _clean_reapply_entry(entry: object) -> dict | None:
@@ -209,17 +211,27 @@ class DaemonState:
         return value if isinstance(value, str) else (value or {}).get("restore")
 
     def create_handover(self, transaction: str, gpus: list[str]) -> None:
-        if not transaction or not gpus: raise ValueError("invalid handover")
-        self._handover = {"version": 1, "id": transaction, "holds": {gpu: "pending" for gpu in gpus}}
+        normalized = sorted(set(gpu.lower() for gpu in gpus if isinstance(gpu, str)))
+        if not isinstance(transaction, str) or not transaction or not normalized or any(not _PCI.fullmatch(gpu) for gpu in normalized):
+            raise ValueError("invalid handover")
+        self._handover = {"version": 1, "id": transaction, "holds": {gpu: "pending" for gpu in normalized}}
         self._save()
 
     def handover_restore(self, gpu: str) -> tuple[str, str] | None:
         if not self._handover: return None
         state = self._handover["holds"].get(gpu)
-        return (self._handover["id"], "auto") if state in ("pending", "claimed") else None
+        return (self._handover["id"], "auto") if state == "pending" else None
 
     def claim_handover(self, gpu: str, transaction: str) -> None:
-        self._pm_hold[gpu] = {"restore": "auto", "transaction": transaction}
+        if not self._handover or self._handover.get("id") != transaction:
+            raise ValueError("unknown handover transaction")
+        current = self._pm_hold.get(gpu)
+        tagged = {"restore": "auto", "transaction": transaction}
+        if self._handover["holds"].get(gpu) == "claimed" and current == tagged:
+            return
+        if self._handover["holds"].get(gpu) != "pending" or current is not None:
+            raise ValueError("handover GPU cannot be claimed")
+        self._pm_hold[gpu] = tagged
         self._handover["holds"][gpu] = "claimed"
         self._save()
 
@@ -228,9 +240,22 @@ class DaemonState:
             self._pm_hold = {g: v for g, v in self._pm_hold.items() if not (isinstance(v, dict) and v.get("transaction") == transaction)}
             self._handover = None; self._save()
 
+    def revoke_current_handover(self) -> None:
+        """Revoke the sole state-owned installer transaction, if any."""
+        if self._handover:
+            self.revoke_handover(self._handover["id"])
+
     def clear_pm_hold(self, gpu: str) -> None:
         """Drop `gpu`'s record: the hold is released, or it was never ours."""
-        if self._pm_hold.pop(gpu, None) is not None:
+        record = self._pm_hold.pop(gpu, None)
+        if record is not None:
+            # A normal release completes this device's transfer too.  Leaving
+            # a claimed transaction behind would let a future retry mistake a
+            # new operator pin for the already-released legacy hold.
+            if isinstance(record, dict) and self._handover and record.get("transaction") == self._handover.get("id"):
+                self._handover["holds"].pop(gpu, None)
+                if not self._handover["holds"]:
+                    self._handover = None
             self._save()
 
     # -- re-apply history (bounded) ---------------------------------------

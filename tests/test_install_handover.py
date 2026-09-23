@@ -136,7 +136,7 @@ exit 0
 """
 
 READINESS_STUB = r"""#!/usr/bin/env bash
-printf '%s\n' "readiness-probe: ran" >> "${FAKE_LOG}"
+printf '%s\n' "readiness-probe: ran $*" >> "${FAKE_LOG}"
 if [[ "${FAKE_SIGNAL_AT:-}" == "readiness-probe" ]]; then
     printf '%s\n' "readiness-probe" > "${FAKE_SIGNAL_REACHED}"
     sleep "${FAKE_SIGNAL_HOLD:-20}"
@@ -152,7 +152,11 @@ PYTHON_STUB = r"""#!/usr/bin/env bash
 printf '%s\n' "python $*" >> "${FAKE_LOG}"
 if [[ "${1:-}" == "-m" && "${2:-}" == "venv" && -n "${3:-}" ]]; then
     mkdir -p "${3}/bin"
-    printf '#!/bin/sh\nexit 0\n' > "${3}/bin/python"
+    cat > "${3}/bin/python" <<'PYTHON'
+#!/usr/bin/env bash
+printf '%s\n' "venv-python $*" >> "${FAKE_LOG}"
+exit 0
+PYTHON
     printf '#!/bin/sh\nexit 0\n' > "${3}/bin/pip"
     chmod +x "${3}/bin/python" "${3}/bin/pip"
 fi
@@ -430,6 +434,77 @@ def test_a_running_legacy_daemon_without_the_flag_is_refused_untouched(tmp_path)
     calls = _calls(tree)
     assert "stop " not in calls.replace("systemctl is-active", "")
     assert not tree.dropin.exists()
+
+
+@requires_root_sim
+@pytest.mark.parametrize(
+    "evidence",
+    (
+        "missing-state",
+        "malformed-pci",
+        "ambiguous-pci",
+        "missing-device",
+        "wrong-vendor",
+        "non-display-class",
+        "missing-control",
+        "unreadable-control",
+    ),
+)
+def test_handover_rejects_invalid_legacy_gpu_evidence_before_stopping_or_starting(tmp_path, evidence):
+    """Changing validation to accept an imprecise legacy identity must not
+    reach either hardware writer: the legacy process stays up and tunerd is
+    never started."""
+    tree = _make_tree(tmp_path, legacy_active=True, legacy_enabled=True, legacy_present=True)
+    device = tree.sysfs_root / "bus" / "pci" / "devices" / GPU
+    state_path = pathlib.Path(tree.env["LEGACY_STATE_PATH"])
+    if evidence == "missing-state":
+        state_path.unlink()
+    elif evidence == "malformed-pci":
+        state_path.write_text("pci=not-a-pci-id\n")
+    elif evidence == "ambiguous-pci":
+        state_path.write_text(f"pci={GPU} pci=0000:c8:00.0\n")
+    elif evidence == "missing-device":
+        shutil.rmtree(device)
+    elif evidence == "wrong-vendor":
+        (device / "vendor").write_text("0x10de\n")
+    elif evidence == "non-display-class":
+        (device / "class").write_text("0x020000\n")
+    elif evidence == "missing-control":
+        (device / "power" / "control").unlink()
+    elif evidence == "unreadable-control":
+        (device / "power" / "control").unlink()
+        (device / "power" / "control").mkdir()
+
+    result = _run(tree, ["--handover-legacy"], as_root=True)
+
+    assert result.returncode != 0
+    assert (tree.systemd_state / f"{LEGACY_UNIT}.active").exists()
+    calls = _calls(tree)
+    assert f"systemctl stop {LEGACY_UNIT}" not in calls
+    assert f"systemctl start {NEW_UNIT}" not in calls
+    assert f"systemctl restart {NEW_UNIT}" not in calls
+
+
+@requires_root_sim
+def test_handover_transfers_only_the_exact_legacy_amd_display_gpu(tmp_path):
+    """An unrelated AMD device or operator pin must not become part of a
+    legacy transaction merely because it is also held awake."""
+    tree = _make_tree(tmp_path, legacy_active=True, legacy_enabled=True, legacy_present=True)
+    other = "0000:c8:00.0"
+    other_device = tree.sysfs_root / "bus" / "pci" / "devices" / other
+    (other_device / "power").mkdir(parents=True)
+    (other_device / "power" / "control").write_text("on\n")
+    (other_device / "vendor").write_text("0x1002\n")
+    (other_device / "class").write_text("0x020000\n")  # AMD, but not display
+
+    result = _run(tree, ["--handover-legacy"], as_root=True)
+
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    calls = _calls(tree)
+    assert f"--gpu {GPU}" in calls
+    assert f"--require-gpu {GPU}" in calls
+    assert other not in calls
+    assert (other_device / "power" / "control").read_text().strip() == "on"
 
 
 # ---------------------------------------------------------------------------

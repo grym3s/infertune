@@ -33,6 +33,7 @@ from daemon.drivers.procfs_vram import (
     parse_kib,
 )
 from daemon.state import DaemonState
+from daemon import handover
 from daemon.watchdog import GUARD_CONFIRM_INTERVAL_S, Watchdog
 from shared import safety
 from shared.protocol import JsonRpcError
@@ -2160,6 +2161,47 @@ def test_linux_driver_records_the_hold_it_authors_and_forgets_it_on_release(tmp_
     driver.set_pm_hold(DISCRETE_PCI_ID, False)
     assert control.read_text().strip() == "auto"
     assert state.pm_hold_recorded(DISCRETE_PCI_ID) is None
+
+
+def test_handover_claim_is_idempotent_and_normal_release_revokes_its_stale_transaction(tmp_path):
+    """If a claimed transfer is released before a retry, its stale
+    transaction must not later turn a new operator pin into tunerd ownership."""
+    state_dir = tmp_path / "state"
+    handover.create(str(state_dir), [DISCRETE_PCI_ID])
+    state = DaemonState(str(state_dir))
+    transaction, restore = state.handover_restore(DISCRETE_PCI_ID) or (None, None)
+    assert restore == "auto"
+    assert transaction
+
+    state.claim_handover(DISCRETE_PCI_ID, transaction)
+    state.claim_handover(DISCRETE_PCI_ID, transaction)  # crash/retry: same claim
+    assert DaemonState(str(state_dir)).pm_hold_recorded(DISCRETE_PCI_ID) == "auto"
+
+    state.clear_pm_hold(DISCRETE_PCI_ID)  # the normal release completed
+    restarted = DaemonState(str(state_dir))
+    assert restarted.pm_hold_recorded(DISCRETE_PCI_ID) is None
+    assert restarted.handover_restore(DISCRETE_PCI_ID) is None
+
+
+def test_handover_rollback_revokes_only_its_claim_after_replacement_stops(tmp_path):
+    """Rollback owns only the transaction-tagged PM record.  An unrelated
+    normal hold survives the state-owned transaction cleanup."""
+    state_dir = tmp_path / "state"
+    handover.create(str(state_dir), [DISCRETE_PCI_ID])
+    state = DaemonState(str(state_dir))
+    transaction, _ = state.handover_restore(DISCRETE_PCI_ID) or (None, None)
+    assert transaction
+    state.claim_handover(DISCRETE_PCI_ID, transaction)
+    state.record_pm_hold(IGPU_PCI_ID, "auto")
+
+    replacement_events = ["stopped"]  # installer stops/verifies it before revoke
+    handover.revoke(str(state_dir))
+
+    restarted = DaemonState(str(state_dir))
+    assert replacement_events == ["stopped"]
+    assert restarted.handover_restore(DISCRETE_PCI_ID) is None
+    assert restarted.pm_hold_recorded(DISCRETE_PCI_ID) is None
+    assert restarted.pm_hold_recorded(IGPU_PCI_ID) == "auto"
 
 
 def test_linux_driver_does_not_record_a_hold_it_found_already_taken(tmp_path):

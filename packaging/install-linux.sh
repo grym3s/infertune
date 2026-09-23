@@ -155,9 +155,17 @@ snapshot_held_devices() {
     held_devices=()
     handover_gpus=()
     [[ -r "$LEGACY_STATE_PATH" ]] || return 1
-    local gpu dev
-    gpu="$(sed -nE 's/.*(^|[[:space:]])pci=([0-9A-Fa-f]{4}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.[0-7])([[:space:]]|$).*/\2/p' "$LEGACY_STATE_PATH" | head -1)"
-    [[ -n "$gpu" ]] || return 1
+    local gpu dev token
+    local -a pci_tokens=()
+    while IFS= read -r token; do
+        [[ "$token" == pci=* ]] && pci_tokens+=("${token#pci=}")
+    done < <(tr -s '[:space:]' '\n' < "$LEGACY_STATE_PATH")
+    # A legacy state file names exactly one hardware writer.  Selecting the
+    # first plausible ID from ambiguous or malformed data could transfer a
+    # different GPU's operator hold, so fail before either daemon is touched.
+    (( ${#pci_tokens[@]} == 1 )) || return 1
+    gpu="${pci_tokens[0]}"
+    [[ "$gpu" =~ ^[0-9A-Fa-f]{4}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.[0-7]$ ]] || return 1
     dev="$SYSFS_ROOT/bus/pci/devices/$gpu"
     [[ -r "$dev/vendor" && -r "$dev/class" && -r "$dev/power/control" ]] || return 1
     [[ "$(cat "$dev/vendor")" == "0x1002" && "$(cat "$dev/class")" == 0x03* ]] || return 1
