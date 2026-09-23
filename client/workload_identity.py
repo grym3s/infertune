@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 import math
 from dataclasses import dataclass
 from typing import Literal
@@ -26,15 +25,17 @@ class ProcessIdentity:
     reason: str | None = None
 
     def __post_init__(self) -> None:
-        if self.pid is not None and (isinstance(self.pid, bool) or self.pid <= 0):
-            raise ValueError("pid must be a positive integer when available")
-        if (self.pid is None or self.command is None or self.executable is None) and not _has_reason(
-            self.reason
+        if self.pid is not None and (
+            isinstance(self.pid, bool) or not isinstance(self.pid, int) or self.pid <= 0
         ):
+            raise ValueError("pid must be a positive integer when available")
+        if self.pid is not None and (not _has_text(self.command) or not _has_text(self.executable)):
+            raise ValueError("available process identity requires command and executable")
+        if self.pid is None and not _has_reason(self.reason):
             raise ValueError("partial or unavailable process identity requires a reason")
 
     def to_dict(self) -> dict[str, object]:
-        return dataclasses.asdict(self)
+        return {"pid": self.pid, "command": self.command, "executable": self.executable, "reason": self.reason}
 
 
 @dataclass(frozen=True)
@@ -49,13 +50,17 @@ class ModelFileEvidence:
     def __post_init__(self) -> None:
         if self.state not in _MODEL_FILE_STATES:
             raise ValueError(f"state must be one of {sorted(_MODEL_FILE_STATES)}")
-        if self.state == "present" and not _has_text(self.path):
-            raise ValueError("present model file evidence requires a path")
+        if self.path is not None and not _has_text(self.path):
+            raise ValueError("path must be a non-empty string when provided")
+        if self.mountpoint is not None and not _has_text(self.mountpoint):
+            raise ValueError("mountpoint must be a non-empty string when provided")
+        if self.state == "present" and (not _has_text(self.path) or not _has_text(self.mountpoint) or self.reason is not None):
+            raise ValueError("present model file evidence requires path and mountpoint with no reason")
         if self.state != "present" and not _has_reason(self.reason):
             raise ValueError("non-present model file evidence requires a reason")
 
     def to_dict(self) -> dict[str, object]:
-        return dataclasses.asdict(self)
+        return {"path": self.path, "state": self.state, "mountpoint": self.mountpoint, "reason": self.reason}
 
 
 @dataclass(frozen=True)
@@ -69,13 +74,19 @@ class GpuCorrelation:
     def __post_init__(self) -> None:
         if self.confidence not in _GPU_CONFIDENCES:
             raise ValueError(f"confidence must be one of {sorted(_GPU_CONFIDENCES)}")
-        if self.confidence == "verified" and not _has_text(self.gpu):
-            raise ValueError("verified GPU correlation requires a GPU")
-        if self.confidence != "verified" and not _has_reason(self.reason):
-            raise ValueError("non-verified GPU correlation requires a reason")
+        if self.gpu is not None and not _has_text(self.gpu):
+            raise ValueError("gpu must be a non-empty string when provided")
+        if self.confidence == "verified":
+            if not _has_text(self.gpu) or self.reason is not None:
+                raise ValueError("verified GPU correlation requires a GPU and no reason")
+        elif self.confidence == "inferred":
+            if not _has_text(self.gpu) or not _has_reason(self.reason):
+                raise ValueError("inferred GPU correlation requires a GPU and a reason")
+        elif self.gpu is not None or not _has_reason(self.reason):
+            raise ValueError("unavailable GPU correlation requires no GPU and a reason")
 
     def to_dict(self) -> dict[str, object]:
-        return dataclasses.asdict(self)
+        return {"gpu": self.gpu, "confidence": self.confidence, "reason": self.reason}
 
 
 @dataclass(frozen=True)
@@ -101,12 +112,18 @@ class WorkloadIdentity:
         ):
             if not _has_text(value):
                 raise ValueError(f"{name} must be a non-empty string")
+        if isinstance(self.model_ids, list):
+            object.__setattr__(self, "model_ids", tuple(self.model_ids))
+        elif not isinstance(self.model_ids, tuple):
+            raise TypeError("model_ids must be a tuple or list")
         if any(not _has_text(model_id) for model_id in self.model_ids):
             raise ValueError("model_ids must contain non-empty strings")
         if not isinstance(self.context, EvidenceDatum) or not isinstance(self.slots, EvidenceDatum):
             raise TypeError("context and slots must be EvidenceDatum instances")
         if not isinstance(self.process, EvidenceDatum):
             raise TypeError("process must be an EvidenceDatum instance")
+        if self.process.value is not None and not isinstance(self.process.value, ProcessIdentity):
+            raise TypeError("process evidence value must be a ProcessIdentity")
         if not isinstance(self.gpu, GpuCorrelation) or not isinstance(self.model_file, ModelFileEvidence):
             raise TypeError("gpu and model_file must be workload evidence instances")
         _validate_timestamp(self.observed_at)
