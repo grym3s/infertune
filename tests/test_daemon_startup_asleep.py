@@ -735,4 +735,5 @@ def test_n_fresh_daemon_starts_survive_an_unreadable_hwmon_attribute(tmp_path):
         assert "tunerD_allow_sibling".lower() in output.lower(), output
         warnings = [line for line in output.splitlines() if "power1_cap_min" in line]
         assert len(warnings) == 1, f"start {index} warned {len(warnings)} times:\n{output}"
-        assert "eviction guard ready" in output, f"start {index} never published guard readiness:\n{output}"
+        assert "eviction guard not ready" in output, f"start {index} did not publish fail-closed readiness:\n{output}"
+        assert "total GTT is not known" in output, output
