@@ -15,7 +15,9 @@ from dataclasses import dataclass
 import pytest
 
 from client import cli
-from client.campaign import CampaignRecord, CampaignSpec, RestoreOutcome, save_campaign
+from client.campaign import CampaignRecord, CampaignSample, CampaignSpec, RestoreOutcome, finalise_campaign, save_campaign
+from client.optimization import baseline_from_campaign
+from client.regression import save_baseline
 from daemon.drivers import select_driver
 from daemon.ipc_server import IpcServer
 from daemon.state import DaemonState
@@ -462,3 +464,25 @@ def test_campaign_regression_without_adopted_baseline_is_not_comparable(tmp_path
     assert payload["label"] == "not-comparable"
     assert payload["verdict"]["compared"] is False
     assert "baseline" in payload["verdict"]["reason"].lower()
+
+
+def test_campaign_regression_uses_adopted_baseline_without_daemon(tmp_path, capsys):
+    original, _path = _saved_cli_campaign(tmp_path)
+    samples = [
+        CampaignSample(0, 0, 0, True, True, 100.0, 70.0, tokens_per_joule=4.0),
+        CampaignSample(1, -20, 0, True, True, 100.0, 70.0, tokens_per_joule=5.0),
+    ]
+    record = finalise_campaign(CampaignRecord.from_dict({
+        **original.to_dict(), "samples": [sample.to_dict() for sample in samples],
+    }))
+    path = save_campaign(record, str(tmp_path))
+    baseline = baseline_from_campaign(record, recorded_at=1.0)
+    assert baseline is not None
+    save_baseline(baseline, str(tmp_path / "baselines"))
+
+    code = cli.main(["--json", "campaign", "regression", path])
+
+    assert code == cli.EXIT_OK
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["label"] == "healthy"
+    assert payload["verdict"]["compared"] is True
