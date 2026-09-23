@@ -107,9 +107,15 @@ Profile        {name, description, power_cap_w|null, voltage_offset_mv|null,
                 clock_offset_mhz|null, fan:{mode, pwm_pct|null, curve|null}|null,
                 created:str, source:"user"|"builtin"|"binner"}
 AutoSwitchRule {process:str, profile:str, enabled:bool}
-DaemonStatus   {uptime_s, connections:int, driver, gpus:[id], watchdog:{armed,
-                last_event|null}, applied:{gpu:GpuState}}
+ DaemonStatus   {uptime_s, connections:int, driver, gpus:[id], watchdog:{armed,
+                 last_event|null}, applied:{gpu:GpuState}}
 ```
+
+`daemon_status.eviction_guard` is additive, read-only guard evidence. Its
+per-GPU entry separates the last measurement provenance (`vram_reason` and
+coverage) from the latest guard outcome (`reason`); `ready` is true only
+after the synchronous initial evaluation. Clients must treat missing fields
+or `ready: false` as unverified, never as a safe idle result.
 
 ### `GpuState.verified_at`: when the tunables were read back
 

@@ -19,11 +19,20 @@ subclass does two things:
     command-driven (`vo <mv>`, `s 1 <mhz>`, `c` to commit) rather than a
     plain read/write-back file: writes are interpreted as commands against
     a small state file, and reads are formatted from that state, matching
-    real kernel behaviour closely enough for driver tests.
+    real kernel behaviour closely enough for driver tests;
+  - models runtime PM. While `power/runtime_status` reads `suspended`, the
+    attributes the real card refuses to serve (`hwmon/*`, `pp_od_clk_voltage`,
+    `pp_dpm_*`, `gpu_od/*`, `gpu_busy_percent`, `mem_info_*`) fail with
+    `OSError(EBUSY)` instead of quietly succeeding, and writing
+    `power/control=on` resumes the device the way the kernel's runtime-PM
+    core does (`pm_runtime_forbid()` -> `__pm_runtime_resume()`). The four
+    PM-safe files stay readable at all times. Fake cards that were more
+    forgiving than the hardware hid the defect this file now reproduces.
 """
 
 from __future__ import annotations
 
+import errno
 import json
 import pathlib
 import re
@@ -33,6 +42,12 @@ DISCRETE_PCI_ID = "0000:03:00.0"
 IGPU_PCI_ID = "0000:00:08.0"
 OD_FAN_PCI_ID = "0000:04:00.0"
 
+#: Marker a fake card carries when it must NOT resume on `power/control=on`
+#: (see `AccessTrackingPath._write_pm_control` and
+#: `build_fake_sysfs(control_resumes=False)`). It is not a file the real
+#: sysfs has: it stands for a resume the runtime-PM core could not complete.
+NO_RESUME_MARKER = ".no_resume_on_control"
+
 DISCRETE_VENDOR = "0x1002"
 DISCRETE_DEVICE = "0x7551"
 DISCRETE_SUBSYS_VENDOR = "0x1043"
@@ -41,6 +56,13 @@ DISCRETE_CLASS = "0x030000"
 
 IGPU_DEVICE = "0x164e"
 IGPU_CLASS = "0x030000"
+
+#: Total GTT the fake discrete card reports, in bytes: the 16.6 GB (15.5
+#: GiB) of the freeze incident in the project KB note
+#: [[dgpu-vram-eviction-hazard]], the same number `MockDriver` uses, so every
+#: fixture in the suite agrees on one GTT. (The live card measures
+#: 16,631,009,280 bytes, i.e. 15.489 GiB, which is the same setting.)
+DISCRETE_GTT_TOTAL_BYTES = 16_600_000_000
 
 #: Real hardware fact from the task card: an RDNA4 R9700 with kernel
 #: 7.1.9's amdgpu has hwmon pwm1/pwm1_min/pwm1_max/fan1_enable/
@@ -57,13 +79,6 @@ DEFAULT_POWER_CAP_MIN_UW = 100_000_000
 DEFAULT_POWER_CAP_MAX_UW = 300_000_000
 DEFAULT_POWER_CAP_DEFAULT_UW = 250_000_000
 DEFAULT_POWER_CAP_UW = 250_000_000
-
-#: The hazard card's total GTT as BIOS-halved in the freeze incident
-#: ([[dgpu-vram-eviction-hazard]]): 16.6 GB, i.e. 15.5 GiB. Real amdgpu
-#: exposes it as `mem_info_gtt_total`, which is the eviction guard's second
-#: input (docs/SAFETY.md S7); a card in the fake tree must carry it for the
-#: guard to be evaluable at all. Matches `mock_driver.DEFAULT_GTT_TOTAL_BYTES`.
-DISCRETE_GTT_TOTAL_BYTES = 16_600_000_000
 
 #: Realistic `gpu_od/fan_ctrl/fan_curve` text (RDNA3/4 OD fan-curve
 #: interface): up to 5 "N: <temp>C <pwm>%" point lines plus an OD_RANGE
@@ -125,24 +140,50 @@ def _symlink_driver(device_dir: pathlib.Path, driver_name: str, sysfs_root: path
     driver_link.symlink_to(drivers_dir)
 
 
+def _symlink_drm_node(node: str, device_dir: pathlib.Path, sysfs_root: pathlib.Path) -> None:
+    """Add `/sys/class/drm/<node>/device -> <device_dir>`, the link the
+    PM-safe VRAM scan `readlink()`s to find out which card a `/dev/dri/<node>`
+    fd belongs to (`daemon/drivers/procfs_vram.py`)."""
+    node_dir = sysfs_root / "class" / "drm" / node
+    node_dir.mkdir(parents=True, exist_ok=True)
+    link = node_dir / "device"
+    if link.exists() or link.is_symlink():
+        link.unlink()
+    link.symlink_to(device_dir)
+
+
 def build_fake_sysfs(
     tmp_path: pathlib.Path,
     discrete_suspended: bool = False,
     include_igpu: bool = True,
     include_od_fan_card: bool = False,
     od_fan_suspended: bool = False,
+    control_resumes: bool = True,
 ) -> "AccessTrackingPath":
-    """Build the fake sysfs tree and return its root (to pass as `sysfs_root`)."""
+    """Build the fake sysfs tree and return its root (to pass as `sysfs_root`).
+
+    `control_resumes=False` builds a discrete card on which writing
+    `power/control=on` does NOT resume the device (`NO_RESUME_MARKER`), the
+    case a failed wake has to report honestly.
+    """
     sysfs_root = tmp_path / "sys"
     pci_devices = sysfs_root / "bus" / "pci" / "devices"
     pci_devices.mkdir(parents=True, exist_ok=True)
 
     discrete_dir = pci_devices / DISCRETE_PCI_ID
     _build_discrete_card(discrete_dir, sysfs_root, suspended=discrete_suspended)
+    if not control_resumes:
+        _write(discrete_dir / "power" / NO_RESUME_MARKER, "the device stays down\n")
+    # The DRM nodes, as the real machine numbers them: the discrete card is
+    # card0/renderD128, the iGPU card1/renderD129.
+    _symlink_drm_node("card0", discrete_dir, sysfs_root)
+    _symlink_drm_node("renderD128", discrete_dir, sysfs_root)
 
     if include_igpu:
         igpu_dir = pci_devices / IGPU_PCI_ID
         _build_igpu(igpu_dir, sysfs_root)
+        _symlink_drm_node("card1", igpu_dir, sysfs_root)
+        _symlink_drm_node("renderD129", igpu_dir, sysfs_root)
 
     if include_od_fan_card:
         od_fan_dir = pci_devices / OD_FAN_PCI_ID
@@ -169,12 +210,11 @@ def _build_discrete_card(device_dir: pathlib.Path, sysfs_root: pathlib.Path, sus
     _write(device_dir / "gpu_busy_percent", "17\n")
     _write(device_dir / "mem_info_vram_used", str(2 * 1024 * 1024 * 1024) + "\n")
     _write(device_dir / "mem_info_vram_total", str(32 * 1024 * 1024 * 1024) + "\n")
-    #: The eviction guard's second input (docs/SAFETY.md S7): the static total
-    #: GTT. Real amdgpu exposes it next to the mem_info_vram_* attributes, and
-    #: its absence here would leave the guard unable to evaluate at all (a
-    #: missing measurement is None, never a fabricated 0). 16.6 GB is the
-    #: hazard card's BIOS-halved GTT from the freeze incident
-    #: ([[dgpu-vram-eviction-hazard]], DEFAULT_GTT_TOTAL_BYTES).
+    # Total GTT, as the real card reports it: 16,631,009,280 bytes (15.489
+    # GiB) measured on the hazard hardware. The eviction guard cannot
+    # evaluate anything without it, so the fake discrete card has to expose
+    # it exactly like the real one (the fake iGPU deliberately does not, so
+    # the "driver reports no GTT" path still has a device to exercise).
     _write(device_dir / "mem_info_gtt_total", str(DISCRETE_GTT_TOTAL_BYTES) + "\n")
     _write(device_dir / "pp_od_clk_voltage", OD_CLK_VOLTAGE_TEXT)
     _write(
@@ -260,9 +300,6 @@ def _build_od_fan_card(device_dir: pathlib.Path, sysfs_root: pathlib.Path, suspe
     _write(device_dir / "gpu_busy_percent", "22\n")
     _write(device_dir / "mem_info_vram_used", str(2 * 1024 * 1024 * 1024) + "\n")
     _write(device_dir / "mem_info_vram_total", str(32 * 1024 * 1024 * 1024) + "\n")
-    # Same real-hardware fact as the discrete card above: amdgpu exposes the
-    # static total GTT the eviction guard needs (docs/SAFETY.md S7).
-    _write(device_dir / "mem_info_gtt_total", str(DISCRETE_GTT_TOTAL_BYTES) + "\n")
     _write(device_dir / "pp_od_clk_voltage", OD_CLK_VOLTAGE_TEXT)
     _write(device_dir / "pp_dpm_sclk", "0: 500Mhz\n1: 1200Mhz\n2: 2400Mhz *\n")
     _write(device_dir / "pp_dpm_mclk", "0: 900Mhz\n1: 1400Mhz *\n")
@@ -349,6 +386,27 @@ _VO_CMD_RE = re.compile(r"^vo\s+(-?\d+)$")
 _S1_CMD_RE = re.compile(r"^s\s+1\s+(-?\d+)$")
 _FAN_CURVE_POINT_CMD_RE = re.compile(r"^(\d+)\s+(-?\d+)\s+(-?\d+)$")
 
+#: Attributes the real card refuses to serve while it is runtime-suspended:
+#: measured on the R9700, `hwmon/*`, `pp_od_clk_voltage`, `pp_dpm_*`,
+#: `gpu_busy_percent` and `mem_info_*` all fail with EBUSY (errno 16) in
+#: D3cold, because a read of one does not take a runtime-PM reference, so it
+#: does not resume the device first. A fake that let those reads succeed while
+#: the card was marked suspended was more forgiving than the hardware, and it
+#: hid exactly the bug this file now reproduces (a `wake=True` mutation that
+#: skipped the refusal and then failed the access it was permitted to make).
+_PM_UNSAFE_NAMES = frozenset(
+    {
+        "pp_od_clk_voltage",
+        "pp_dpm_sclk",
+        "pp_dpm_mclk",
+        "gpu_busy_percent",
+        "mem_info_vram_used",
+        "mem_info_vram_total",
+        "mem_info_gtt_total",
+        "power_dpm_force_performance_level",
+    }
+)
+
 
 class AccessTrackingPath(type(pathlib.Path())):
     """A pathlib.Path subclass used as the fake sysfs root.
@@ -434,8 +492,70 @@ class AccessTrackingPath(type(pathlib.Path())):
                 lines.append(f"FAN_CURVE(fan speed): {lo}% {hi}%")
         return "\n".join(lines) + "\n"
 
+    def _device_dir(self) -> pathlib.Path | None:
+        """The PCI device directory this path lives under (the child of
+        `bus/pci/devices`), or None when the path is not under one."""
+        for parent in self.parents:
+            if parent.parent.name == "devices":
+                return parent
+        return None
+
+    def _device_status(self) -> str | None:
+        device_dir = self._device_dir()
+        if device_dir is None:
+            return None
+        status = pathlib.Path(str(device_dir)) / "power" / "runtime_status"
+        if not status.exists():
+            return None
+        return status.read_text().strip()
+
+    def _is_pm_unsafe(self) -> bool:
+        """Whether this is an attribute the real card refuses to serve while
+        it is runtime-suspended (`_PM_UNSAFE_NAMES` and everything under
+        `hwmon/` and `gpu_od/`)."""
+        if "hwmon" in self.parts:
+            return True
+        return "gpu_od" in self.parts or self.name in _PM_UNSAFE_NAMES
+
+    def _raise_if_suspended_access(self) -> None:
+        """Fail a suspended-device access with EBUSY, as the kernel does."""
+        if self._is_pm_unsafe() and self._device_status() == "suspended":
+            raise OSError(errno.EBUSY, "Device or resource busy", str(self))
+
+    def _is_pm_control(self) -> bool:
+        return self.name == "control" and self.parent.name == "power"
+
+    def _write_pm_control(self, data, *args, **kwargs):
+        """Model the kernel's `power/control` file.
+
+        Writing `on` disables runtime PM for the device and the runtime-PM
+        core resumes it (`pm_runtime_forbid()` -> `__pm_runtime_resume()` in
+        `drivers/base/power/runtime.c`). That resume is the mechanism the
+        daemon's wake path relies on, so the fake provides it: without it the
+        fake could only ever exercise the refusal path, which is how the
+        original defect stayed invisible. Writing `auto` re-enables runtime PM
+        and, as on the real device, does not suspend the card on the spot (the
+        autosuspend timer would; a test models that by writing `suspended`
+        into `power/runtime_status` itself).
+
+        A card built with `control_resumes=False` carries the marker file
+        `power/.no_resume_on_control` and models the other real case: the
+        write lands, the device stays down (a resume the runtime-PM core
+        could not complete). That is what a wake attempt that fails must
+        report honestly, so it needs a card that behaves that way.
+        """
+        value = str(data).strip()
+        written = super().write_text(data, *args, **kwargs)
+        device_dir = pathlib.Path(str(self.parent.parent))
+        resumes = not (self.parent / NO_RESUME_MARKER).exists()
+        if value == "on" and resumes:
+            (device_dir / "power" / "runtime_status").write_text("active\n")
+            (device_dir / "power_state").write_text("D0\n")
+        return written
+
     def read_text(self, *args, **kwargs):
         self._record("read")
+        self._raise_if_suspended_access()
         if self._is_od_clk_voltage():
             return _format_od_state(self._load_od_state())
         if self._is_fan_curve():
@@ -444,6 +564,9 @@ class AccessTrackingPath(type(pathlib.Path())):
 
     def write_text(self, data, *args, **kwargs):
         self._record("write")
+        self._raise_if_suspended_access()
+        if self._is_pm_control():
+            return self._write_pm_control(data, *args, **kwargs)
         if self._is_od_clk_voltage():
             state = self._load_od_state()
             cmd = data.strip()
