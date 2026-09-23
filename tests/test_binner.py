@@ -18,6 +18,13 @@ import pytest
 pytest.importorskip("pytestqt")
 
 from client.binner import BinnerRunner
+from client.ui.widgets.binner_page import BinnerPage
+from client.workload_identity import (
+    GpuCorrelation,
+    ModelFileEvidence,
+    WorkloadIdentity,
+    WorkloadSelection,
+)
 from client.workload import (
     LlamaCppMetrics,
     METRIC_PROMPT_TOKENS_TOTAL,
@@ -26,11 +33,35 @@ from client.workload import (
     ThroughputReading,
     ThroughputSource,
 )
+from shared.evidence import EvidenceDatum
 from daemon.drivers import select_driver
 from daemon.ipc_server import IpcServer
 from daemon.state import DaemonState
 from daemon.watchdog import Watchdog
 from shared.protocol import Profile
+
+
+def test_selected_workload_sets_adapter_without_overwriting_expert_override(qtbot):
+    identity = WorkloadIdentity(
+        endpoint="http://127.0.0.1:1248",
+        adapter="openai-compatible:http://127.0.0.1:1248",
+        server_kind="openai-compatible",
+        model_ids=("model-a",),
+        context=EvidenceDatum.available(1, source="server", at=1.0),
+        slots=EvidenceDatum.available(1, source="server", at=1.0),
+        process=EvidenceDatum.unavailable(source="procfs", reason="not available", at=1.0),
+        gpu=GpuCorrelation(gpu=None, confidence="unavailable", reason="not correlated"),
+        model_file=ModelFileEvidence(path=None, state="unavailable", mountpoint=None, reason="not reported"),
+        observed_at=1.0,
+    )
+    page = BinnerPage(None, "ipc", "GPU 0")
+    qtbot.addWidget(page)
+    page.set_workload(WorkloadSelection(identity, "vllm:http://127.0.0.1:1248"))
+    assert page.throughput_edit.text() == "vllm:http://127.0.0.1:1248"
+    page.throughput_edit.textEdited.emit("cmd:/tmp/throughput.log")
+    page.throughput_edit.setText("cmd:/tmp/throughput.log")
+    page.set_workload(WorkloadSelection(identity, "vllm:http://127.0.0.1:8000"))
+    assert page.throughput_edit.text() == "cmd:/tmp/throughput.log"
 
 
 class _DaemonThread:

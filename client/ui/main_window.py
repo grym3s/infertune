@@ -61,6 +61,7 @@ from .widgets.binner_page import BinnerPage
 from .widgets.fan_curve_editor import FanCurveEditor
 from .widgets.headroom_page import HeadroomPage
 from .widgets.models_page import ModelsPage
+from .widgets.workload_flow import WorkloadFlow
 from .widgets.oc_sliders import OcSliders
 from .widgets.pm_page import PmPage
 from .widgets.profile_manager import ProfileManager
@@ -668,7 +669,7 @@ class MainWindow(QMainWindow):
         self.dashboard_page = self.telemetry_hud
         self.tuning_page = TuningPage(self.oc_sliders, self.profiles_page)
         self.fan_page_host = self.fan_page
-        self.workload_page = WorkloadPage(
+        self.workload_page = WorkloadFlow(
             self.models_page, self.headroom_page, self.binner_page
         )
         self.daemon_services_page = DaemonServicesPage(self.daemon_page, self.pm_page)

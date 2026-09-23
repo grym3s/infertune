@@ -42,6 +42,7 @@ from PySide6.QtWidgets import (
 )
 
 from ...discovery import DEFAULT_PROC_ROOT, MAX_DISCOVERED_ENDPOINTS
+from ...discovery import ListeningEndpoint
 from ...models import (
     DEFAULT_SCAN_BUDGET_S,
     DEFAULT_SCAN_TIMEOUT_S,
@@ -54,6 +55,7 @@ from ...models import (
     ModelServerScanner,
     ScanResult,
 )
+from ...workload_identity import WorkloadSelection, build_workload_identity
 
 log = logging.getLogger("client.ui.models_page")
 
@@ -129,6 +131,9 @@ class ModelsPage(QWidget):
     those, which is what a caller who wants one known server asks for.
     """
 
+    #: Emitted only for a row from the current rendered scan result.
+    workload_selected = Signal(object)
+
     def __init__(
         self,
         base_urls: Sequence[str] | None = None,
@@ -154,6 +159,7 @@ class ModelsPage(QWidget):
         self._discover = bool(discover)
         self._seeds: tuple[str, ...] = tuple(str(url) for url in seeds)
         self._last_result: ScanResult | None = None
+        self._identities: dict[str, object] = {}
         self._scan_task: _ScanTask | None = None
 
         if scanner is not None:
@@ -263,17 +269,44 @@ class ModelsPage(QWidget):
         self.table.setHorizontalHeaderLabels(_TABLE_HEADERS)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.itemSelectionChanged.connect(self._emit_selected_workload)
         layout.addWidget(self.table)
 
     # -- rendering -----------------------------------------------------------
 
     def _render(self, result: ScanResult) -> None:
         self._last_result = result
+        self._identities = {
+            server.base_url: self._identity_for(server) for server in result.model_servers
+        }
         self.table.setRowCount(0)
         for server in result.servers:
             self._append_row(server)
         self.status_label.setText(result.status_text)
         self.detail_label.setText(self._detail_text(result))
+
+    @staticmethod
+    def _identity_for(server: DiscoveredServer):
+        """Make an identity from the scan itself; no seed/default is selected."""
+        from urllib.parse import urlsplit
+
+        parts = urlsplit(server.base_url)
+        host = parts.hostname or "127.0.0.1"
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        endpoint = ListeningEndpoint("tcp6" if ":" in host else "tcp", host, port)
+        return build_workload_identity(server, endpoint)
+
+    def _emit_selected_workload(self) -> None:
+        rows = self.table.selectionModel().selectedRows() if self.table.selectionModel() else []
+        if not rows:
+            return
+        item = self.table.item(rows[0].row(), _COL_SERVER)
+        identity = self._identities.get(item.text() if item is not None else "")
+        if identity is None:
+            return
+        kind = getattr(identity, "server_kind", "")
+        spec = f"llamacpp:{identity.endpoint}" if kind == KIND_LLAMA_CPP else f"vllm:{identity.endpoint}"
+        self.workload_selected.emit(WorkloadSelection(identity=identity, throughput_spec=spec))
 
     @staticmethod
     def _detail_text(result: ScanResult) -> str:

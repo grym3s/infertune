@@ -43,6 +43,7 @@ from ...binner import (
     DEFAULT_STEP_MV,
 )
 from ...workload import NullThroughput, build_throughput_source
+from ...workload_identity import WorkloadSelection
 from ..primitives import stamp_hhmm
 
 log = logging.getLogger("client.ui.binner_page")
@@ -77,6 +78,8 @@ class BinnerPage(QWidget):
         self._gpu = gpu
         self._runner: BinnerRunner | None = None
         self._last_profile: Profile | None = None
+        self._workload_selection: WorkloadSelection | None = None
+        self._throughput_override = False
 
         self._build_ui()
         self._update_buttons(running=False)
@@ -92,6 +95,31 @@ class BinnerPage(QWidget):
         if self._runner is not None and self._runner.running:
             return
         self._gpu = gpu
+
+    @property
+    def workload_selection(self) -> WorkloadSelection | None:
+        return self._workload_selection
+
+    @property
+    def throughput_spec(self) -> str | None:
+        """The selected adapter, unless the user explicitly overrode it."""
+        if self._workload_selection is None:
+            return None
+        return self.throughput_edit.text().strip() or None
+
+    def set_workload(self, selection: WorkloadSelection) -> None:
+        """Use one discovered workload as the sweep source.
+
+        This only changes client-side measurement input.  It intentionally
+        does not call the daemon or apply a profile.  A value typed by an
+        expert stays in place across later selections.
+        """
+        self._workload_selection = selection
+        if not self._throughput_override:
+            self.throughput_edit.setText(selection.throughput_spec)
+        self.status_label.setText(
+            f"Selected workload: {selection.identity.endpoint} ({selection.identity.gpu.confidence} GPU correlation)."
+        )
 
     # -- UI construction -----------------------------------------------------
 
@@ -164,6 +192,7 @@ class BinnerPage(QWidget):
             "scores each step in tokens per joule instead of the proxy.\n"
             "Leave blank and the sweep records power, temperature and clock only."
         )
+        self.throughput_edit.textEdited.connect(self._mark_throughput_override)
         form.addRow("Throughput source", self.throughput_edit)
 
         layout.addWidget(params_box)
@@ -196,6 +225,9 @@ class BinnerPage(QWidget):
         self.plot.showGrid(x=True, y=True, alpha=0.3)
         self._curve = self.plot.plot([], [], pen=pg.mkPen(width=2), symbol="o")
         layout.addWidget(self.plot)
+
+    def _mark_throughput_override(self, _text: str) -> None:
+        self._throughput_override = True
 
     # -- start/stop ----------------------------------------------------------
 

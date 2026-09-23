@@ -82,6 +82,11 @@ class HeadroomPage(QWidget):
         """Re-target the page at `gpu`; the next `set_status` renders it."""
         self._gpu = gpu
 
+    @property
+    def gpu(self) -> str | None:
+        """The explicitly targeted GPU, if correlation established one."""
+        return self._gpu
+
     def refresh(self) -> None:
         """Ask the daemon for its status and render the guard block."""
         if self._bridge is None:

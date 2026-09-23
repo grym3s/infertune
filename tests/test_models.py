@@ -436,6 +436,23 @@ def test_models_page_renders_the_fake_server(qtbot):
         server.stop()
 
 
+def test_models_page_emits_only_a_currently_scanned_workload(qtbot):
+    server = _FakeServer()
+    server.routes = _healthy_routes(["model-a"], [False], role="router", build="b1")
+    server.start()
+    try:
+        page = ModelsPage(base_urls=(server.base_url,))
+        qtbot.addWidget(page)
+        page.refresh()
+        with qtbot.waitSignal(page.workload_selected, timeout=1000) as emitted:
+            page.table.selectRow(0)
+        selection = emitted.args[0]
+        assert selection.identity.endpoint == server.base_url
+        assert selection.throughput_spec == f"llamacpp:{server.base_url}"
+    finally:
+        server.stop()
+
+
 def test_models_page_refresh_button_reprobes(qtbot):
     server = _FakeServer()
     server.routes = _healthy_routes(["model-a"], [False], role="router", build="b1")
