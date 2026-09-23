@@ -13,6 +13,7 @@ from client.campaign import (
     CampaignSample,
     CampaignSpec,
     RestoreOutcome,
+    finalise_campaign,
     load_campaign,
     save_campaign,
 )
@@ -45,6 +46,21 @@ def _record(
         restore=RestoreOutcome(True, restore_confirmed, None, None),
         started_at="2026-09-23T00:00:00+00:00",
         finished_at="2026-09-23T00:00:03+00:00",
+    )
+
+
+def _sample(
+    offset: int,
+    *,
+    stable: bool = True,
+    complete: bool = True,
+    max_junction_c: float = 70.0,
+    tokens_per_joule: float = 5.0,
+) -> CampaignSample:
+    return CampaignSample(
+        index=abs(offset), voltage_offset_mv=offset, repeat_index=0,
+        stable=stable, complete=complete, mean_power_w=200.0,
+        max_junction_c=max_junction_c, tokens_per_joule=tokens_per_joule,
     )
 
 
@@ -85,3 +101,51 @@ def test_future_campaign_schema_is_rejected(tmp_path):
 def test_campaign_record_rejects_nonfinite_nested_values_at_construction(value):
     with pytest.raises(ValueError, match="finite"):
         _record(workload={"identity": {"score": value}})
+
+
+def test_finalise_rejects_incomplete_and_thermal_samples():
+    record = _record()
+    record = CampaignRecord(**{**record.__dict__, "samples": (
+        _sample(-20, tokens_per_joule=5.0),
+        _sample(-30, complete=False, tokens_per_joule=8.0),
+        _sample(-40, max_junction_c=101.0, tokens_per_joule=9.0),
+    )})
+
+    result = finalise_campaign(record)
+
+    assert result.proposed_profile.voltage_offset_mv == -20
+    assert result.rejected_samples == {-30: "incomplete", -40: "thermal limit"}
+    assert result.adoption is None
+
+
+def test_finalise_averages_repeats_and_chooses_shallowest_equal_gain():
+    record = _record()
+    record = CampaignRecord(**{**record.__dict__, "samples": (
+        _sample(-20, tokens_per_joule=5.0),
+        _sample(-20, tokens_per_joule=7.0),
+        _sample(-30, tokens_per_joule=6.0),
+        _sample(-30, tokens_per_joule=6.0),
+    )})
+
+    result = finalise_campaign(record)
+
+    assert result.proposed_profile.voltage_offset_mv == -20
+    assert result.analysis["detail"]["score_at_-20mv"] == pytest.approx(6.0)
+    assert result.proposed_profile.provenance.source == "campaign-campaign-1.json"
+    assert "model-a" in result.proposed_profile.provenance.note
+    assert "gpu-0" in result.proposed_profile.provenance.note
+
+
+def test_finalised_campaign_round_trips_immutable_analysis_and_proposal(tmp_path):
+    result = finalise_campaign(CampaignRecord(**{**_record().__dict__, "samples": (
+        _sample(-20, tokens_per_joule=5.0), _sample(-30, tokens_per_joule=4.0),
+    )}))
+
+    with pytest.raises(TypeError):
+        result.analysis["reason"] = "mutated"
+    with pytest.raises(TypeError):
+        result.proposed_profile.provenance.note = "mutated"
+
+    loaded = load_campaign(save_campaign(result, str(tmp_path)))
+    assert loaded.proposed_profile == result.proposed_profile
+    assert loaded.analysis == result.analysis

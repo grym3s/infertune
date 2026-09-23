@@ -12,12 +12,41 @@ import os
 import tempfile
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
 
 from shared import safety
 
 
 CAMPAIGN_SCHEMA_VERSION = 1
+
+
+class FrozenMapping(Mapping[str, Any]):
+    """A recursively frozen JSON object with read-only attribute access.
+
+    Campaign evidence remains JSON-shaped for durable storage, while the
+    attribute form keeps a proposed profile convenient for review code.
+    """
+
+    def __init__(self, values: Mapping[str, Any]):
+        object.__setattr__(self, "_values", {str(key): _freeze(item) for key, item in values.items()})
+
+    def __setattr__(self, _name: str, _value: Any) -> None:
+        raise TypeError("campaign evidence is immutable")
+
+    def __getitem__(self, key: str) -> Any:
+        return self._values[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._values)
+
+    def __len__(self) -> int:
+        return len(self._values)
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            return self._values[name]
+        except KeyError as exc:
+            raise AttributeError(name) from exc
 
 
 def _finite(name: str, value: float, *, positive: bool = False, nonnegative: bool = False) -> None:
@@ -32,7 +61,7 @@ def _finite(name: str, value: float, *, positive: bool = False, nonnegative: boo
 def _freeze(value: Any) -> Any:
     """Make JSON-shaped input recursively immutable without losing zeros."""
     if isinstance(value, Mapping):
-        return MappingProxyType({str(key): _freeze(item) for key, item in value.items()})
+        return FrozenMapping(value)
     if isinstance(value, list) or isinstance(value, tuple):
         return tuple(_freeze(item) for item in value)
     if isinstance(value, float) and not math.isfinite(value):
@@ -197,6 +226,14 @@ class CampaignRecord:
             "proposed_profile": _thaw(self.proposed_profile), "adoption": _thaw(self.adoption),
         }
 
+    @property
+    def rejected_samples(self) -> Mapping[int, str]:
+        """Per-offset reasons excluded samples could not influence analysis."""
+        raw = self.analysis.get("rejected_samples", {})
+        if not isinstance(raw, Mapping):
+            return FrozenMapping({})
+        return MappingProxyType({int(offset): reason for offset, reason in raw.items()})
+
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> "CampaignRecord":
         version = value.get("schema_version")
@@ -243,3 +280,89 @@ def load_campaign(path: str) -> CampaignRecord:
     if not isinstance(raw, Mapping):
         raise ValueError("campaign record must be a JSON object")
     return CampaignRecord.from_dict(raw)
+
+
+def _sample_step(sample: CampaignSample) -> dict[str, Any]:
+    """Adapt one complete sample to the existing pure sweep interfaces."""
+    efficiency: float | None = None
+    if sample.mean_power_w not in (None, 0) and sample.mean_gfx_clock_mhz is not None and sample.mean_busy_pct is not None:
+        efficiency = sample.mean_gfx_clock_mhz * sample.mean_busy_pct / sample.mean_power_w
+    return {
+        "index": sample.index,
+        "voltage_offset_mv": sample.voltage_offset_mv,
+        "stable": True,
+        "mean_power_w": sample.mean_power_w,
+        "tokens_per_joule": sample.tokens_per_joule,
+        "efficiency": efficiency,
+    }
+
+
+def _campaign_source(record: CampaignRecord) -> str:
+    return f"campaign-{record.id}.json"
+
+
+def finalise_campaign(record: CampaignRecord) -> CampaignRecord:
+    """Derive immutable analysis and a review-only evidence profile.
+
+    Only complete, stable samples below the campaign's thermal bound reach
+    the established sweep analysis/profile builders. This function has no
+    daemon interaction and deliberately leaves ``adoption`` untouched.
+    """
+    if not isinstance(record, CampaignRecord):
+        raise TypeError("record must be a CampaignRecord")
+
+    valid_steps: list[dict[str, Any]] = []
+    rejected: dict[int, str] = {}
+    for sample in record.samples:
+        if not sample.complete:
+            rejected[sample.voltage_offset_mv] = "incomplete"
+        elif not sample.stable:
+            rejected[sample.voltage_offset_mv] = "unstable"
+        elif sample.max_junction_c is None or sample.max_junction_c > record.spec.max_junction_c:
+            rejected[sample.voltage_offset_mv] = "thermal limit"
+        else:
+            valid_steps.append(_sample_step(sample))
+
+    # Local imports preserve campaign.py as a durable-data module at import
+    # time and make the existing pure helpers the sole selection path.
+    from client.analysis import analyse_sweep
+    from shared.profiles import profile_from_sweep_steps
+    from shared.protocol import ProfileProvenance
+
+    cap_w = record.profile_inputs.get("power_cap_w")
+    verdict = analyse_sweep(valid_steps, cap_w=cap_w)
+    analysis = verdict.to_dict()
+    analysis["rejected_samples"] = rejected
+    analysis["accepted_samples"] = len(valid_steps)
+
+    hardware_identity = _thaw(record.hardware)
+    workload_identity = _thaw(record.workload)
+    driver_identity = _thaw(record.driver)
+    gpu = record.hardware.get("gpu") or record.hardware.get("id")
+    profile = profile_from_sweep_steps(
+        valid_steps,
+        gpu=str(gpu) if gpu is not None else None,
+        source=_campaign_source(record),
+        timestamp=record.finished_at or record.started_at,
+        power_cap_w=cap_w if isinstance(cap_w, (int, float)) and not isinstance(cap_w, bool) else None,
+    )
+    proposal: dict[str, Any] | None = None
+    if profile is not None and profile.provenance is not None:
+        identity_note = (
+            f"campaign identity workload={json.dumps(workload_identity, sort_keys=True)}; "
+            f"hardware={json.dumps(hardware_identity, sort_keys=True)}; "
+            f"driver={json.dumps(driver_identity, sort_keys=True)}"
+        )
+        profile.provenance = ProfileProvenance(
+            source=profile.provenance.source,
+            timestamp=profile.provenance.timestamp,
+            score_key=profile.provenance.score_key,
+            score_value=profile.provenance.score_value,
+            note=f"{profile.provenance.note}; {identity_note}",
+        )
+        proposal = profile.to_dict()
+
+    data = record.to_dict()
+    data["analysis"] = analysis
+    data["proposed_profile"] = proposal
+    return CampaignRecord.from_dict(data)
