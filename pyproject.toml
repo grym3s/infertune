@@ -34,3 +34,7 @@ include = ["shared*", "daemon*", "client*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+# Hermes sessions pin TMPDIR/TEMP/TMP to a deep scratch path, overflowing the
+# 108-byte AF_UNIX limit in socket fixtures (EXIT=134). --basetemp via addopts
+# is CLI-level and takes precedence; an ini `basetemp` key is ignored (pytest 9).
+addopts = "--basetemp=/tmp/rt-suite"
