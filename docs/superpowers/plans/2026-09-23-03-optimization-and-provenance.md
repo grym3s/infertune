@@ -10,6 +10,27 @@
 
 **Spec:** `docs/superpowers/specs/2026-09-23-radeontune-ai-first-1.0-design.md`
 
+## Closure ledger (2026-09-25, `feat/pm-safe-vram-and-model-discovery`)
+
+Checkboxes below were closed retroactively with the commits and runs that
+actually delivered each task (the plan was executed before this file was
+kept as a ledger):
+
+- Task 1: `0104dee` (versioned AI soak campaigns) + `tests/test_campaign.py`.
+- Task 2: `237633f`, `4af78ff` (finalise campaigns; evidence profiles).
+- Task 3: `b8bbf6e` (explicit review/adopt; regression workflow).
+- Task 4: `3a70efa` (CLI campaign show/report/regression) + `f55459c`
+  (volatility table surfaced in markdown/HTML reports and `campaign show`,
+  frozen-record reapply-history parse fix).
+- Task 5: `556e47c`, `54db41d` (named fan policies, receipt-honest selector).
+
+Verification at `f55459c` (2026-09-25): full suite
+`python -m pytest -q -p no:cacheprovider --basetemp=/tmp/rt-suite-full` →
+**1378 passed, exit 0** (QT_QPA_PLATFORM=offscreen). Task-5 focused set
+(fan_presets, fan_curve_editor, optimization, campaign, report, regression)
+→ 197 passed. Task 1–3 focused sets → 209 passed.
+
+
 ## Global Constraints
 
 - The chosen setting is the shallowest stable setting that captures the measured gain.
@@ -40,7 +61,7 @@
 - Consumes: `WorkloadSelection`, `BinnerStepResult`, daemon state snapshots.
 - Produces: `AI_SOAK_PRESET`, `CampaignSpec`, `CampaignSample`, `RestoreOutcome`, `CampaignRecord`, `load_campaign(path)`, and `save_campaign(record, directory)`.
 
-- [ ] **Step 1: Write failing schema and preset tests**
+- [x] **Step 1: Write failing schema and preset tests**
 
 ```python
 def test_ai_soak_preset_is_repeated_randomised_and_thermally_bounded():
@@ -59,13 +80,13 @@ def test_aborted_campaign_records_confirmed_restore(campaign_factory):
     assert record.outcome == "aborted"
 ```
 
-- [ ] **Step 2: Run and observe the missing module**
+- [x] **Step 2: Run and observe the missing module**
 
 Run: `.venv/bin/python -m pytest -q tests/test_campaign.py tests/test_binner.py`
 
 Expected: FAIL because `client.campaign` and the preset do not exist.
 
-- [ ] **Step 3: Implement versioned immutable records**
+- [x] **Step 3: Implement versioned immutable records**
 
 ```python
 CAMPAIGN_SCHEMA_VERSION = 1
@@ -92,11 +113,11 @@ class RestoreOutcome:
 
 `CampaignRecord` includes schema version, immutable workload identity, hardware/driver identity, profile inputs, randomized order/seed, samples, temperatures, power, clocks, memory/headroom, prefill/decode, errors, outcome, restore, analysis, proposed profile, adoption, and timestamps. Reject unknown future schema versions and write atomically.
 
-- [ ] **Step 4: Adapt Binner to emit the canonical record**
+- [x] **Step 4: Adapt Binner to emit the canonical record**
 
 Keep `BinnerRunner.finished` compatible while adding `campaign_finished = Signal(object)`. Capture the pre-campaign profile/state before the baseline step. All exit paths call one restore function and set `RestoreOutcome`; only a confirmed daemon read-back sets `confirmed=True`.
 
-- [ ] **Step 5: Run and commit**
+- [x] **Step 5: Run and commit**
 
 ```bash
 .venv/bin/python -m pytest -q tests/test_campaign.py tests/test_binner.py tests/test_workload.py
@@ -119,7 +140,7 @@ git commit -m "feat: record versioned AI soak campaigns"
 - Consumes: `analyse_sweep(steps, cap_w=...)`, `profile_from_sweep_steps(...)`.
 - Produces: `finalise_campaign(record) -> CampaignRecord` whose `analysis` and `proposed_profile.provenance` are complete and immutable.
 
-- [ ] **Step 1: Write thermal/incomplete rejection and shallowest-choice tests**
+- [x] **Step 1: Write thermal/incomplete rejection and shallowest-choice tests**
 
 ```python
 def test_finalise_rejects_incomplete_and_thermal_samples(campaign_factory):
@@ -138,15 +159,15 @@ def test_equal_gain_chooses_shallower_offset(campaign_factory):
     assert result.proposed_profile.voltage_offset_mv == -20
 ```
 
-- [ ] **Step 2: Implement one finalization path**
+- [x] **Step 2: Implement one finalization path**
 
 Aggregate valid repeats by offset, call `analyse_sweep`, and call `profile_from_sweep_steps` with the selected workload/model/source and campaign filename. Do not retain Binner's current shallow profile builder as a competing path; route it through `finalise_campaign`.
 
-- [ ] **Step 3: Prove old profile payloads still parse**
+- [x] **Step 3: Prove old profile payloads still parse**
 
 Add a test that `Profile.from_dict()` accepts a profile without provenance and that a new campaign profile round-trips with provenance unchanged.
 
-- [ ] **Step 4: Run and commit**
+- [x] **Step 4: Run and commit**
 
 ```bash
 .venv/bin/python -m pytest -q tests/test_campaign.py tests/test_analysis.py tests/test_profiles_evidence.py tests/test_binner.py
@@ -169,7 +190,7 @@ git commit -m "feat: derive evidence profiles from campaign analysis"
 - Consumes: campaign record, `METHOD_SAVE_PROFILE`, `METHOD_APPLY_PROFILE`, `extract_baseline`, `save_baseline`, `compare`.
 - Produces: `OptimizationController.review(record)`, `.save_proposal()`, `.adopt_proposal()`, `.assess_regression(current)` and verdict labels `healthy`, `warning`, `regressed`, `not-comparable`.
 
-- [ ] **Step 1: Write user-intent and verdict tests**
+- [x] **Step 1: Write user-intent and verdict tests**
 
 ```python
 def test_campaign_completion_never_applies_profile(controller, campaign):
@@ -190,15 +211,15 @@ def test_regression_labels(drift, label, comparable_baselines):
     assert verdict_label(compare(*comparable_baselines(drift))) == label
 ```
 
-- [ ] **Step 2: Implement the orchestration service**
+- [x] **Step 2: Implement the orchestration service**
 
 The controller stores the last review, refuses adoption without a proposed profile, saves then applies through existing daemon RPC, verifies the returned state, records an immutable receipt in the campaign, and only then writes the baseline. A model/source/hardware mismatch returns `not-comparable` with reasons.
 
-- [ ] **Step 3: Wire the Workload review panel**
+- [x] **Step 3: Wire the Workload review panel**
 
 Show analysis/reason, proposed profile, rejected samples, restore outcome, provenance, and separate **Save proposal** and **Adopt and apply** actions. Disable adoption on unconfirmed restore or disconnected daemon. Render regression verdict text and reason without color-only meaning.
 
-- [ ] **Step 4: Run and commit**
+- [x] **Step 4: Run and commit**
 
 ```bash
 QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/test_optimization.py tests/test_regression.py tests/test_binner.py tests/test_workload_flow.py
@@ -221,7 +242,7 @@ git commit -m "feat: review and adopt measured profiles explicitly"
 - Consumes: `CampaignRecord`, daemon reapply history, adoption/regression receipts.
 - Produces: `campaign_report_data(record)`, `render_markdown(record)`, `render_html(record)`, `write_report(campaign_path, out_dir)` and CLI `campaign show|report|regression`.
 
-- [ ] **Step 1: Write canonical-report parity tests**
+- [x] **Step 1: Write canonical-report parity tests**
 
 ```python
 def test_markdown_and_html_name_same_campaign_facts(campaign):
@@ -238,15 +259,15 @@ def test_report_marks_reapplied_volatile_setting(campaign_with_reapply):
     assert "reapplied" in md.lower()
 ```
 
-- [ ] **Step 2: Refactor report entry points**
+- [x] **Step 2: Refactor report entry points**
 
 Replace sweep-dict-specific paths with `CampaignRecord` input while keeping a legacy loader that migrates old sweep JSON to schema 1. The HTML remains self-contained and escapes all workload/model strings.
 
-- [ ] **Step 3: Add CLI commands**
+- [x] **Step 3: Add CLI commands**
 
 `campaign show PATH` prints provenance/outcome/analysis; `campaign report PATH --out DIR` writes both outputs; `campaign regression PATH` prints label and reasons. `--json` serializes the canonical record or verdict.
 
-- [ ] **Step 4: Run and commit**
+- [x] **Step 4: Run and commit**
 
 ```bash
 .venv/bin/python -m pytest -q tests/test_volatility.py tests/test_report.py tests/test_cli.py tests/test_campaign.py
@@ -269,7 +290,7 @@ git commit -m "feat: export canonical campaign evidence and regression"
 - Consumes: `preset_for`, `to_fan_dict`, existing fan RPC/profile validation.
 - Produces: policies `ai-sustained`, `gaming`, `quiet`, and `stock`; `OptimizationController.select_fan_policy(name)` returns a daemon read-back receipt.
 
-- [ ] **Step 1: Write policy tests**
+- [x] **Step 1: Write policy tests**
 
 ```python
 def test_stock_policy_releases_firmware_control(controller):
@@ -284,15 +305,15 @@ def test_ai_preset_uses_daemon_rpc_and_reports_readback(controller):
     assert receipt.readback_confirmed is True
 ```
 
-- [ ] **Step 2: Add names without duplicating curves**
+- [x] **Step 2: Add names without duplicating curves**
 
 Map user-facing `ai-sustained` to the existing inference preset, add an explicit quiet preset only if its curve passes `validate_preset`, and represent Stock as mode `auto` rather than a `FanPreset` curve.
 
-- [ ] **Step 3: Wire UI policy selection and honest receipt**
+- [x] **Step 3: Wire UI policy selection and honest receipt**
 
 Show the requested preset separately from daemon-confirmed fan mode/curve. A refused or mismatched read-back leaves the confirmed display unchanged and shows the failure reason.
 
-- [ ] **Step 4: Run focused and full suites**
+- [x] **Step 4: Run focused and full suites**
 
 ```bash
 QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/test_fan_presets.py tests/test_fan_curve_editor.py tests/test_optimization.py tests/test_campaign.py tests/test_report.py tests/test_regression.py
