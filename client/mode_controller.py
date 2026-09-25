@@ -18,7 +18,7 @@ Invariants:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, Mapping, Protocol
 
 from client.controller_config import ControllerConfig
 
@@ -147,6 +147,64 @@ class ModeController:
     def applier(self) -> ProfileApplier | None:
         return self._applier
 
+    def export_state(self) -> dict[str, Any]:
+        """Return JSON-ready state for the shared controller config file."""
+        result = self._state.to_dict()
+        result["override"] = (
+            None if self._override is None
+            else {"mode": self._override[0], "profile": self._override[1]}
+        )
+        if self._state.evidence is not None:
+            evidence = self._state.evidence
+            result["evidence"] = {
+                "inference_active": evidence.inference_active,
+                "inference_loading": evidence.inference_loading,
+                "gaming_active": evidence.gaming_active,
+                "complete": evidence.complete,
+                "observed_at": evidence.observed_at,
+                "raw": evidence.raw,
+            }
+        return result
+
+    def restore_state(self, payload: Mapping[str, Any], *, confirmed_profile: str | None) -> None:
+        """Restore policy state; only live daemon read-back confirms hardware."""
+        if not isinstance(payload, Mapping):
+            raise ValueError("controller state must be an object")
+        mode = payload.get("mode", "idle")
+        if mode not in MODES:
+            raise ValueError(f"unknown persisted mode: {mode!r}")
+        override = payload.get("override")
+        if override is not None:
+            if not isinstance(override, Mapping):
+                raise ValueError("persisted override must be an object")
+            override_mode = override.get("mode")
+            override_profile = override.get("profile")
+            if override_mode not in MODES or not isinstance(override_profile, str) or not override_profile:
+                raise ValueError("persisted override needs a valid mode and profile")
+            self._override = (override_mode, override_profile)
+            mode = override_mode
+        else:
+            self._override = None
+        if confirmed_profile is not None and (not isinstance(confirmed_profile, str) or not confirmed_profile):
+            raise ValueError("live confirmed profile must be a non-empty string")
+        evidence = payload.get("evidence")
+        restored_evidence = None
+        if isinstance(evidence, Mapping):
+            restored_evidence = WorkloadEvidence(
+                inference_active=bool(evidence.get("inference_active", False)),
+                inference_loading=bool(evidence.get("inference_loading", False)),
+                gaming_active=bool(evidence.get("gaming_active", False)),
+                complete=bool(evidence.get("complete", False)),
+                observed_at=float(evidence.get("observed_at", 0.0)),
+                raw=dict(evidence.get("raw", {})),
+            )
+        self._state = ModeState(
+            mode=mode,
+            confirmed_profile=confirmed_profile,
+            pending_choice=bool(payload.get("pending_choice", False)),
+            evidence=restored_evidence,
+        )
+
     # -- user override -----------------------------------------------------
 
     def select_mode(self, mode: str, profile: str) -> ModeState:
@@ -193,9 +251,17 @@ class ModeController:
             # Never apply on conflict or degraded.
             return self._state
 
+        rule_profile, ambiguous = self._matching_rule_profile(desired, evidence)
+        if ambiguous:
+            self._state.mode = "conflict"
+            self._state.pending_choice = True
+            self._state.evidence = evidence
+            self._state.observed_at = evidence.observed_at
+            return self._state
+
         # Automatic non-conflict: apply hysteresis.
         if desired != current:
-            if evidence.observed_at >= self._state.hysteresis_deadline:
+            if current in ("conflict", "degraded") or evidence.observed_at >= self._state.hysteresis_deadline:
                 self._state.mode = desired
                 self._state.hysteresis_deadline = (
                     evidence.observed_at + self._hysteresis
@@ -206,8 +272,12 @@ class ModeController:
         self._state.observed_at = evidence.observed_at
         self._state.pending_choice = False
 
+        if desired != self._state.mode:
+            # Hysteresis held the previous mode and its confirmed profile.
+            return self._state
+
         # Drive the applier for a desired automatic profile.
-        desired_profile = self._desired_profile(desired)
+        desired_profile = self._desired_profile(desired, rule_profile)
         if (
             self._applier is not None
             and desired_profile is not None
@@ -219,25 +289,52 @@ class ModeController:
                 self._state.confirmed_profile = receipt.confirmed_profile
         return self._state
 
-    def _desired_profile(self, mode: str) -> str | None:
-        # 1. A typed config rule, if one matches.
-        if self._config is not None:
-            for rule in self._config.rules:
-                if not rule.enabled:
-                    continue
-                kind = rule.selector.kind
-                if kind == "idle" and mode == "idle":
-                    return rule.profile
-                if kind == "workload-class" and mode in (
-                    "inference-active",
-                    "inference-loading",
-                    "gaming-active",
-                ):
-                    return rule.profile
-                # endpoint / model / application require runtime identity
-                # matching (Task 3); not resolved here.
-            if mode == "idle" and self._config.idle_profile:
-                return self._config.idle_profile
+    def _matching_rule_profile(self, mode: str, evidence: WorkloadEvidence) -> tuple[str | None, bool]:
+        if self._config is None:
+            return None, False
+        raw = evidence.raw
+        application = raw.get("application")
+        app = application.get("app") if isinstance(application, Mapping) else None
+        application_id = raw.get("application_id")
+        if application_id is None and isinstance(app, Mapping):
+            application_id = app.get("window_class") or app.get("initial_class")
+        identities = {
+            "endpoint": raw.get("endpoint"),
+            "model": raw.get("model"),
+            "application": application_id,
+            "workload-class": "gaming" if mode == "gaming-active" else (
+                "inference" if mode in ("inference-active", "inference-loading") else None
+            ),
+        }
+        matches = []
+        for rule in self._config.rules:
+            if not rule.enabled:
+                continue
+            selector = rule.selector
+            if selector.kind == "idle":
+                matched = mode == "idle"
+            else:
+                actual = identities.get(selector.kind)
+                expected = getattr(selector, {
+                    "application": "application_id", "workload-class": "workload_class",
+                }.get(selector.kind, selector.kind))
+                matched = (
+                    isinstance(actual, str) and isinstance(expected, str)
+                    and actual.casefold() == expected.casefold()
+                )
+            if matched:
+                matches.append(rule)
+        if not matches:
+            return None, False
+        priority = max(rule.priority for rule in matches)
+        profiles = {rule.profile for rule in matches if rule.priority == priority}
+        return (next(iter(profiles)), False) if len(profiles) == 1 else (None, True)
+
+    def _desired_profile(self, mode: str, rule_profile: str | None) -> str | None:
+        if rule_profile is not None:
+            return rule_profile
+        if self._config is not None and mode == "idle" and self._config.idle_profile:
+            return self._config.idle_profile
         # 2. The applier's own mapping, if it provides one.
         if self._applier is not None:
             from_mode = self._applier.profile_for_mode(mode)

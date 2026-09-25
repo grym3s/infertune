@@ -46,9 +46,14 @@ def test_rule_selector_requires_fields_for_its_kind():
         RuleSelector(kind="application", application_id=None)
 
 
-def test_rule_selector_idle_and_workload_class_need_no_identity():
+def test_rule_selector_idle_needs_no_identity():
     assert RuleSelector(kind="idle").endpoint is None
-    assert RuleSelector(kind="workload-class").application_id is None
+    assert RuleSelector(kind="workload-class", workload_class="gaming").application_id is None
+
+
+def test_workload_class_selector_requires_its_class():
+    with pytest.raises(ValueError, match="workload_class"):
+        RuleSelector(kind="workload-class")
 
 
 def test_rule_selector_rejects_unknown_kind():
@@ -135,12 +140,25 @@ def test_legacy_workload_rule_migrates_without_guessing_identity(tmp_path):
     )
     config = load_controller_config(path)
     assert config.rules[0].selector.kind == "workload-class"
+    assert config.rules[0].selector.workload_class == "gaming"
     assert config.rules[0].selector.application_id is None
     assert config.rules[0].profile == "Game"
     assert json.loads(path.read_text())["schema_version"] == 1
     assert json.loads((tmp_path / "controller.json.last-good").read_text()) == {
         "rules": [{"workload": "gaming", "profile": "Game", "enabled": True}]
     }
+
+
+def test_controller_state_round_trips_with_override(tmp_path):
+    path = tmp_path / "controller.json"
+    config = ControllerConfig(
+        schema_version=CONTROLLER_CONFIG_VERSION,
+        controller_state={"mode": "gaming-active", "override": {"mode": "gaming-active", "profile": "Game"}},
+    )
+
+    save_controller_config(config, path)
+
+    assert load_controller_config(path).controller_state == config.controller_state
 
 
 def test_migrate_controller_config_is_idempotent_on_v1(tmp_path):

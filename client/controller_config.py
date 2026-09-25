@@ -36,6 +36,7 @@ _SELECTOR_REQUIRED_FIELD = {
     "endpoint": "endpoint",
     "model": "model",
     "application": "application_id",
+    "workload-class": "workload_class",
 }
 
 
@@ -48,8 +49,8 @@ class RuleSelector:
     """A typed selector: exactly one identity field, per its kind.
 
     ``kind`` is one of ``endpoint``, ``model``, ``application``,
-    ``workload-class`` or ``idle``. The first three each require their
-    identity field; the last two need none.
+    ``workload-class`` or ``idle``. Every kind except ``idle`` requires
+    its identity field.
     """
 
     kind: str
@@ -57,17 +58,18 @@ class RuleSelector:
     endpoint: str | None = None
     model: str | None = None
     application_id: str | None = None
+    workload_class: str | None = None
 
     def __post_init__(self) -> None:
         required = _SELECTOR_REQUIRED_FIELD.get(self.kind)
-        if required is None and self.kind not in {"workload-class", "idle"}:
+        if required is None and self.kind != "idle":
             raise ValueError(f"unknown selector kind: {self.kind!r}")
         if required is not None:
             value = getattr(self, required)
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"selector kind {self.kind!r} requires {required!r}")
         # Only the field for this kind may be set.
-        for name in ("endpoint", "model", "application_id"):
+        for name in ("endpoint", "model", "application_id", "workload_class"):
             if name != required and getattr(self, name) is not None:
                 raise ValueError(
                     f"selector kind {self.kind!r} must not set {name!r}"
@@ -75,7 +77,7 @@ class RuleSelector:
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {"kind": self.kind}
-        for name in ("endpoint", "model", "application_id"):
+        for name in ("endpoint", "model", "application_id", "workload_class"):
             value = getattr(self, name)
             if value is not None:
                 data[name] = value
@@ -87,7 +89,8 @@ class RuleSelector:
         if not isinstance(kind, str):
             raise ValueError("selector kind must be a string")
         return cls(kind=kind, endpoint=value.get("endpoint"),
-                   model=value.get("model"), application_id=value.get("application_id"))
+                   model=value.get("model"), application_id=value.get("application_id"),
+                   workload_class=value.get("workload_class"))
 
 
 @dataclass(frozen=True)
@@ -135,17 +138,21 @@ class ControllerConfig:
     schema_version: int
     rules: list[TypedWorkloadRule] = field(default_factory=list)
     idle_profile: str | None = None
+    controller_state: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         ids = [rule.id for rule in self.rules]
         if len(ids) != len(set(ids)):
             raise ValueError("duplicate rule ids")
+        if not isinstance(self.controller_state, dict):
+            raise ValueError("controller_state must be an object")
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": self.schema_version,
             "rules": [rule.to_dict() for rule in self.rules],
             "idle_profile": self.idle_profile,
+            "controller_state": self.controller_state,
         }
 
 
@@ -179,7 +186,7 @@ def _parse_rules(raw_rules: Any) -> list[TypedWorkloadRule]:
             rules.append(
                 TypedWorkloadRule(
                     id=str(entry.get("id", f"legacy-{workload}")),
-                    selector=RuleSelector(kind="workload-class"),
+                    selector=RuleSelector(kind="workload-class", workload_class=workload),
                     profile=str(entry["profile"]),
                     enabled=bool(entry.get("enabled", True)),
                     priority=int(entry.get("priority", 0)),
@@ -200,6 +207,7 @@ def _parse_config(raw: Mapping[str, Any]) -> ControllerConfig:
         schema_version=version,
         rules=_parse_rules(raw.get("rules", [])),
         idle_profile=raw.get("idle_profile"),
+        controller_state=raw.get("controller_state", {}),
     )
 
 

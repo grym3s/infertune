@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import pytest
 
+from client.controller_config import ControllerConfig, RuleSelector, TypedWorkloadRule
 from client.mode_controller import (
     MODES,
     ApplyReceipt,
@@ -124,6 +125,108 @@ def test_hysteresis_holds_mode_within_window(controller):
     # Past the deadline, the mode flips.
     snapshot = controller.observe(evidence(inference=False, gaming=True, at=16.0))
     assert snapshot.mode == "gaming-active"
+
+
+def test_hysteresis_does_not_apply_suppressed_mode(controller):
+    applier = controller.applier
+    applier.confirmed = "AI"
+    controller.observe(evidence(inference=True, at=10.0))
+    applier.confirmed = "Game"
+
+    held = controller.observe(evidence(gaming=True, at=11.0))
+
+    assert held.mode == "inference-active"
+    assert held.confirmed_profile == "AI"
+    assert applier.requested == ["AI"]
+    controller.observe(evidence(gaming=True, at=16.0))
+    assert applier.requested == ["AI", "Game"]
+
+
+def test_workload_class_rule_matches_only_its_class():
+    config = ControllerConfig(schema_version=1, rules=[
+        TypedWorkloadRule("gaming", RuleSelector("workload-class", workload_class="gaming"), "Game"),
+    ])
+    applier = StubApplier(confirmed="AI")
+    controller = ModeController(config=config, applier=applier)
+
+    controller.observe(evidence(inference=True, at=10.0))
+
+    assert applier.requested == ["AI"]
+
+
+def test_highest_priority_matching_selector_wins():
+    config = ControllerConfig(schema_version=1, rules=[
+        TypedWorkloadRule("general", RuleSelector("workload-class", workload_class="gaming"), "Efficiency", priority=1),
+        TypedWorkloadRule("specific", RuleSelector("application", application_id="steam"), "Game", priority=5),
+    ])
+    applier = StubApplier(confirmed="Game")
+    controller = ModeController(config=config, applier=applier)
+    observed = evidence(gaming=True, at=10.0)
+    observed.raw["application_id"] = "steam"
+
+    controller.observe(observed)
+
+    assert applier.requested == ["Game"]
+
+
+def test_equal_priority_conflicting_rules_require_choice():
+    config = ControllerConfig(schema_version=1, rules=[
+        TypedWorkloadRule("class", RuleSelector("workload-class", workload_class="gaming"), "Efficiency", priority=5),
+        TypedWorkloadRule("app", RuleSelector("application", application_id="steam"), "Game", priority=5),
+    ])
+    applier = StubApplier(confirmed="Game")
+    controller = ModeController(config=config, applier=applier)
+    observed = evidence(gaming=True, at=10.0)
+    observed.raw["application_id"] = "steam"
+
+    state = controller.observe(observed)
+
+    assert state.mode == "conflict"
+    assert state.pending_choice is True
+    assert applier.requested == []
+
+
+def test_resolved_conflict_exits_immediately_and_clears_choice():
+    applier = StubApplier(confirmed="AI")
+    controller = ModeController(applier=applier)
+    controller.observe(evidence(inference=True, at=10.0))
+    controller.observe(evidence(inference=True, gaming=True, at=11.0))
+
+    state = controller.observe(evidence(inference=True, at=12.0))
+
+    assert state.mode == "inference-active"
+    assert state.pending_choice is False
+    assert applier.requested == ["AI"]
+
+
+def test_restored_state_uses_live_readback_and_avoids_duplicate_apply():
+    original_applier = StubApplier(confirmed="AI")
+    original = ModeController(applier=original_applier)
+    original.observe(evidence(inference=True, at=10.0))
+    persisted = original.export_state()
+    replacement_applier = StubApplier(confirmed="AI")
+    replacement = ModeController(applier=replacement_applier)
+
+    replacement.restore_state(persisted, confirmed_profile="AI")
+    replacement.observe(evidence(inference=True, at=11.0))
+
+    assert replacement.snapshot.confirmed_profile == "AI"
+    assert replacement_applier.requested == []
+
+
+def test_restored_override_survives_with_unknown_live_profile():
+    original = ModeController()
+    original.select_mode("gaming-active", "Game")
+    persisted = original.export_state()
+    replacement_applier = StubApplier(confirmed="Game")
+    replacement = ModeController(applier=replacement_applier)
+
+    replacement.restore_state(persisted, confirmed_profile=None)
+    replacement.observe(evidence(inference=True, at=11.0))
+
+    assert replacement.snapshot.mode == "gaming-active"
+    assert replacement.snapshot.confirmed_profile is None
+    assert replacement_applier.requested == []
 
 
 # ---------------------------------------------------------------------------
