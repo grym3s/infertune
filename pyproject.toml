@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "radeontune"
-version = "0.1.0"
+dynamic = ["version"]
 description = "RadeonTune / tunerd: AMD Radeon GPU tuning client and daemon."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -13,6 +13,7 @@ dependencies = [
     "PySide6>=6.8",
     "pyqtgraph>=0.13",
     "numpy>=1.24",
+    "pywin32>=308; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
@@ -26,7 +27,12 @@ dev = [
 [project.scripts]
 radeontune = "client.app:main"
 radeontune-cli = "client.cli:main"
+radeontune-controller = "client.controller_service:main"
 tunerd = "daemon.tunerd:main"
+tunerd-service = "daemon.windows_service:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "shared.version.__version__"}
 
 [tool.setuptools.packages.find]
 include = ["shared*", "daemon*", "client*"]
