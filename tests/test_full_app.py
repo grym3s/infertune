@@ -37,17 +37,20 @@ def isolated_controller_lease(tmp_path, monkeypatch):
 
 
 def _run_app_and_collect(qtbot, daemon_thread, drive_fn, *, mock=True):
-    """Runs `client.app.main` with a synchronous `on_window_ready` hook
-    that calls `drive_fn(window, app, qtbot)` and then quits the app."""
+    """Run the app and drive it after Qt's event loop starts. The synchronous
+    ready hook only schedules the drive; it never nests an event loop."""
     errors: list[BaseException] = []
 
-    def _on_ready(window, qapp) -> None:
+    def _drive_after_loop_starts(window, qapp) -> None:
         try:
             drive_fn(window, qapp, qtbot)
         except BaseException as exc:  # noqa: BLE001 - re-raised after app.exec() returns
             errors.append(exc)
         finally:
             QTimer.singleShot(0, qapp.quit)
+
+    def _on_ready(window, qapp) -> None:
+        QTimer.singleShot(0, lambda: _drive_after_loop_starts(window, qapp))
 
     exit_code = client_app.main(
         (["--mock"] if mock else []) + ["--socket", daemon_thread.socket_path], on_window_ready=_on_ready

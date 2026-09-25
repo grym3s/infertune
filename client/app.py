@@ -17,7 +17,7 @@ import tempfile
 import time
 from typing import Callable
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtWidgets import QApplication
 
 from shared.protocol import resolve_endpoint
@@ -599,6 +599,10 @@ def main(argv: list[str] | None = None, *, on_window_ready: Callable[["MainWindo
                     window.deleteLater()
                 app.setQuitOnLastWindowClosed(prior_quit_on_last_window)
                 app.processEvents()
+                # processEvents() does not drain DeferredDelete events from
+                # this nested QApplication.exec() cycle. In an embedded host
+                # or pytest-qt, the next launch would restyle stale widgets.
+                app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
                 _window = None
         finally:
             if mock_child is not None:
