@@ -1,5 +1,82 @@
 # RadeonTune: hardware acceptance (A1)
 
+## Current Linux 1.0 acceptance workflow (2026-09-25)
+
+InferTune is the product goal. RadeonTune is its broader successor app and
+`r9700-tunerd` is the earlier R9700-specific installed hardware owner. Their
+daemons have separate source and runtime state. A shared product identity does
+not permit them to run against the R9700 together.
+
+The A1 card below is historical guidance from 2026-09-11. Its old repository
+path, installation state, counts, and manual commands are **not current release
+evidence**. The authoritative Linux 1.0 gates are in the [approved design](superpowers/specs/2026-09-23-radeontune-ai-first-1.0-design.md)
+and [Plan 8](superpowers/plans/2026-09-23-08-linux-release-acceptance-and-reinstall.md).
+All Linux 1.0 gates remain unproven until a single acceptance run contains
+passing receipts at the required evidence class and hashed artifacts. Mock,
+offscreen, isolated package, installed host, and physical R9700 evidence stay
+distinct. A skipped or failed physical result blocks release.
+
+Task 1 supplies the append-only ledger and the read-only preparation boundary.
+It does **not** execute the physical matrix or host install. Start one run:
+
+```sh
+RUN_ROOT="$(python tools/live_acceptance.py begin --out-root build/acceptance)"
+python tools/live_acceptance.py current --out-root build/acceptance
+```
+
+The printed absolute path is the only active lease. Every later command takes
+`--run-root "$RUN_ROOT"`; a second `begin` fails while that lease is active.
+The ledger is `acceptance.jsonl` in the run root. Each receipt records command,
+time, exit status, source version and commit, evidence class, observations,
+artifact SHA-256 hashes, a previous hash, and its own hash. Corrections append
+a new receipt with `--supersedes RECEIPT_ID`; prior lines are never edited.
+`record-command` saves and hashes its stdout and stderr transcripts inside the
+run root, as well as any explicitly named artifact tree.
+`verify-gates` checks the latest receipt per gate, and a pass requires a
+nonempty artifact map and the gate's minimum evidence class.
+
+Read-only maintenance preparation:
+
+```sh
+python tools/live_acceptance.py preflight --run-root "$RUN_ROOT" --out "$RUN_ROOT/maintenance-preflight.json"
+python tools/physical_linux_matrix.py --run-root "$RUN_ROOT" --artifact build/release/1.0.0
+python tools/final_host_lifecycle.py --run-root "$RUN_ROOT" --artifact build/release/1.0.0
+```
+
+The latter two commands write **pending** JSON and exit 3. They cannot satisfy
+the physical or final host gates. Preflight reads service/process and PCI
+identity only; it fails if the reversible `r9700-tunerd.service` owner cannot
+be identified, the expected R9700 identity is absent, or RadeonTune already
+appears installed. It does not stop services or open a GPU device.
+
+For a later approved maintenance window, `maintenance` requires both the
+preflight JSON and a separate operator approval JSON. The approval must have
+`approved: true`, a nonempty `operator`, and
+`owner_receipt_sha256` equal to the preflight file hash. The wrapper confirms
+the same systemd unit and PID, stops the owner, proves it stopped, runs one
+child, and restores and health-checks the owner after success, failure, TERM,
+or cancellation. It passes a signed, short lived exclusive-window receipt to
+the child; the physical runner rejects mutation without it. The final host
+handover also requires `ship_to_production: true` in the approval JSON. Only
+the final host lifecycle child may retain the external service stopped after
+successful completion. This approval is an operator decision, never produced
+by the preparation commands.
+
+After every required gate is backed by actual evidence:
+
+```sh
+python tools/live_acceptance.py verify-gates --run-root "$RUN_ROOT" --all --write-summary "$RUN_ROOT/final-summary.md"
+python tools/live_acceptance.py end --run-root "$RUN_ROOT"
+```
+
+`end` releases the lease; it does not turn missing evidence into a pass. The
+final summary must say **PASS** before making a release claim. The physical
+mutation cases and host lifecycle actions are Plan 8 Tasks 5 and 6, after
+automated, package, and operator approval gates. No live hardware or installed
+system service was changed in Task 1.
+
+---
+
 **Card:** `radeontune` board `t_9564dc61`: *A1 Hardware acceptance: RadeonTune on the live R9700*.
 
 **Status of every step below: NOT RUN**, unless a line says otherwise.
