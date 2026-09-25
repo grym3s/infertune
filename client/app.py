@@ -586,7 +586,9 @@ def main(argv: list[str] | None = None, *, on_window_ready: Callable[["MainWindo
             if _controller is not None:
                 _controller.stop()
             if _tray is not None:
-                _tray.stop()
+                _tray.dispose()
+            app.tray = None  # type: ignore[attr-defined]
+            app.controller = None  # type: ignore[attr-defined]
             _release_desktop_lease()
             try:
                 if bridge is not None:
@@ -599,10 +601,10 @@ def main(argv: list[str] | None = None, *, on_window_ready: Callable[["MainWindo
                     window.deleteLater()
                 app.setQuitOnLastWindowClosed(prior_quit_on_last_window)
                 app.processEvents()
-                # processEvents() does not drain DeferredDelete events from
-                # this nested QApplication.exec() cycle. In an embedded host
-                # or pytest-qt, the next launch would restyle stale widgets.
-                app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+                # Drain only our own window; a shared QApplication may have
+                # unrelated host widgets awaiting deferred deletion.
+                if window is not None:
+                    app.sendPostedEvents(window, QEvent.Type.DeferredDelete)
                 _window = None
         finally:
             if mock_child is not None:

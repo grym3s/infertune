@@ -27,7 +27,7 @@ from __future__ import annotations
 import logging
 from typing import Callable, Iterable
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, Signal
 from PySide6.QtGui import QAction, QIcon
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
@@ -198,6 +198,25 @@ class TrayController(QObject):
         except Exception:  # pragma: no cover - defensive
             log.debug("tray hide failed", exc_info=True)
         tray.deleteLater()
+
+    def dispose(self) -> None:
+        """Release Qt widgets owned by this tray during final app teardown."""
+        icon = self._tray
+        self.stop()
+        menu = self._menu
+        self._menu = None
+        self._header_action = None
+        self._profile_actions.clear()
+        self._mode_actions.clear()
+        self._return_to_stock_action = None
+        self._show_action = None
+        self._quit_action = None
+        if menu is not None:
+            menu.deleteLater()
+        if icon is not None:
+            QCoreApplication.sendPostedEvents(icon, QEvent.Type.DeferredDelete)
+        if menu is not None:
+            QCoreApplication.sendPostedEvents(menu, QEvent.Type.DeferredDelete)
 
     def _on_activated(self, reason) -> None:
         """A left-click or double-click on the icon asks for the window."""

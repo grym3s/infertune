@@ -19,6 +19,8 @@ pytest.importorskip("pytestqt")
 
 from PySide6.QtCore import QTimer
 from PySide6.QtGui import QIcon
+from PySide6.QtWidgets import QApplication
+from shiboken6 import isValid
 
 from client import app as client_app
 from client import controller_service
@@ -95,6 +97,31 @@ def test_app_constructs_one_tray_and_one_controller(app_harness, monkeypatch):
     assert app_harness.start(drive) == 0
     assert app_harness.tray.is_running is False
     assert app_harness.controller.is_running is False
+
+
+def test_app_teardown_releases_its_qt_objects(app_harness, monkeypatch):
+    monkeypatch.setattr(
+        client_app,
+        "TrayController",
+        lambda: TrayController(icon_factory=lambda: QIcon(), tray_available=True),
+    )
+    owned = {}
+
+    def drive(window, _qapp, _qtbot):
+        owned["window"] = window
+        owned["menu"] = app_harness.tray.menu
+        owned["icon"] = app_harness.tray._tray
+        assert owned["menu"] is not None
+        assert owned["icon"] is not None
+
+    assert app_harness.start(drive) == 0
+    assert not isValid(owned["window"])
+    assert not isValid(owned["menu"])
+    assert not isValid(owned["icon"])
+    qapp = QApplication.instance()
+    assert qapp is not None
+    assert getattr(qapp, "tray", None) is None
+    assert getattr(qapp, "controller", None) is None
 
 
 def test_return_to_stock_routes_through_controller(app_harness):
