@@ -508,7 +508,9 @@ def main(argv: list[str] | None = None, *, on_window_ready: Callable[["MainWindo
     # Wayland app_id / X11 WM_CLASS come from the desktop file name; without it
     # the window reports as "python3" and no dock/taskbar icon can match.
     app.setDesktopFileName("io.github.radeontune.RadeonTune")  # type: ignore[attr-defined]
-    app.setStyleSheet(load_stylesheet())
+    stylesheet = load_stylesheet()
+    if app.styleSheet() != stylesheet:
+        app.setStyleSheet(stylesheet)
 
     prior_quit_on_last_window = app.quitOnLastWindowClosed()
     bridge = None
