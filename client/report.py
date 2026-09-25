@@ -33,6 +33,7 @@ import re
 from typing import Any, Mapping, Sequence
 
 from client.campaign import CampaignRecord, load_campaign
+from client.volatility import VOLATILITY, describe, parse_reapply_events
 
 #: Literal text used everywhere a value was not measured.
 NOT_MEASURED = "not measured"
@@ -153,6 +154,30 @@ def _report_data(value: Any) -> dict:
 def _campaign_data(sweep: dict) -> dict:
     value = sweep.get("_campaign")
     return value if isinstance(value, dict) else {}
+
+
+def _volatility_lines(reapply_history: Any) -> list[str]:
+    """Render the daemon's re-apply history with the measured volatility
+    vocabulary.  Absent history is unavailable, never "nothing re-applied".
+    Accepts the frozen campaign-record shape (tuple) as well as raw JSON
+    (list).
+    """
+    if not isinstance(reapply_history, (list, tuple)):
+        return ["Re-apply history is unavailable for this campaign."]
+    events = parse_reapply_events(reapply_history)
+    if not events:
+        return ["The daemon recorded no re-applies before this campaign."]
+    lines = [
+        f"Re-applied {event.setting} ({event.reason}) at {event.at}: {describe(event.setting).explanation}"
+        for event in events
+    ]
+    unknown = sorted({event.setting for event in events if event.setting not in VOLATILITY})
+    if unknown:
+        lines.append(
+            "Not characterised on this hardware: " + ", ".join(unknown)
+            + " — behaviour across suspend or cold boot is a placeholder, not a measurement."
+        )
+    return lines
 
 
 def _steps_list(sweep: dict) -> list:
@@ -481,6 +506,13 @@ def render_markdown(sweep: dict | CampaignRecord) -> str:
             lines.append(f"| {_md_text(label)} | {_md_text(_evidence_text(value))} |")
         lines.append("")
 
+    if campaign:
+        lines.append("## Volatility and re-applies")
+        lines.append("")
+        for line in _volatility_lines(campaign.get("reapply_history")):
+            lines.append(f"- {_md_text(line)}")
+        lines.append("")
+
     lines.append("## Score")
     lines.append("")
     lines.append(_score_sentence(score_key))
@@ -579,6 +611,12 @@ def render_html(sweep: dict | CampaignRecord) -> str:
             body.append(f"<tr><td>{esc(label)}</td><td>{esc(_evidence_text(value))}</td></tr>")
         body.append("</tbody>")
         body.append("</table>")
+
+        body.append("<h2>Volatility and re-applies</h2>")
+        body.append("<ul>")
+        for line in _volatility_lines(campaign.get("reapply_history")):
+            body.append(f"<li>{esc(line)}</li>")
+        body.append("</ul>")
 
     body.append("<h2>Score</h2>")
     body.append(f"<p>{esc(_score_sentence(score_key))}</p>")

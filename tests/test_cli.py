@@ -419,6 +419,34 @@ def test_campaign_show_reads_saved_evidence_without_daemon(tmp_path, capsys):
         assert fact in captured.out
 
 
+def test_campaign_show_prints_volatility_lines_from_reapply_history(tmp_path, capsys):
+    record, path = _saved_cli_campaign(tmp_path)
+    data = record.to_dict()
+    data["analysis"]["reapply_history"] = [{
+        "setting": "voltage_offset_mv", "value": -20,
+        "at": 1758600000.0, "reason": "wake from D3cold",
+    }]
+    (tmp_path / "campaign.json").write_text(json.dumps(data))
+    path = str(tmp_path / "campaign.json")
+
+    code = cli.main(["campaign", "show", path])
+
+    captured = capsys.readouterr()
+    assert code == cli.EXIT_OK
+    assert "volatility: Re-applied voltage_offset_mv (wake from D3cold)" in captured.out
+    assert "does not survive D3cold" in captured.out
+
+
+def test_campaign_show_says_volatility_unavailable_when_history_absent(tmp_path, capsys):
+    _, path = _saved_cli_campaign(tmp_path)
+
+    code = cli.main(["campaign", "show", path])
+
+    captured = capsys.readouterr()
+    assert code == cli.EXIT_OK
+    assert "volatility: Re-apply history is unavailable" in captured.out
+
+
 def test_campaign_show_json_is_canonical_record_without_daemon(tmp_path, capsys):
     record, path = _saved_cli_campaign(tmp_path)
 

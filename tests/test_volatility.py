@@ -119,10 +119,16 @@ def test_parse_empty_list_is_empty():
 
 @pytest.mark.parametrize(
     "raw",
-    [None, {}, "not a list", 5, 1.5, ({"setting": "a", "value": 1, "at": 1.0, "reason": "r"},)],
+    [None, {}, "not a list", 5, 1.5],
 )
 def test_parse_non_list_input_is_empty(raw):
     assert parse_reapply_events(raw) == []
+
+
+def test_parse_frozen_record_tuple_parses_like_its_json_twin():
+    entry = {"setting": "voltage_offset_mv", "value": -20, "at": 1.0, "reason": "wake from D3cold"}
+    assert parse_reapply_events((entry,)) == parse_reapply_events([entry])
+    assert len(parse_reapply_events((entry,))) == 1
 
 
 def test_parse_skips_non_dict_entries():

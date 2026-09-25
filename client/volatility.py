@@ -24,6 +24,7 @@ words, why a setting it set earlier may no longer be in place.
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Sequence
 
@@ -182,15 +183,17 @@ def parse_reapply_events(raw: object) -> list[ReapplyEvent]:
     """Rebuild a list of :class:`ReapplyEvent` from raw persisted data.
 
     The input is untrusted JSON-shaped data, so every malformed entry is
-    skipped rather than raising: a non-list input yields an empty list, and
-    entries that are not objects, are missing a required field, carry a
+    skipped rather than raising: a non-sequence input yields an empty list,
+    and entries that are not objects, are missing a required field, carry a
     non-numeric timestamp, or have an empty setting or reason are dropped.
+    A frozen campaign record (tuples of Mappings, per client.campaign) parses
+    exactly like its JSON twin.
     """
-    if not isinstance(raw, list):
+    if not isinstance(raw, (list, tuple)):
         return []
     events: list[ReapplyEvent] = []
     for entry in raw:
-        if not isinstance(entry, dict):
+        if not isinstance(entry, Mapping):
             continue
         setting = entry.get("setting")
         at = entry.get("at")

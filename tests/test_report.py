@@ -258,16 +258,36 @@ def test_campaign_html_escapes_malicious_model_strings():
 
 def test_campaign_report_marks_reapplied_volatile_setting():
     campaign = _campaign_record(reapply_history=[{
-        "setting": "voltage_offset_mv", "reapplied": True,
+        "setting": "voltage_offset_mv", "value": -20,
+        "at": 1758600000.0, "reason": "wake from D3cold",
     }])
 
     markdown = render_markdown(campaign)
     html_out = render_html(campaign)
 
-    assert "voltage_offset_mv" in markdown
-    assert "reapplied" in markdown.lower()
-    assert "voltage_offset_mv" in html_out
-    assert "reapplied" in html_out.lower()
+    assert "Re-applied voltage_offset_mv (wake from D3cold)" in markdown
+    assert "does not survive D3cold" in markdown
+    assert "Re-applied voltage_offset_mv (wake from D3cold)" in html_out
+    assert "does not survive D3cold" in html_out
+
+
+def test_campaign_report_labels_uncharacterised_reapplied_setting():
+    campaign = _campaign_record(reapply_history=[{
+        "setting": "some_new_knob", "value": 1,
+        "at": 1758600000.0, "reason": "wake from D3cold",
+    }])
+
+    markdown = render_markdown(campaign)
+
+    assert "Not characterised on this hardware: some_new_knob" in markdown
+
+
+def test_campaign_report_distinguishes_absent_from_empty_reapply_history():
+    absent = render_markdown(_campaign_record())
+    empty = render_markdown(_campaign_record(reapply_history=[]))
+
+    assert "unavailable" in absent
+    assert "no re-applies" in empty
 
 
 def test_best_offset_is_the_highest_stable_score():
