@@ -40,7 +40,7 @@
 - Consumes: legacy `WorkloadRule` values.
 - Produces: `RuleSelector(kind, endpoint, model, application_id)`, `TypedWorkloadRule(id, selector, profile, enabled, priority)`, `ControllerConfig(schema_version, rules, idle_profile, override)`, `load_controller_config`, `save_controller_config`, `migrate_controller_config`.
 
-- [ ] **Step 1: Write round-trip, legacy migration, and future-version tests**
+- [x] **Step 1: Write round-trip, legacy migration, and future-version tests**
 
 ```python
 def test_rule_selector_requires_fields_for_its_kind():
@@ -63,7 +63,7 @@ def test_future_config_fails_closed_and_preserves_file(tmp_path):
     assert path.read_bytes() == before
 ```
 
-- [ ] **Step 2: Implement schema version 1 and atomic saves**
+- [x] **Step 2: Implement schema version 1 and atomic saves**
 
 ```python
 CONTROLLER_CONFIG_VERSION = 1
@@ -79,7 +79,7 @@ class RuleSelector:
 
 Validate selector-specific required fields, unique rule IDs, known profiles at activation time, and unknown future versions. Atomic save uses a sibling temporary file, flush/fsync, then `os.replace`.
 
-- [ ] **Step 3: Run and commit**
+- [x] **Step 3: Run and commit**
 
 ```bash
 .venv/bin/python -m pytest -q tests/test_controller_config.py tests/test_profiles_evidence.py
@@ -97,7 +97,7 @@ git commit -m "feat: persist typed workload rules"
 - Consumes: `ControllerConfig`, `WorkloadIdentity`, foreground/process evidence, clock, `ProfileApplier` protocol.
 - Produces: `ModeState`, `TransitionEvidence`, `ApplyReceipt`, `ControllerSnapshot`, `ModeController.observe(evidence)`, `.select_mode(mode, profile)`, `.release_override()`.
 
-- [ ] **Step 1: Write transition-table tests**
+- [x] **Step 1: Write transition-table tests**
 
 ```python
 @pytest.mark.parametrize("inference,gaming,expected", [
@@ -127,7 +127,7 @@ def test_override_wins_until_released(controller):
     assert controller.snapshot.mode == "inference-active"
 ```
 
-- [ ] **Step 2: Implement pure state reduction**
+- [x] **Step 2: Implement pure state reduction**
 
 ```python
 MODES = {"idle", "inference-loading", "inference-active", "gaming-active", "conflict", "degraded"}
@@ -149,11 +149,11 @@ def decide_mode(evidence: WorkloadEvidence) -> str:
 
 Apply hysteresis only between automatic non-conflict states. Store the deciding evidence and deadline. `conflict` and `degraded` never invoke `ProfileApplier`; successful applies update confirmed profile only after read-back.
 
-- [ ] **Step 3: Add disconnected/timeouts tests**
+- [x] **Step 3: Add disconnected/timeouts tests**
 
 Test timeout, rejected RPC, mismatched read-back, and recovery. Each preserves the old confirmed profile and records a degraded receipt with a non-empty reason.
 
-- [ ] **Step 4: Run and commit**
+- [x] **Step 4: Run and commit**
 
 ```bash
 .venv/bin/python -m pytest -q tests/test_mode_controller.py
@@ -173,7 +173,7 @@ git commit -m "feat: add deterministic AI and gaming mode controller"
 - Consumes: `ForegroundDetector`, process table, workload scanner, `AsyncIpcClient`.
 - Produces: `ApplicationProvider` protocol, `HyprlandProvider`, `ProcessProvider`, `ControllerRuntime.start()`, `.poll_once()`, `.stop()`.
 
-- [ ] **Step 1: Write provider fallback and apply-receipt tests**
+- [x] **Step 1: Write provider fallback and apply-receipt tests**
 
 ```python
 def test_unsupported_desktop_falls_back_to_process_provider(runtime):
@@ -189,11 +189,11 @@ async def test_profile_apply_records_daemon_readback(runtime, fake_daemon):
     assert snapshot.last_receipt.confirmed_profile == "AI"
 ```
 
-- [ ] **Step 2: Implement provider selection and bounded polling**
+- [x] **Step 2: Implement provider selection and bounded polling**
 
 The Hyprland provider wraps current `ForegroundDetector`; the process provider uses application identity rules without window metadata. Each poll obtains read-only evidence, feeds the state machine, and invokes a normal `METHOD_APPLY_PROFILE` only when the desired profile differs from the last confirmed one.
 
-- [ ] **Step 3: Run and commit**
+- [x] **Step 3: Run and commit**
 
 ```bash
 .venv/bin/python -m pytest -q tests/test_controller_runtime.py tests/test_appdetect.py tests/test_mode_controller.py tests/test_ipc_client.py
@@ -213,7 +213,7 @@ git commit -m "feat: run workload modes from portable evidence providers"
 - Consumes: watchdog/reset notifications, `AutoRevertWatcher`, last confirmed profile.
 - Produces: `RevertReceipt(event_ids, requested_profile, confirmed_profile, attempted_at, confirmed, reason)` persisted with controller state.
 
-- [ ] **Step 1: Write duplicate-event and failed-readback tests**
+- [x] **Step 1: Write duplicate-event and failed-readback tests**
 
 ```python
 def test_same_reset_event_applies_stock_once(runtime):
@@ -230,11 +230,11 @@ def test_revert_readback_failure_is_visible(runtime):
     assert receipt.reason
 ```
 
-- [ ] **Step 2: Persist event identity and receipt**
+- [x] **Step 2: Persist event identity and receipt**
 
 Deduplicate by stable event ID when supplied, otherwise by the existing event-window decision token. Persist the receipt before another poll can schedule a second apply. Keep the existing cooldown/rate limit.
 
-- [ ] **Step 3: Run and commit**
+- [x] **Step 3: Run and commit**
 
 ```bash
 .venv/bin/python -m pytest -q tests/test_autorevert.py tests/test_controller_runtime.py
@@ -255,7 +255,7 @@ git commit -m "feat: record exactly-once auto-revert outcomes"
 - Consumes: `ControllerRuntime`, `TrayController` signals, MainWindow status.
 - Produces: tray mode/profile actions, Return to Stock, show/hide, quit, and live truthful tooltip.
 
-- [ ] **Step 1: Write lifecycle/action tests**
+- [x] **Step 1: Write lifecycle/action tests**
 
 ```python
 def test_app_constructs_one_tray_and_one_controller(qtbot, app_harness):
@@ -271,11 +271,11 @@ def test_return_to_stock_routes_through_controller(tray, controller):
     assert controller.requests == [("idle", "Stock")]
 ```
 
-- [ ] **Step 2: Extend and wire `TrayController`**
+- [x] **Step 2: Extend and wire `TrayController`**
 
 Add `mode_selected`, `return_to_stock`, and current-mode status. Construct tray/controller in `client.app.main`, attach them to the Qt application lifecycle, and stop both on explicit Quit. A window close hides to tray when the tray is available.
 
-- [ ] **Step 3: Run and commit**
+- [x] **Step 3: Run and commit**
 
 ```bash
 QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/test_tray.py tests/test_full_app.py tests/test_gui_shell.py tests/test_controller_runtime.py
@@ -297,7 +297,7 @@ git commit -m "feat: wire RadeonTune modes into the tray lifecycle"
 - Consumes: `ControllerRuntime`, XDG runtime/config paths.
 - Produces: console entry point `radeontune-controller`, user unit, and `ControllerLease.acquire(path)` single-owner lock.
 
-- [ ] **Step 1: Write single-owner and graceful-handoff tests**
+- [x] **Step 1: Write single-owner and graceful-handoff tests**
 
 ```python
 def test_second_controller_cannot_acquire_live_lease(tmp_path):
@@ -313,15 +313,15 @@ def test_stale_pid_file_is_reclaimed_without_profile_apply(tmp_path):
     assert lease.acquired
 ```
 
-- [ ] **Step 2: Implement signal-safe service lifecycle**
+- [x] **Step 2: Implement signal-safe service lifecycle**
 
 The entry point acquires the lease, starts the runtime, handles TERM/INT, stops polling, closes IPC, and releases the lease. The user unit starts only this unprivileged controller and never `tunerd`.
 
-- [ ] **Step 3: Update installer behavior**
+- [x] **Step 3: Update installer behavior**
 
 Install the unit disabled by default. If enabled on upgrade, stop it before replacing files, reload the user manager, then restart it after validation. Uninstall stops/disables before deletion.
 
-- [ ] **Step 4: Run focused and full suites**
+- [x] **Step 4: Run focused and full suites**
 
 ```bash
 QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/test_controller_service.py tests/test_controller_runtime.py tests/test_mode_controller.py tests/test_tray.py tests/test_autorevert.py tests/test_packaging_uninstall.py
@@ -329,3 +329,24 @@ QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q
 git add client/controller_service.py pyproject.toml packaging/radeontune-controller.service packaging/install-user.sh tests/test_controller_service.py tests/test_packaging_uninstall.py
 git commit -m "feat: add optional background workload controller"
 ```
+
+## Ledger closure — 2026-09-26 (agent: halo/Hermes)
+
+All six tasks are implemented and landed on `feat/infertune-1.0-release-candidate`
+(main is an ancestor of the branch): Task 1 `136ea81` (typed rules + versioned
+controller config, 11 tests), Task 2 `136ea81`/`bdcd614` (pure state machine, 14
+tests), Task 3 `aa4e691` (portable providers + runtime), Task 4 `5fcad18`
+(exactly-once `RevertReceipt` + `note_event()` dedup), Task 5 (tray mode API,
+`_wire_mode_controller()` in `main()`, `app_harness` with both plan tests in
+`tests/test_full_app.py`, plus lifecycle fixes `d73743b`/`c06f0d3`/`8573ea9`),
+Task 6 `85f7743`+`ec4a6fc` (`client/controller_service.py`,
+`packaging/radeontune-controller.service` installed disabled-by-default with
+enablement preserved across upgrades, `ControllerLease` single-owner flock).
+
+Evidence (fresh, this closure): canonical offscreen full suite at HEAD `94eaade`
+— `TMPDIR=/tmp QT_QPA_PLATFORM=offscreen PYTHONPATH=.venv/lib/python3.14/site-packages
+python3.14 -m pytest -q -p no:cacheprovider tests/` → **1796 passed, 1 skipped,
+exit 0** (156.9 s). Note: under the Hermes session TMPDIR override one
+package-sandbox test fails on its own `/tmp`-root guard (environment artifact,
+not code); `TMPDIR=/tmp` is the canonical run. RadeonTune remains uninstalled;
+`r9700-tunerd.service` untouched and still owns the R9700.
