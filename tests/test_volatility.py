@@ -22,6 +22,7 @@ from client.volatility import (
     volatile_settings,
 )
 from daemon.state import MAX_REAPPLY_HISTORY, STATE_FILENAME, DaemonState
+from shared.schema import UnsupportedSchemaVersion
 from shared.protocol import FanState, GpuState, RuntimePmState
 
 NOW = 10_000.0
@@ -302,6 +303,51 @@ def test_daemon_history_is_capped_keeping_the_newest(tmp_path):
 def test_daemon_missing_state_file_starts_clean(tmp_path):
     state = DaemonState(str(tmp_path / "state"))
     assert state.reapply_history() == []
+
+
+def test_daemon_migrates_legacy_state_and_preserves_original(tmp_path):
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    path = state_dir / STATE_FILENAME
+    original = b'{"applied": {}, "pm_hold": {"0000:03:00.0": "auto"}}\n'
+    path.write_bytes(original)
+
+    state = DaemonState(str(state_dir))
+
+    assert state.pm_hold_recorded("0000:03:00.0") == "auto"
+    assert json.loads(path.read_text())["schema_version"] == 1
+    assert (state_dir / "state.json.last-good").read_bytes() == original
+
+
+def test_daemon_refuses_future_state_without_rewriting(tmp_path):
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    path = state_dir / STATE_FILENAME
+    original = b'{"schema_version": 9, "applied": {}}\n'
+    path.write_bytes(original)
+
+    with pytest.raises(UnsupportedSchemaVersion, match="9"):
+        DaemonState(str(state_dir))
+
+    assert path.read_bytes() == original
+
+
+def test_daemon_refuses_to_start_if_state_migration_cannot_write(tmp_path, monkeypatch):
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    path = state_dir / STATE_FILENAME
+    original = b'{"applied": {}}\n'
+    path.write_bytes(original)
+
+    def deny_replace(source, destination):
+        raise OSError("state migration blocked")
+
+    monkeypatch.setattr("shared.schema.os.replace", deny_replace)
+
+    with pytest.raises(OSError, match="state migration blocked"):
+        DaemonState(str(state_dir))
+
+    assert path.read_bytes() == original
 
 
 def test_daemon_corrupt_state_file_is_tolerated(tmp_path):

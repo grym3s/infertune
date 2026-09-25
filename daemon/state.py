@@ -21,9 +21,11 @@ import tempfile
 
 from shared.profiles import ProfileStore
 from shared.protocol import AutoSwitchRule, GpuState, Limits
+from shared.schema import SchemaRegistry, load_versioned_json, write_versioned_json
 
 #: Name of the daemon state file inside --state-dir.
 STATE_FILENAME = "state.json"
+DAEMON_STATE_SCHEMA = SchemaRegistry(1, {0: lambda payload: payload})
 
 #: Filename prefix for the per-GPU-identity cached-Limits files
 #: (docs/SAFETY.md S2 / W3b): "<state_dir>/limits-<sanitized identity>.json".
@@ -127,9 +129,8 @@ class DaemonState:
         if not os.path.exists(self._path):
             return
         try:
-            with open(self._path, "r", encoding="utf-8") as f:
-                raw = json.load(f)
-        except (OSError, json.JSONDecodeError):
+            raw = load_versioned_json(self._path, DAEMON_STATE_SCHEMA)
+        except json.JSONDecodeError:
             # A corrupt state file must never crash the daemon; start clean.
             return
         applied = raw.get("applied", {})
@@ -163,7 +164,7 @@ class DaemonState:
             "handover": self._handover,
             "reapply_history": list(self._reapply_history),
         }
-        _atomic_write_json(self._path, data)
+        write_versioned_json(self._path, data, DAEMON_STATE_SCHEMA.current_version)
 
     # -- last-applied GpuState (crash recovery, docs/SAFETY.md S4) -------
 

@@ -22,12 +22,11 @@ Two rules of the road:
 
 from __future__ import annotations
 
-import json
-import os
-import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
+
+from shared.schema import SchemaRegistry, UnsupportedSchemaVersion, load_versioned_json, write_versioned_json
 
 #: The only schema version this build understands.
 CONTROLLER_CONFIG_VERSION = 1
@@ -204,15 +203,25 @@ def _parse_config(raw: Mapping[str, Any]) -> ControllerConfig:
     )
 
 
+def _migrate_legacy_config(raw: dict[str, object]) -> dict[str, object]:
+    if "schema_version" in raw:
+        raise UnsupportedConfigVersion(f"unsupported controller schema {raw['schema_version']}")
+    return _parse_config({**raw, "schema_version": CONTROLLER_CONFIG_VERSION}).to_dict()
+
+
+CONTROLLER_CONFIG_SCHEMA = SchemaRegistry(CONTROLLER_CONFIG_VERSION, {0: _migrate_legacy_config})
+
+
 def load_controller_config(path: str | Path) -> ControllerConfig:
     """Load a controller config, failing closed on an unknown version.
 
-    The file is read, never written: a future version raises
-    ``UnsupportedConfigVersion`` and leaves the file byte-for-byte intact.
+    A legacy file is migrated atomically after saving a last-good copy.
+    Future versions raise ``UnsupportedConfigVersion`` without a write.
     """
-    raw = json.loads(Path(path).read_text())
-    if not isinstance(raw, Mapping):
-        raise ValueError("controller config must be a JSON object")
+    try:
+        raw = load_versioned_json(path, CONTROLLER_CONFIG_SCHEMA)
+    except UnsupportedSchemaVersion as exc:
+        raise UnsupportedConfigVersion(str(exc)) from exc
     return _parse_config(raw)
 
 
@@ -224,37 +233,10 @@ def migrate_controller_config(path: str | Path) -> ControllerConfig:
     is returned unchanged. A future version fails closed and is not
     rewritten.
     """
-    raw = json.loads(Path(path).read_text())
-    if not isinstance(raw, Mapping):
-        raise ValueError("controller config must be a JSON object")
-    if "schema_version" not in raw:
-        version = CONTROLLER_CONFIG_VERSION
-    else:
-        version = raw["schema_version"]
-    _check_version(version)
-    config = _parse_config(raw)
-    if "schema_version" in raw and raw["schema_version"] == CONTROLLER_CONFIG_VERSION:
-        return config
-    # Legacy: rewrite to the current version.
-    save_controller_config(config, path)
-    return config
+    return load_controller_config(path)
 
 
 def save_controller_config(config: ControllerConfig, path: str | Path) -> None:
     """Atomically persist a controller config."""
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(config.to_dict(), indent=2, sort_keys=True)
-    fd, tmp_path = tempfile.mkstemp(dir=path.parent, prefix=".controller-", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
-    except BaseException:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
+    _check_version(config.schema_version)
+    write_versioned_json(path, config.to_dict(), CONTROLLER_CONFIG_VERSION)

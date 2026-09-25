@@ -137,6 +137,10 @@ def test_legacy_workload_rule_migrates_without_guessing_identity(tmp_path):
     assert config.rules[0].selector.kind == "workload-class"
     assert config.rules[0].selector.application_id is None
     assert config.rules[0].profile == "Game"
+    assert json.loads(path.read_text())["schema_version"] == 1
+    assert json.loads((tmp_path / "controller.json.last-good").read_text()) == {
+        "rules": [{"workload": "gaming", "profile": "Game", "enabled": True}]
+    }
 
 
 def test_migrate_controller_config_is_idempotent_on_v1(tmp_path):
@@ -167,6 +171,7 @@ def test_future_config_fails_closed_and_preserves_file(tmp_path):
     with pytest.raises(UnsupportedConfigVersion):
         load_controller_config(path)
     assert path.read_bytes() == before
+    assert not (tmp_path / "controller.json.last-good").exists()
 
 
 def test_unknown_version_zero_is_not_a_valid_config(tmp_path):
