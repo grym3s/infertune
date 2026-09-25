@@ -41,7 +41,7 @@ Citations: `daemon/watchdog.py:357-394`, `daemon/watchdog.py:406-450`, `daemon/w
 - **owned-by:** [daemon control plane](daemon-control-plane.md).
 - **joins:** [hardware driver boundary](hardware-driver-boundary.md), daemon state, IPC status, and headroom UI.
 - **looks-like-but-is-not:** a PM hold is RadeonTune's protective state, not
-  external `r9700-tunerd` ownership; model discovery scans procfs only and
+  the predecessor `r9700-tunerd`'s ownership; model discovery scans procfs only and
   does not inspect GPU sysfs.
 
 ## If you change this
@@ -52,7 +52,7 @@ Citations: `daemon/watchdog.py:357-394`, `daemon/watchdog.py:406-450`, `daemon/w
   `daemon/ipc_server.py`, their transport through
   `client/ipc_client.py`, and watchdog-event consumers in
   `client/ui/main_window.py`, `client/binner.py`, and related UI widgets.
-- **Does not hit:** fan curve policy ownership, external daemon control, or
+- **Does not hit:** fan curve policy ownership, predecessor daemon control, or
   proof that a fake-sysfs/mock result occurred on the physical R9700.
 
 ## Surfaces
@@ -62,7 +62,7 @@ Citations: `daemon/watchdog.py:357-394`, `daemon/watchdog.py:406-450`, `daemon/w
 | watchdog | reads PM-safe status; writes protective holds via driver |
 | Linux procfs parser | reads DRM fdinfo accounting |
 | headroom client | reads/render daemon eviction status only |
-| external `r9700-tunerd` | none; separate owner guarded at startup |
+| predecessor `r9700-tunerd` | none; separate owner guarded at startup |
 
 ## See
 

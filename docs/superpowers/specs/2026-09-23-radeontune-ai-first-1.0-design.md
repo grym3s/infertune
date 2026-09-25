@@ -2,12 +2,13 @@
 
 **Date:** 2026-09-23
 **Release scope:** Linux production 1.0; Windows beta
-**Canonical repository:** `/home/grymes/Projects/AI Projects/radeontune`
+**Canonical repository:** this `radeontune/` checkout in the InferTune workspace
 **Status:** approved by owner on 2026-09-23
 
 ## Intent
 
-RadeonTune will be the AMD GPU control application for a machine that serves
+RadeonTune is the broader successor app for the owner's InferTune product.
+It will be the AMD GPU control application for a machine that serves
 AI inference for long periods and also plays games. It must measure the
 workload's real output, choose and hold evidence-backed settings, explain
 runtime-power and memory risk, and return the card to a safe known state.
@@ -34,9 +35,9 @@ captured.
 6. RadeonTune remains uninstalled during development. A fresh installation
    occurs only after the clean-checkout automated, packaging, and live Linux
    acceptance gates pass.
-7. `r9700-tunerd` is a separate external daemon. RadeonTune must refuse
-   competing ownership, and final live acceptance requires an explicit
-   maintenance window in which the external owner is stopped safely.
+7. The earlier InferTune `r9700-tunerd` is currently a separate installed
+   hardware owner. RadeonTune must refuse competing ownership, and final live
+   acceptance requires an explicit maintenance window and safe handover.
 
 ## Architecture
 

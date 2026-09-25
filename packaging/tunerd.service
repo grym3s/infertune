@@ -5,8 +5,8 @@ After=multi-user.target
 
 [Service]
 Type=simple
-ExecStart=/opt/radeontune/venv/bin/python -m daemon.tunerd
-WorkingDirectory=/opt/radeontune
+ExecStart=/opt/radeontune/current/venv/bin/python -m daemon.tunerd
+WorkingDirectory=/opt/radeontune/current
 Restart=on-failure
 RestartSec=2
 

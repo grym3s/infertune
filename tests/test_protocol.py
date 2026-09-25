@@ -195,6 +195,30 @@ def test_daemon_info_round_trip():
         proto.DaemonInfo(name="x", version="1", platform="macos", mock=False, pid=1, socket="s", driver="d")
 
 
+def test_hello_result_accepts_additive_1x_capabilities():
+    result = proto.HelloResult.from_dict({
+        "name": "tunerd", "version": "1.4.0", "protocol": "1.1",
+        "capabilities": {"runtime_evidence": 1, "future_feature": 2},
+    })
+    assert result.protocol_major == 1
+    assert result.supports("runtime_evidence")
+    assert result.supports("future_feature", min_version=2)
+    assert not result.supports("future_feature", min_version=3)
+    assert result.to_dict()["capabilities"]["future_feature"] == 2
+
+
+def test_hello_result_defaults_for_legacy_daemon():
+    result = proto.HelloResult.from_dict({"name": "tunerd", "version": "0.1.0"})
+    assert result.protocol == proto.PROTOCOL_VERSION
+    assert result.capabilities == {}
+    assert not result.supports("runtime_evidence")
+
+
+def test_hello_result_rejects_malformed_capability_version():
+    with pytest.raises((TypeError, ValueError)):
+        proto.HelloResult.from_dict({"name": "tunerd", "version": "1.0", "capabilities": {"runtime_evidence": True}})
+
+
 def test_gpu_info_round_trip():
     supports = proto.GpuSupports(power_cap=True, voltage_offset=True, clock_offset=True, fan_control=True, runtime_pm=True)
     gpu = proto.GpuInfo(
@@ -205,6 +229,16 @@ def test_gpu_info_round_trip():
     assert d["supports"] == supports.to_dict()
     back = proto.GpuInfo.from_dict(d)
     assert back == gpu
+
+
+def test_gpu_info_optional_operation_capabilities():
+    supports = proto.GpuSupports(True, False, False, False, False)
+    gpu = proto.GpuInfo("gpu0", "AMD", "1002", "1234", None, None, "adlx", None, supports,
+                        capabilities={"fan": {"supported": False, "reason": "ADLX fan API unavailable"}})
+    assert proto.GpuInfo.from_dict(gpu.to_dict()) == gpu
+    legacy = gpu.to_dict()
+    legacy.pop("capabilities")
+    assert proto.GpuInfo.from_dict(legacy).capabilities == {}
 
 
 def test_limits_round_trip_with_optional_clock_offset():

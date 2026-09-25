@@ -31,6 +31,8 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "packaging" / "uninstall-linux.sh"
+USER_SCRIPT = REPO_ROOT / "packaging" / "install-user.sh"
+CONTROLLER_UNIT = REPO_ROOT / "packaging" / "radeontune-controller.service"
 
 DESKTOP_NAME = "io.github.radeontune.RadeonTune.desktop"
 ICON_NAME = "io.github.radeontune.RadeonTune.svg"
@@ -191,6 +193,74 @@ def _snapshot(path: Path) -> list[str]:
 
 def _calls(tree: SimpleNamespace) -> str:
     return tree.log.read_text()
+
+
+def test_controller_user_unit_is_unprivileged_and_does_not_start_tunerd():
+    unit = CONTROLLER_UNIT.read_text()
+    assert "ExecStart=@RADEONTUNE_PREFIX@/venv/bin/radeontune-controller" in unit
+    assert "NoNewPrivileges=yes" in unit
+    assert "ExecStart=@RADEONTUNE_PREFIX@/venv/bin/radeontune-controller --mock" not in unit
+    assert "tunerd --mock" not in unit
+    assert "TimeoutStopSec=15s" in unit
+    assert "WantedBy=default.target" in unit
+
+
+@pytest.mark.parametrize("enabled,active", [(False, False), (True, False), (False, True), (True, True)])
+def test_user_installer_preserves_controller_enablement_and_activity(tmp_path, enabled, active):
+    data = tmp_path / "data"
+    config = tmp_path / "config"
+    user_units = config / "systemd" / "user"
+    user_units.mkdir(parents=True)
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    log = tmp_path / "user-calls.log"
+    log.write_text("")
+    _write_stub(fake_bin, "systemctl", (
+        'printf "%s\\n" "$*" >> "$FAKE_LOG"\n'
+        'if [[ "$*" == "--user is-enabled --quiet radeontune-controller.service" ]]; then [[ "$FAKE_ENABLED" == 1 ]]; exit $?; fi\n'
+        'if [[ "$*" == "--user is-active --quiet radeontune-controller.service" ]]; then [[ "$FAKE_ACTIVE" == 1 ]]; exit $?; fi\n'
+        'exit 0\n'
+    ))
+    _write_stub(fake_bin, "python-stub", (
+        'if [[ "$1" == "-m" && "$2" == "venv" ]]; then\n'
+        '  mkdir -p "$3/bin"\n'
+        '  printf "#!/bin/sh\\nexit 0\\n" > "$3/bin/pip"\n'
+        '  printf "#!/bin/sh\\nexit 0\\n" > "$3/bin/radeontune-controller"\n'
+        '  chmod +x "$3/bin/pip" "$3/bin/radeontune-controller"\n'
+        'fi\n'
+    ))
+    env = os.environ | {
+        "HOME": str(tmp_path), "XDG_DATA_HOME": str(data),
+        "XDG_CONFIG_HOME": str(config), "PATH": f"{fake_bin}:/usr/bin:/bin",
+        "PYTHON_BIN": str(fake_bin / "python-stub"), "FAKE_LOG": str(log),
+        "FAKE_ENABLED": "1" if enabled else "0", "FAKE_ACTIVE": "1" if active else "0",
+    }
+    result = subprocess.run(["bash", str(USER_SCRIPT)], env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert (user_units / "radeontune-controller.service").exists()
+    assert "--user start radeontune-controller.service" not in log.read_text()
+    assert "--user enable radeontune-controller.service" not in log.read_text()
+
+    log.write_text("")
+    result = subprocess.run(["bash", str(USER_SCRIPT)], env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    calls = log.read_text().splitlines()
+    assert ("--user stop radeontune-controller.service" in calls) is active
+    assert "--user daemon-reload" in calls
+    assert ("--user start radeontune-controller.service" in calls) is active
+    assert "--user enable radeontune-controller.service" not in calls
+    assert "--user disable radeontune-controller.service" not in calls
+    if active:
+        assert calls.index("--user stop radeontune-controller.service") < calls.index("--user daemon-reload") < calls.index("--user start radeontune-controller.service")
+    assert (user_units / "radeontune-controller.service").exists()
+
+    log.write_text("")
+    result = subprocess.run(["bash", str(USER_SCRIPT), "--uninstall"], env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    calls = log.read_text().splitlines()
+    assert "--user stop radeontune-controller.service" in calls
+    assert "--user disable radeontune-controller.service" in calls
+    assert not (user_units / "radeontune-controller.service").exists()
 
 
 # --------------------------------------------------------------------------

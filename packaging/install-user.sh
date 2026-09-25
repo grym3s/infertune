@@ -48,17 +48,47 @@ SYSTEMD_USER_DIR="$CONFIG_HOME/systemd/user"
 ICON_NAME="io.github.radeontune.RadeonTune"
 DESKTOP_NAME="io.github.radeontune.RadeonTune.desktop"
 SERVICE_NAME="tunerd.service"
+CONTROLLER_SERVICE_NAME="radeontune-controller.service"
+
+# Preserve enablement and activity independently. An enabled but stopped unit
+# stays stopped; a manually started disabled unit is restarted after upgrade.
+# Stop a running controller before replacing its Python tree or unit.
+CONTROLLER_WAS_ENABLED=0
+CONTROLLER_WAS_ACTIVE=0
+if [[ "$MODE" == "install" && -f "$SYSTEMD_USER_DIR/$CONTROLLER_SERVICE_NAME" ]]; then
+    if ! command -v systemctl >/dev/null 2>&1; then
+        echo "cannot upgrade an installed controller unit without systemctl" >&2
+        exit 1
+    fi
+    if systemctl --user is-enabled --quiet "$CONTROLLER_SERVICE_NAME"; then
+        CONTROLLER_WAS_ENABLED=1
+    fi
+    if systemctl --user is-active --quiet "$CONTROLLER_SERVICE_NAME"; then
+        CONTROLLER_WAS_ACTIVE=1
+        systemctl --user stop "$CONTROLLER_SERVICE_NAME"
+    fi
+fi
 
 if [[ "$MODE" == "uninstall" ]]; then
     echo "==> removing RadeonTune user install"
+    for unit in "$CONTROLLER_SERVICE_NAME" "$SERVICE_NAME"; do
+        if [[ -f "$SYSTEMD_USER_DIR/$unit" ]]; then
+            if ! command -v systemctl >/dev/null 2>&1; then
+                echo "cannot remove an installed user unit without systemctl: $unit" >&2
+                exit 1
+            fi
+            systemctl --user stop "$unit"
+            systemctl --user disable "$unit"
+        fi
+    done
     rm -rf -- "${PREFIX:?}"
     rm -f -- "${DESKTOP_DIR:?}/${DESKTOP_NAME:?}"
     rm -f -- "${ICON_DIR:?}/${ICON_NAME:?}.svg"
     rm -f -- "${SYSTEMD_USER_DIR:?}/${SERVICE_NAME:?}"
+    rm -f -- "${SYSTEMD_USER_DIR:?}/${CONTROLLER_SERVICE_NAME:?}"
+    command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload >/dev/null 2>&1 || true
     command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1 || true
-    echo "==> done. (if the tunerd user service was ever enabled, run:"
-    echo "      systemctl --user disable --now tunerd"
-    echo "    first, then re-run this uninstall)"
+    echo "==> done."
     exit 0
 fi
 
@@ -93,7 +123,24 @@ mkdir -p "$SYSTEMD_USER_DIR"
 SERVICE_SRC="$REPO_ROOT/packaging/tunerd-user.service"
 sed "s#%h/.local/share/radeontune#$PREFIX#g" "$SERVICE_SRC" > "$SYSTEMD_USER_DIR/$SERVICE_NAME"
 chmod 0644 "$SYSTEMD_USER_DIR/$SERVICE_NAME"
-command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload >/dev/null 2>&1 || true
+CONTROLLER_SERVICE_SRC="$REPO_ROOT/packaging/radeontune-controller.service"
+sed "s#@RADEONTUNE_PREFIX@#$PREFIX#g" "$CONTROLLER_SERVICE_SRC" > "$SYSTEMD_USER_DIR/$CONTROLLER_SERVICE_NAME"
+chmod 0644 "$SYSTEMD_USER_DIR/$CONTROLLER_SERVICE_NAME"
+if [[ ! -x "$PREFIX/venv/bin/radeontune-controller" ]]; then
+    echo "controller entry point missing from installed venv" >&2
+    exit 1
+fi
+if command -v systemctl >/dev/null 2>&1; then
+    if [[ "$CONTROLLER_WAS_ACTIVE" -eq 1 ]]; then
+        systemctl --user daemon-reload
+        systemctl --user start "$CONTROLLER_SERVICE_NAME"
+    else
+        systemctl --user daemon-reload >/dev/null 2>&1 || true
+    fi
+fi
+if [[ "$CONTROLLER_WAS_ENABLED" -eq 1 ]]; then
+    echo "    background controller enablement preserved (enabled)"
+fi
 
 # -- desktop file + icon ------------------------------------------------------
 # Same shipped .desktop file as install-linux.sh (packaging/
@@ -117,5 +164,8 @@ echo "    Launch with: $PREFIX/venv/bin/python $PREFIX/run.py --mock"
 echo "    (or from the applications menu)"
 echo "    To run tunerd --mock as a user-session service instead:"
 echo "      systemctl --user enable --now tunerd"
+echo "    The optional background controller requires the privileged system tunerd service."
+echo "    To opt in after that service is installed and ready:"
+echo "      systemctl --user enable --now radeontune-controller.service"
 echo "    To remove everything this script installed:"
 echo "      $SCRIPT_DIR/install-user.sh --uninstall"

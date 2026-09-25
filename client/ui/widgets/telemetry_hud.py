@@ -88,6 +88,7 @@ from PySide6.QtWidgets import (
 )
 
 from client.ui import tokens
+from client.ui.accessibility import name_control, set_status_text, set_tab_chain
 from client.ui.primitives import Verification, human_age, parse_stamp
 from client.ui.widgets.strip_chart_math import build_interp_grid, build_raw_gapped, ema_update
 from shared.protocol import (
@@ -311,6 +312,8 @@ def _set_pill(label: QLabel, text: str, state: str, tooltip: str = "") -> None:
     that carries the longer explanation when there is one."""
     label.setText(text)
     label.setToolTip(tooltip)
+    label.setAccessibleName(text)
+    label.setAccessibleDescription(f"{text}. {tooltip}" if tooltip else text)
     label.setProperty("state", state)
     _repolish(label)
 
@@ -387,6 +390,8 @@ class MetricValue(QWidget):
         self.bar: QProgressBar | None = None
 
         self._value_label = QLabel(UNKNOWN_TEXT)
+        self.setAccessibleName(title)
+        self.setAccessibleDescription(f"{title}: {UNKNOWN_TEXT}")
         self._value_label.setProperty("numeric", "true")
 
         if primary:
@@ -424,6 +429,9 @@ class MetricValue(QWidget):
     def set_value(self, value: float | None) -> None:
         if value is None:
             self._value_label.setText(UNKNOWN_TEXT)
+            if not self.primary:
+                self._value_label.setMinimumWidth(self._value_label.sizeHint().width())
+            self.setAccessibleDescription(f"{self.accessibleName()}: {UNKNOWN_TEXT}")
             if self.bar is not None:
                 self.bar.setValue(0)
             return
@@ -431,6 +439,11 @@ class MetricValue(QWidget):
             self._value_label.setText(f"{value:.1f} {self.unit}")
         else:
             self._value_label.setText(f"{value:.0f} {self.unit}")
+            # A sample can land just before a resize or screenshot. Reserve
+            # the new text width now so Qt's deferred layout cannot show a
+            # truncated value/unit for one frame.
+            self._value_label.setMinimumWidth(self._value_label.sizeHint().width())
+        self.setAccessibleDescription(f"{self.accessibleName()}: {self._value_label.text()}")
         if self.bar is not None:
             span = self._max - self._min
             frac = 0.0 if span <= 0 else (value - self._min) / span
@@ -834,6 +847,22 @@ class TelemetryHud(QWidget):
         body.addLayout(bottom_row, 0)
 
         self.scroll_area.setWidget(self.content)
+        name_control(self.scroll_area, "Dashboard content", "Scroll through GPU telemetry, runtime PM, and the daemon journal")
+        name_control(self.window_combo, "Live trace time window", "Choose how many recent seconds of telemetry the charts show")
+        name_control(self.window_combo.view(), "Live trace window choices", "Choose the chart time window in seconds")
+        name_control(self.raw_checkbox, "Show raw telemetry trace", "Show raw samples instead of smoothed traces")
+        name_control(self.journal_toggle, "Toggle daemon journal", "Show or hide daemon event log lines")
+        name_control(self.journal_view, "Daemon journal", "Read daemon events in chronological order")
+        self._trace_header_label.setAccessibleName("Live trace status")
+        for key, plot in self.plots.items():
+            title = _GAUGE_SPECS[key][0]
+            name_control(plot, f"{title} trace", f"Visual telemetry history for {title}; current value appears in the metric card")
+            plot.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            plot.viewport().setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        set_tab_chain(
+            self.scroll_area, self.window_combo, self.raw_checkbox,
+            self.journal_toggle, self.journal_view,
+        )
 
         self._render_power_pill()
         self._update_trace_header()
@@ -936,6 +965,8 @@ class TelemetryHud(QWidget):
             value_label = QLabel(initial)
             value_label.setProperty("numeric", "true")
             value_label.setWordWrap(True)
+            value_label.setAccessibleName(label)
+            value_label.setAccessibleDescription(initial)
             value_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             if key == "readback":
                 # The verification line is the one row whose whole job is to
@@ -950,6 +981,7 @@ class TelemetryHud(QWidget):
         self._wake_history_label = QLabel("")
         self._wake_history_label.setObjectName("WakeHistory")
         self._wake_history_label.setWordWrap(True)
+        self._wake_history_label.setAccessibleName("Earlier GPU wake events")
         layout.addWidget(self._wake_history_label)
         return panel
 
@@ -1021,8 +1053,8 @@ class TelemetryHud(QWidget):
             gauge.set_value(None)
             if key in self._gauge_ema:
                 self._gauge_ema[key] = None
-        self._pm_rows["telemetry"].setText(NO_SAMPLES_YET)
-        self._pm_rows["daemon_state"].setText(UNKNOWN_TEXT)
+        set_status_text(self._pm_rows["telemetry"], NO_SAMPLES_YET)
+        set_status_text(self._pm_rows["daemon_state"], UNKNOWN_TEXT)
         self._wake_lines.clear()
         self._render_wake_history()
         self._render_power_pill()
@@ -1323,7 +1355,7 @@ class TelemetryHud(QWidget):
         offset = state.voltage_offset_mv
         self.gauges["power_cap_w"].set_value(cap)
         self.gauges["voltage_offset_mv"].set_value(offset)
-        self._pm_rows["daemon_state"].setText(self._tuned_text())
+        set_status_text(self._pm_rows["daemon_state"], self._tuned_text())
         # The read-back now carries a verification state and a time, so a
         # stale reading cannot pass for a current one (spec sec 4).
         self._render_readback()
@@ -1355,6 +1387,9 @@ class TelemetryHud(QWidget):
         if scrollbar is not None:
             scrollbar.setValue(scrollbar.maximum())
         self.journal_toggle.setText(self._journal_label_text())
+        self.journal_toggle.setAccessibleDescription(
+            f"Show or hide daemon journal; {self._journal_label_text()}"
+        )
 
     # -- rendering helpers -------------------------------------------------
 
@@ -1382,7 +1417,7 @@ class TelemetryHud(QWidget):
         # from the ~30 fps render loop, and a repolish every frame would be
         # work for nothing.
         if label.text() != verification.text or label.property("state") != verification.state.value:
-            label.setText(verification.text)
+            set_status_text(label, verification.text)
             label.setProperty("state", verification.state.value)
             _repolish(label)
 
@@ -1410,7 +1445,7 @@ class TelemetryHud(QWidget):
                 "Refresh button, then forwarded here. The daemon did not report it."
             )
         if label.text() != text:
-            label.setText(text)
+            set_status_text(label, text)
         if label.toolTip() != tooltip:
             label.setToolTip(tooltip)
 
@@ -1466,7 +1501,7 @@ class TelemetryHud(QWidget):
             text += f", a reading the daemon is holding ({sample.stale_s:.0f} s old)"
         if sample.read_deferred_reason:
             text += f"\nwhy: {sample.read_deferred_reason}"
-        self._pm_rows["telemetry"].setText(text)
+        set_status_text(self._pm_rows["telemetry"], text)
 
     def _tuned_text(self) -> str:
         """The daemon's tuned values, as its own state response carries
@@ -1498,14 +1533,14 @@ class TelemetryHud(QWidget):
         return "woke from runtime suspend (no re-apply result reported)"
 
     def _render_wake_history(self) -> None:
-        self._pm_rows["latest_wake"].setText(
+        set_status_text(self._pm_rows["latest_wake"],
             self._wake_lines[0] if self._wake_lines else NO_WAKE_REPORTED
         )
         if len(self._wake_lines) > 1:
             older = "\n".join(f"  {line}" for line in list(self._wake_lines)[1:])
-            self._wake_history_label.setText(f"older wakes:\n{older}")
+            set_status_text(self._wake_history_label, f"older wakes:\n{older}")
         else:
-            self._wake_history_label.setText("")
+            set_status_text(self._wake_history_label, "")
 
     def _subscribed_hz(self) -> float | None:
         """The notification rate the bridge has asked the daemon for, read
@@ -1537,7 +1572,7 @@ class TelemetryHud(QWidget):
         in its own words, and those are repeated here verbatim rather than
         re-worded by this page."""
         if self._last_sample_stale_s is None:
-            self._trace_header_label.setText(
+            set_status_text(self._trace_header_label,
                 "no samples yet; this view never reads the sensors itself"
             )
             return
@@ -1551,9 +1586,9 @@ class TelemetryHud(QWidget):
             )
             if self._last_deferred_reason:
                 held += f"\n{self._last_deferred_reason}"
-            self._trace_header_label.setText(held)
+            set_status_text(self._trace_header_label, held)
             return
-        self._trace_header_label.setText(
+        set_status_text(self._trace_header_label,
             f"notifying {interval}, last real sensor read {age:.0f} s ago"
         )
 

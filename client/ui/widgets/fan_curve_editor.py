@@ -84,6 +84,7 @@ from ...ipc_client import IpcBridge
 from .. import tokens
 from ..errors import describe_failure
 from ..primitives import Card, HeroValue, KeyRow, Verification, acknowledgement_line, repolish
+from ..accessibility import name_control, set_status_text, set_tab_chain
 
 log = logging.getLogger("client.ui.fan_curve_editor")
 
@@ -243,6 +244,7 @@ class FanCurveEditor(QWidget):
 
     def __init__(self, bridge: IpcBridge, gpu_id: str, parent: QWidget | None = None):
         super().__init__(parent)
+        self.setObjectName("FanCurveEditor")
         self.bridge = bridge
         self.gpu_id = gpu_id
 
@@ -275,6 +277,15 @@ class FanCurveEditor(QWidget):
         #: alone cannot answer that question, which is what the mode row is
         #: read for.
         self._fan_control: str | None = None
+        # A target switch invalidates both the displayed draft and in-flight
+        # callbacks from the previous GPU.
+        self._request_generation = 0
+        self._target_loading = False
+        # Initial draft editing remains available; a GPU switch explicitly
+        # waits for both read-backs before it can apply to the new target.
+        self._target_state_loaded = True
+        self._target_limits_loaded = True
+        self._fan_limit_error: str | None = None
 
         self._build_ui()
         self._rebuild_nodes()
@@ -442,16 +453,58 @@ class FanCurveEditor(QWidget):
         self.ack_label.setObjectName("VerificationLine")
         self.ack_label.setWordWrap(True)
         self.ack_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.ack_label.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         layout.addWidget(self.ack_label)
 
         self.setFocusPolicy(Qt.StrongFocus)
+        name_control(self, "Fan curve editor", "Edit requested fan curve points for the selected GPU")
+        name_control(self.plot_widget, "Fan curve graph", "Shows the requested temperature and PWM control points")
+        self.plot_widget.viewport().setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        for widget, name, description in (
+            (self.mode_combo, "Fan mode", "Choose firmware, manual PWM, or curve control"),
+            (self.policy_combo, "Fan policy", "Load a named policy as an unapplied fan request"),
+            (self.manual_slider, "Manual fan PWM", "Set requested manual fan output percentage"),
+            (self.apply_button, "Apply fan settings", "Apply requested fan settings through the daemon"),
+            (self.revert_button, "Revert fan edits", "Restore the last daemon-confirmed fan settings"),
+            (self.reset_button, "Return fan to firmware control", "Ask the daemon to release fan control to firmware"),
+        ):
+            name_control(widget, name, description)
+        name_control(self.mode_combo.view(), "Fan mode choices", "Choose firmware, manual, or curve control")
+        name_control(self.policy_combo.view(), "Fan policy choices", "Choose a named policy to load as a request")
+        self.verify_label.setAccessibleName("Fan verification status")
+        self.status_label.setAccessibleName("Fan curve validity")
+        self.ack_label.setAccessibleName("Fan apply receipt")
+        for label in (self.verify_label, self.status_label, self.ack_label):
+            set_status_text(label, label.text())
+        self._update_action_descriptions()
+        set_tab_chain(
+            self, self.mode_combo, self.policy_combo, self.manual_slider,
+            self.apply_button, self.revert_button, self.reset_button, self.ack_label,
+        )
+
+    def _update_action_descriptions(self) -> None:
+        target = f"GPU {self.gpu_id}"
+        point = "Use Home or End to select a curve point"
+        if self._selected_index is not None and self._selected_index < len(self._points):
+            temp, pwm = self._points[self._selected_index]
+            point = f"point {self._selected_index + 1}: {temp:g} °C, {pwm:g}% PWM"
+        self.setAccessibleDescription(
+            f"Edit requested fan curve points for {target}; {point}. "
+            "Page Up or Down selects a point; arrows adjust it; Escape reverts edits"
+        )
+        self.manual_slider.setAccessibleDescription(f"Set requested manual PWM for {target}; mode {self.mode}")
+        action = "Wake and apply" if self._asleep else "Apply"
+        self.apply_button.setAccessibleDescription(f"{action} {self.mode} fan settings to {target} through the daemon")
+        self.revert_button.setAccessibleDescription(f"Restore last daemon-confirmed fan settings for {target}")
+        self.reset_button.setAccessibleDescription(f"Return fan on {target} to firmware control")
 
     # -- verification state (spec sec 4) ------------------------------------
 
     def set_verification(self, verification: Verification) -> None:
         """Render the curve's own sec 4 state."""
         self.verification = verification
-        self.verify_label.setText(verification.text)
+        set_status_text(self.verify_label, verification.text)
+        self.verify_label.setAccessibleDescription(verification.text)
         self.verify_label.setProperty("state", verification.state.value)
         repolish(self.verify_label)
 
@@ -517,9 +570,13 @@ class FanCurveEditor(QWidget):
         if self._asleep:
             self.apply_button.setText(APPLY_WAKE_TEXT)
             self.apply_button.setToolTip(APPLY_WAKE_TOOLTIP)
+            self.apply_button.setAccessibleDescription(
+                f"Wake GPU {self.gpu_id} and apply {self.mode} fan settings through the daemon"
+            )
             return
         self.apply_button.setText("Apply")
         self.apply_button.setToolTip("")
+        self._update_action_descriptions()
 
     # -- model <-> daemon ----------------------------------------------
 
@@ -527,8 +584,20 @@ class FanCurveEditor(QWidget):
         """Pull `get_limits`/`get_state` from the daemon and re-seed the
         editor. Safe to call at any time; errors surface via the status
         label rather than raising (offline/disconnected GUI state)."""
-        self.bridge.call(METHOD_GET_LIMITS, {"gpu": self.gpu_id}, self._on_limits_loaded, self._on_load_error)
-        self.bridge.call(METHOD_GET_STATE, {"gpu": self.gpu_id}, self._on_state_loaded, self._on_load_error)
+        self._request_generation += 1
+        generation = self._request_generation
+        gpu_id = self.gpu_id
+        current = lambda: generation == self._request_generation and gpu_id == self.gpu_id
+        self.bridge.call(
+            METHOD_GET_LIMITS, {"gpu": gpu_id},
+            lambda limits: self._on_limits_loaded(limits) if current() else None,
+            lambda message: self._on_load_error(message) if current() else None,
+        )
+        self.bridge.call(
+            METHOD_GET_STATE, {"gpu": gpu_id},
+            lambda state: self._on_state_loaded(state) if current() else None,
+            lambda message: self._on_load_error(message) if current() else None,
+        )
 
     def set_gpu(self, gpu_id: str) -> None:
         """Switch this editor over to a different GPU (docs body: "ensure
@@ -537,6 +606,48 @@ class FanCurveEditor(QWidget):
         if gpu_id == self.gpu_id:
             return
         self.gpu_id = gpu_id
+        self._target_loading = True
+        self._target_state_loaded = False
+        self._target_limits_loaded = False
+        self._fan_limit_error = None
+        self._last_state = None
+        self._asleep = False
+        self._fan_control = None
+        self._fan_pwm_max = PWM_AXIS_MAX_PCT
+        self.mode = "curve"
+        self.manual_pwm = 50
+        self._points = []
+        self._selected_index = None
+        self._baseline_mode = self.mode
+        self._baseline_pwm = self.manual_pwm
+        self._baseline_points = [list(point) for point in self._points]
+        self.mode_combo.blockSignals(True)
+        self.mode_combo.setCurrentText(self.mode)
+        self.mode_combo.blockSignals(False)
+        self.policy_combo.blockSignals(True)
+        self.policy_combo.setCurrentIndex(0)
+        self.policy_combo.blockSignals(False)
+        self.manual_slider.blockSignals(True)
+        self.manual_slider.setValue(self.manual_pwm)
+        self.manual_slider.blockSignals(False)
+        self.manual_value_label.setText("--")
+        for control in (self.mode_combo, self.policy_combo, self.manual_slider,
+                        self.apply_button, self.revert_button, self.reset_button):
+            control.setEnabled(False)
+        set_status_text(self.ack_label, "")
+        self.ack_label.setToolTip("")
+        self.set_verification(Verification.unverified())
+        for hero in (self.pwm_hero, self.rpm_hero, self.junction_hero):
+            hero.set_value(None)
+            hero.set_verification(Verification.unverified())
+        self._current_marker.setData([], [])
+        self._rebuild_nodes()
+        self._update_validity()
+        self.mode_row.set_text("loading")
+        self.curve_row.set_text("loading")
+        set_status_text(self.status_label, f"Loading fan state for GPU {gpu_id}")
+        self._sync_apply_button()
+        self._update_action_descriptions()
         self.refresh()
 
     def on_state_changed(self, state: GpuState) -> None:
@@ -548,25 +659,45 @@ class FanCurveEditor(QWidget):
         self._absorb_state(state)
 
     def _on_limits_loaded(self, limits: dict) -> None:
+        if limits.get("gpu", self.gpu_id) != self.gpu_id:
+            return
         fan_range = limits.get("fan_pwm_pct") or {}
         # Only the ceiling follows the driver. The floor does NOT: a
         # driver-reported manual-pwm minimum must never become a curve floor,
         # because a 0 in a curve is a deliberate stop this hardware honours
         # (see CURVE_PWM_MIN_PCT). Taking that minimum as the floor is exactly
         # how a dragged or set 0 used to be silently raised.
-        self._fan_pwm_max = float(fan_range.get("max", PWM_AXIS_MAX_PCT))
+        max_pwm = fan_range.get("max")
+        if max_pwm is None:
+            self._target_limits_loaded = False
+            self._fan_limit_error = f"Fan PWM limit unavailable for GPU {self.gpu_id}"
+        else:
+            self._fan_pwm_max = min(float(max_pwm), PWM_AXIS_MAX_PCT)
+            self._target_limits_loaded = True
+            self._fan_limit_error = None
+        self._sync_target_readiness()
+
+    def _sync_target_readiness(self) -> None:
+        self._target_loading = not (self._target_state_loaded and self._target_limits_loaded)
+        for control in (self.mode_combo, self.policy_combo, self.revert_button, self.reset_button):
+            control.setEnabled(not self._target_loading)
+        self.manual_slider.setEnabled(not self._target_loading and self.mode == "manual")
+        self._update_validity()
 
     def _on_state_loaded(self, state: dict) -> None:
         self._absorb_state(state)
 
     def _on_load_error(self, message: str) -> None:
-        self.status_label.setText(f"could not load fan state: {message}")
+        set_status_text(self.status_label, f"could not load fan state: {message}")
 
     def _absorb_state(self, state_dict: dict) -> None:
         """Adopt a daemon-confirmed GpuState as the new baseline and
         working model (docs/ARCHITECTURE.md: no widget stores a value the
         daemon did not confirm)."""
         state = GpuState.from_dict(state_dict) if not isinstance(state_dict, GpuState) else state_dict
+        if state.gpu != self.gpu_id:
+            return
+        self._target_state_loaded = True
         fan = state.fan
         self.mode = fan.mode
         if fan.mode == "manual" and fan.pwm_pct is not None:
@@ -586,11 +717,10 @@ class FanCurveEditor(QWidget):
         self.manual_slider.blockSignals(True)
         self.manual_slider.setValue(self.manual_pwm)
         self.manual_slider.blockSignals(False)
-        self.manual_slider.setEnabled(self.mode == "manual")
         self.manual_value_label.setText(f"{self.manual_pwm}%")
 
         self._rebuild_nodes()
-        self._update_validity()
+        self._sync_target_readiness()
         # The mode and point count are read from the daemon's own read-back,
         # so the curve carries the same verification treatment as a slider:
         # fresh with its time, stale with its age, asleep for a suspended
@@ -694,7 +824,7 @@ class FanCurveEditor(QWidget):
         (handled by `on_state_changed`) re-seeds the actual mode/curve."""
         if event.get("gpu") != self.gpu_id:
             return
-        self.status_label.setText(f"watchdog: {event.get('event')} \u2014 {event.get('detail', '')}")
+        set_status_text(self.status_label, f"watchdog: {event.get('event')} \u2014 {event.get('detail', '')}")
 
     # -- node model --------------------------------------------------------
 
@@ -714,6 +844,7 @@ class FanCurveEditor(QWidget):
             self.plot_widget.addItem(node)
             self._nodes.append(node)
         self._selected_index = None
+        self._update_action_descriptions()
         self._redraw()
 
     def _make_move_handler(self, node: _NodeMarker):
@@ -730,16 +861,19 @@ class FanCurveEditor(QWidget):
             node.setPos(temp, pwm)  # no-op if already equal; avoids recursion
         self._points[node.index] = [temp, pwm]
         self._selected_index = node.index
+        self._update_action_descriptions()
         self._redraw()
         self._update_validity()
 
     def _select_node(self, index: int) -> None:
         self._selected_index = index
+        self.setFocus()
+        self._update_action_descriptions()
         self._redraw()
 
     def _remove_node(self, index: int) -> None:
         if len(self._points) <= safety.FAN_CURVE_MIN_POINTS:
-            self.status_label.setText(f"a curve needs at least {safety.FAN_CURVE_MIN_POINTS} points")
+            set_status_text(self.status_label, f"a curve needs at least {safety.FAN_CURVE_MIN_POINTS} points")
             return
         del self._points[index]
         self._rebuild_nodes()
@@ -766,6 +900,29 @@ class FanCurveEditor(QWidget):
     # -- keyboard nudge ----------------------------------------------------
 
     def keyPressEvent(self, event) -> None:  # noqa: N802 - Qt override
+        ordered = sorted(range(len(self._points)), key=lambda index: self._points[index][0])
+        if event.key() == Qt.Key_Home:
+            self._select_node(ordered[0])
+            event.accept()
+            return
+        if event.key() == Qt.Key_End:
+            self._select_node(ordered[-1])
+            event.accept()
+            return
+        if event.key() in (Qt.Key_PageUp, Qt.Key_PageDown):
+            current = ordered.index(self._selected_index) if self._selected_index in ordered else 0
+            direction = -1 if event.key() == Qt.Key_PageUp else 1
+            self._select_node(ordered[max(0, min(len(ordered) - 1, current + direction))])
+            event.accept()
+            return
+        if event.key() == Qt.Key_Escape:
+            self.revert()
+            event.accept()
+            return
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter) and self.apply_button.isEnabled():
+            self.apply()
+            event.accept()
+            return
         if self._selected_index is None or self._selected_index >= len(self._points):
             super().keyPressEvent(event)
             return
@@ -790,6 +947,7 @@ class FanCurveEditor(QWidget):
         pwm = safety.clamp(pwm, CURVE_PWM_MIN_PCT, self._fan_pwm_max)
         self._points[self._selected_index] = [temp, pwm]
         self._nodes[self._selected_index].setPos(temp, pwm)
+        self._update_action_descriptions()
         self._redraw()
         self._update_validity()
         event.accept()
@@ -797,16 +955,32 @@ class FanCurveEditor(QWidget):
     # -- validity + drawing -------------------------------------------------
 
     def _update_validity(self) -> None:
+        error: str | None = None
         try:
             safety.validate_fan_curve(self.points)
-            self.is_valid = True
-            self.status_label.setText("Curve valid")
         except JsonRpcError as exc:
-            self.is_valid = False
-            self.status_label.setText(f"Invalid curve: {exc.message}")
+            error = exc.message
+        if error is None and any(pwm > self._fan_pwm_max for _temp, pwm in self.points):
+            error = f"PWM exceeds GPU maximum {self._fan_pwm_max:g}%"
+        self.is_valid = error is None
+        if self._target_loading:
+            if self._fan_limit_error:
+                status = self._fan_limit_error
+            elif self._target_state_loaded:
+                status = f"Loading fan limits for GPU {self.gpu_id}"
+            else:
+                status = f"Loading fan state for GPU {self.gpu_id}"
+        elif self.mode == "manual" and self.manual_pwm > self._fan_pwm_max:
+            status = f"Invalid manual PWM: exceeds GPU maximum {self._fan_pwm_max:g}%"
+        elif error is not None:
+            status = f"Invalid curve: {error}"
+        else:
+            status = "Curve valid"
+        set_status_text(self.status_label, status)
         self._redraw()
         needs_curve = self.mode == "curve"
-        self.apply_button.setEnabled(not needs_curve or self.is_valid)
+        manual_valid = self.mode != "manual" or self.manual_pwm <= self._fan_pwm_max
+        self.apply_button.setEnabled(not self._target_loading and manual_valid and (not needs_curve or self.is_valid))
         # The tick labels track the control points, so the X axis names the
         # temps that actually exist on the curve (spec sec 6).
         self._apply_axis_ticks()
@@ -832,6 +1006,7 @@ class FanCurveEditor(QWidget):
 
     def _on_mode_changed(self, mode: str) -> None:
         self.mode = mode
+        self._update_action_descriptions()
         self.manual_slider.setEnabled(mode == "manual")
         self._update_validity()
 
@@ -865,6 +1040,7 @@ class FanCurveEditor(QWidget):
         # driver-reported or temperature-based minimum.
         self.manual_pwm = int(safety.clamp(value, CURVE_PWM_MIN_PCT, PWM_AXIS_MAX_PCT))
         self.manual_value_label.setText(f"{self.manual_pwm}%")
+        self._update_validity()
 
     # -- Apply / Revert / Reset ---------------------------------------------
 
@@ -882,8 +1058,10 @@ class FanCurveEditor(QWidget):
         return {"gpu": self.gpu_id, "wake": True, **params}
 
     def apply(self) -> None:
-        if self.mode == "curve" and not self.is_valid:
+        if (self._target_loading or (self.mode == "curve" and not self.is_valid)
+                or (self.mode == "manual" and self.manual_pwm > self._fan_pwm_max)):
             return
+        generation = self._request_generation
         self.apply_button.setEnabled(False)
         # The request is out and nothing has come back: the sec 4 pending
         # state, so the curve is not shown as current until it is read back.
@@ -892,24 +1070,26 @@ class FanCurveEditor(QWidget):
             self.bridge.call(
                 METHOD_SET_FAN_CURVE,
                 self._mutation_params(points=self.points),
-                self._on_curve_set,
-                self._on_apply_error,
+                lambda state: self._on_curve_set(state) if generation == self._request_generation else None,
+                lambda message: self._on_apply_error(message) if generation == self._request_generation else None,
             )
         else:
-            self._apply_fan_mode()
+            self._apply_fan_mode(generation)
 
     def _on_curve_set(self, _state: dict) -> None:
-        self._apply_fan_mode()
+        self._apply_fan_mode(self._request_generation)
 
-    def _apply_fan_mode(self) -> None:
+    def _apply_fan_mode(self, generation: int | None = None) -> None:
+        if generation is None:
+            generation = self._request_generation
         params: dict = {"mode": self.mode}
         if self.mode == "manual":
             params["pwm_pct"] = self.manual_pwm
         self.bridge.call(
             METHOD_SET_FAN_MODE,
             self._mutation_params(**params),
-            self._on_apply_result,
-            self._on_apply_error,
+            lambda state: self._on_apply_result(state) if generation == self._request_generation else None,
+            lambda message: self._on_apply_error(message) if generation == self._request_generation else None,
         )
 
     def _acknowledgement(self, state: GpuState) -> str:
@@ -939,7 +1119,7 @@ class FanCurveEditor(QWidget):
         state = self._last_state
         if state is None:
             return
-        self.ack_label.setText(self._acknowledgement(state))
+        set_status_text(self.ack_label, self._acknowledgement(state))
         self.ack_label.setProperty("state", self.verification.state.value)
         repolish(self.ack_label)
 
@@ -952,7 +1132,7 @@ class FanCurveEditor(QWidget):
         failure = describe_failure(message)
         self.set_verification(Verification.failed(failure.copy))
         self.verify_label.setToolTip(failure.detail)
-        self.ack_label.setText(f"Apply failed: {failure.copy}")
+        set_status_text(self.ack_label, f"Apply failed: {failure.copy}")
         self.ack_label.setToolTip(failure.detail)
         self.ack_label.setProperty("state", self.verification.state.value)
         repolish(self.ack_label)
@@ -961,9 +1141,11 @@ class FanCurveEditor(QWidget):
         # validity, which would hide the failure the user just hit; the
         # failure (e.g. the daemon's refusal to commit a pwm 0 point) is the
         # more useful line, so it goes back on top.
-        self.status_label.setText(f"apply failed: {failure.copy}")
+        set_status_text(self.status_label, f"apply failed: {failure.copy}")
 
     def revert(self) -> None:
+        if self._target_loading:
+            return
         self.mode = self._baseline_mode
         self.manual_pwm = self._baseline_pwm
         self._points = [list(p) for p in self._baseline_points]
@@ -979,9 +1161,12 @@ class FanCurveEditor(QWidget):
         self._update_validity()
 
     def reset_to_firmware(self) -> None:
+        if self._target_loading:
+            return
+        generation = self._request_generation
         self.bridge.call(
             METHOD_RESET_DEFAULTS,
             self._mutation_params(),
-            self._on_apply_result,
-            self._on_apply_error,
+            lambda state: self._on_apply_result(state) if generation == self._request_generation else None,
+            lambda message: self._on_apply_error(message) if generation == self._request_generation else None,
         )

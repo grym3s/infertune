@@ -143,7 +143,8 @@ reason; `--json` emits the canonical evidence serializer output.
 
 ## Uninstall
 
-A system install (the one done with `sudo ./packaging/install-linux.sh`) is
+A system install (from a validated release stage using
+`sudo ./packaging/install-linux.sh --release-stage DIR --version VERSION`) is
 removed with the matching uninstaller, which needs root:
 
 ```sh

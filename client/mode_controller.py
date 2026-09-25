@@ -18,6 +18,7 @@ Invariants:
 from __future__ import annotations
 
 import math
+from abc import abstractmethod
 from dataclasses import dataclass, field
 from time import monotonic, time as wall_time
 from typing import Any, Mapping, Protocol
@@ -37,9 +38,11 @@ MODES = {
 class ProfileApplier(Protocol):
     """Applies a profile and reports the read-back result."""
 
+    @abstractmethod
     def profile_for_mode(self, mode: str) -> str | None:  # pragma: no cover
         ...
 
+    @abstractmethod
     def apply(self, profile: str) -> "ApplyReceipt":  # pragma: no cover
         ...
 

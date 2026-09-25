@@ -31,6 +31,8 @@ from client.models import ModelServerScanner
 from client.workload_identity import WorkloadIdentity, build_workload_identity
 from shared.profiles import BUILTIN_PROFILE_NAMES
 from shared.protocol import (
+    ERROR_UNSUPPORTED,
+    ERROR_INCOMPATIBLE_PROTOCOL,
     JsonRpcError,
     METHOD_APPLY_PROFILE,
     METHOD_DAEMON_STATUS,
@@ -194,6 +196,19 @@ async def _resolve_gpu(client: AsyncIpcClient, args: argparse.Namespace) -> str:
     return args.gpu or await _first_gpu_id(client)
 
 
+async def _require_gpu_operation(client: AsyncIpcClient, gpu: str, operation: str) -> None:
+    """Honor an operation-specific daemon capability when one is advertised."""
+    for item in await client.request(METHOD_LIST_GPUS):
+        if item.get("id") != gpu:
+            continue
+        detail = (item.get("capabilities") or {}).get(operation)
+        if isinstance(detail, dict) and detail.get("supported") is False:
+            reason = detail.get("reason")
+            suffix = f" ({reason})" if reason else ""
+            raise JsonRpcError(ERROR_UNSUPPORTED, f"{operation}: unsupported by connected daemon{suffix}")
+        return
+
+
 def _print_state(state: dict, as_json: bool) -> None:
     if as_json:
         print(_fmt(state))
@@ -236,6 +251,9 @@ async def _cmd_status(client: AsyncIpcClient, args: argparse.Namespace) -> int:
     if args.json:
         print(_fmt(status))
     else:
+        info = client.last_daemon_info
+        if info is not None and info.platform == "windows":
+            print("platform:    Windows beta")
         print(f"driver:      {status['driver']}")
         print(f"uptime_s:    {status['uptime_s']:.1f}")
         print(f"connections: {status['connections']}")
@@ -246,16 +264,30 @@ async def _cmd_status(client: AsyncIpcClient, args: argparse.Namespace) -> int:
 
 async def _cmd_gpus(client: AsyncIpcClient, args: argparse.Namespace) -> int:
     gpus = await client.request(METHOD_LIST_GPUS)
+    binding = None
+    if not gpus:
+        status = await client.request(METHOD_DAEMON_STATUS)
+        binding = status.get("driver_capability") if isinstance(status, dict) else None
     if args.json:
         print(_fmt(gpus))
     else:
         for gpu in gpus:
             print(f"{gpu['id']}  {gpu['name']}  driver={gpu['driver']} vram_mb={gpu['vram_mb']}")
+            for operation, detail in sorted((gpu.get("capabilities") or {}).items()):
+                if detail.get("supported") is False:
+                    reason = detail.get("reason")
+                    suffix = f" ({reason})" if reason else ""
+                    print(f"  {operation}: unsupported by connected daemon{suffix}")
+    if isinstance(binding, dict) and binding.get("supported") is False:
+        reason = binding.get("reason")
+        suffix = f" ({reason})" if reason else ""
+        print(f"driver: unsupported by connected daemon{suffix}", file=sys.stderr if args.json else sys.stdout)
     return EXIT_OK
 
 
 async def _cmd_telemetry(client: AsyncIpcClient, args: argparse.Namespace) -> int:
     gpu = await _resolve_gpu(client, args)
+    await _require_gpu_operation(client, gpu, "telemetry")
 
     def _print_sample(sample: dict) -> None:
         if args.json:
@@ -299,6 +331,8 @@ async def _cmd_telemetry(client: AsyncIpcClient, args: argparse.Namespace) -> in
 
 async def _cmd_set(client: AsyncIpcClient, args: argparse.Namespace) -> int:
     gpu = await _resolve_gpu(client, args)
+    operation = {"power-cap": "power", "voltage-offset": "voltage", "clock-offset": "clock", "fan-mode": "fan"}[args.set_target]
+    await _require_gpu_operation(client, gpu, operation)
     # docs/PROTOCOL.md 1005: offer the wake the daemon needs, unless the
     # operator asked for the refusal with --no-wake.
     wake = not args.no_wake
@@ -335,6 +369,7 @@ def _parse_curve(text: str) -> list[list[float]]:
 async def _cmd_fan(client: AsyncIpcClient, args: argparse.Namespace) -> int:
     gpu = await _resolve_gpu(client, args)
     if args.fan_action == "curve-set":
+        await _require_gpu_operation(client, gpu, "fan")
         points = _parse_curve(args.points)
         wake = not args.no_wake
         was_asleep = await _was_asleep(client, gpu) if wake else False
@@ -519,6 +554,10 @@ def _headroom_for_gpu(status: dict, gpu: str):
 
 
 async def _cmd_workload(client: AsyncIpcClient, args: argparse.Namespace) -> int:
+    supports = getattr(client, "supports", None)
+    if args.workload_action == "headroom" and callable(supports) and not supports("eviction_guard"):
+        print("headroom: unsupported by connected daemon", file=sys.stderr)
+        return EXIT_ERROR
     status = await _daemon_status(client)
     if args.workload_action in {"discover", "inspect"}:
         identities = _workload_identities(status)
@@ -651,7 +690,13 @@ async def _run(args: argparse.Namespace) -> int:
     endpoint = args.socket or resolve_endpoint(args.mock)
     try:
         client = await _connect(args)
-    except (OSError, ConnectionClosed, asyncio.TimeoutError, JsonRpcError):
+    except JsonRpcError as exc:
+        if exc.code == ERROR_INCOMPATIBLE_PROTOCOL:
+            print(f"error: [{exc.name}] {exc.message}", file=sys.stderr)
+        else:
+            print(_launch_hint(endpoint, args.mock), file=sys.stderr)
+        return EXIT_CANNOT_CONNECT
+    except (OSError, ConnectionClosed, asyncio.TimeoutError):
         print(_launch_hint(endpoint, args.mock), file=sys.stderr)
         return EXIT_CANNOT_CONNECT
 

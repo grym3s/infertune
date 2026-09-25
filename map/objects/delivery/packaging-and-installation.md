@@ -3,8 +3,8 @@ type: object
 cluster: delivery
 universe: live
 status: verified
-verified_at: 2026-09-23
-branch: feat/pm-safe-vram-and-model-discovery
+verified_at: 2026-09-26
+branch: main
 entity: packaging
 ---
 
@@ -23,23 +23,26 @@ proof before it supports a release claim.
 
 - `pyproject.toml` defines the package and three console entry points.
   Citations: `pyproject.toml:5-10`, `pyproject.toml:26-32`.
-- System Linux install copies source to `/opt/radeontune`, creates the group,
-  installs/enables `tunerd.service`, and installs desktop assets.  If a live
-  legacy `r9700-tunerd.service` owns a held exact GPU, an explicit
-  `--handover-legacy` transaction preserves that hold, starts the replacement
-  only after the sibling is down, and requires guard readiness; rollback stops
-  the replacement before restoring the legacy owner. Citations:
-  `packaging/install-linux.sh:359-404`, `packaging/install-linux.sh:411-489`,
-  `packaging/install-linux.sh:491-519`; rollback is
-  `packaging/install-linux.sh:235-273`.
-- The system unit runs the privileged daemon from `/opt/radeontune`; the user
-  unit is deliberately mock-only. Citations: `packaging/tunerd.service:6-24`,
-  `packaging/tunerd-user.service:12-20`.
+- A normal system install requires `--release-stage` and `--version`. The
+  verifier checks the build manifest before activation. The coordinator stages
+  immutable versioned releases and switches `current` with rollback and health
+  checks. `--source-dev` is the explicit mutable developer path. Citations:
+  `packaging/install-linux.sh`, `packaging/release/coordinator.py`,
+  `tools/verify_release.py`.
+- The Linux system unit runs the privileged daemon from the active release;
+  an optional user controller service owns mode policy under a lease. The user
+  daemon unit is mock-only. Citations: `packaging/tunerd.service`,
+  `packaging/radeontune-controller.service`, `packaging/tunerd-user.service`.
+- A handover from live `r9700-tunerd.service` remains an explicit transaction:
+  stop old writer, activate replacement, prove readiness and guard, then
+  retain rollback evidence. Citation: `packaging/install-linux.sh`.
 - System uninstall has root, dry-run, keep-data, idempotence, and bounded-path
   guards. Citations: `packaging/uninstall-linux.sh:1-25`,
   `packaging/uninstall-linux.sh:106-127`.
-- Flatpak and Windows installer inputs exist, but their runtime acceptance is
-  separate. Citation: `docs/ARCHITECTURE.md:78-85`.
+- Windows beta ZIP and PowerShell install/rollback/uninstall inputs exist;
+  actual Windows service/pipe/ADLX acceptance is still pending. Citations:
+  `tools/build_windows_release.py`, `packaging/windows/install-service.ps1`,
+  `docs/acceptance/windows-beta.md`.
 
 ## Connected to
 
@@ -65,15 +68,15 @@ proof before it supports a release claim.
 
 | Surface | Role |
 |---|---|
-| Linux system installer | writes `/opt`, systemd, group, desktop assets |
+| Linux system installer | verifies a release stage, writes versioned `/opt` tree and service assets |
 | User installer | installs an unprivileged mock-oriented session |
 | Flatpak/Windows inputs | declare alternate delivery paths; require separate proof |
 | Uninstaller | removes only its configured RadeonTune targets |
 
 ## See
 
-- Source: `packaging/install-linux.sh:359-404`
-- Source: `packaging/install-linux.sh:411-489`
-- Source: `packaging/uninstall-linux.sh:146-200`
-- Source: `tests/test_packaging_uninstall.py:285-314`
+- Source: `packaging/install-linux.sh`
+- Source: `packaging/release/coordinator.py`
+- Source: `packaging/uninstall-linux.sh`
+- Source: `tools/build_release.py`
 - Acceptance gates: `docs/superpowers/specs/2026-09-23-radeontune-ai-first-1.0-design.md:296-306`

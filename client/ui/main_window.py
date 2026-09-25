@@ -55,6 +55,7 @@ from shared.protocol import (
     METHOD_SHUTDOWN,
 )
 
+from .accessibility import name_control, set_status_text
 from . import tokens
 from .primitives import Card
 from .widgets.binner_page import BinnerPage
@@ -162,6 +163,8 @@ class ConnectionBanner(QWidget):
         layout.addWidget(self.text_label, 1)
         self.launch_button = QPushButton("Launch tunerd")
         self.mock_button = QPushButton("Use mock mode")
+        name_control(self.launch_button, "Launch tunerd", "Start the local daemon and reconnect")
+        name_control(self.mock_button, "Use mock mode", "Open the interface with simulated daemon data")
         self.launch_button.clicked.connect(on_launch)
         self.mock_button.clicked.connect(on_mock)
         layout.addWidget(self.launch_button)
@@ -220,9 +223,11 @@ class WatchdogAlertBar(QWidget):
         layout.setContentsMargins(12, 8, 12, 8)
         self.text_label = QLabel("")
         self.text_label.setObjectName("WatchdogAlertText")
+        name_control(self.text_label, "Watchdog alert", "Latest daemon watchdog event")
         self.text_label.setWordWrap(True)
         layout.addWidget(self.text_label, 1)
         self.dismiss_button = QPushButton("Dismiss")
+        name_control(self.dismiss_button, "Dismiss watchdog alert", "Hide the current watchdog alert")
         self.dismiss_button.clicked.connect(lambda: self.setVisible(False))
         layout.addWidget(self.dismiss_button)
 
@@ -230,7 +235,7 @@ class WatchdogAlertBar(QWidget):
         gpu = event.get("gpu", "?")
         kind = event.get("event", "?")
         detail = event.get("detail", "")
-        self.text_label.setText(f"[{gpu}] watchdog: {kind} \u2014 {detail}")
+        set_status_text(self.text_label, f"[{gpu}] watchdog: {kind} \u2014 {detail}")
         self.setVisible(True)
 
 
@@ -277,10 +282,13 @@ class DaemonPage(QWidget):
 
         button_row = QHBoxLayout()
         self.refresh_button = QPushButton("Refresh")
+        name_control(self.refresh_button, "Refresh daemon status", "Read the daemon's current service status")
         self.refresh_button.clicked.connect(self.refresh)
         self.shutdown_button = QPushButton("Shutdown")
+        name_control(self.shutdown_button, "Shut down tunerd", "Request daemon shutdown after confirmation")
         self.shutdown_button.clicked.connect(self._on_shutdown_clicked)
         self.restart_button = QPushButton("Restart")
+        name_control(self.restart_button, "Restart tunerd", "Request daemon restart after confirmation")
         self.restart_button.clicked.connect(self._on_restart_clicked)
         button_row.addWidget(self.refresh_button)
         button_row.addWidget(self.shutdown_button)
@@ -290,6 +298,7 @@ class DaemonPage(QWidget):
 
         layout.addWidget(QLabel("Log tail (daemon_log notifications):"))
         self.log_view = QPlainTextEdit()
+        name_control(self.log_view, "Daemon log tail", "Recent daemon log notifications, read only")
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumBlockCount(500)
         layout.addWidget(self.log_view, 1)
@@ -409,6 +418,7 @@ class TuningPage(QWidget):
 
         scroll = QScrollArea()
         scroll.setObjectName("TuningScroll")
+        name_control(scroll, "Tuning page scroll area", "Scroll the profile controls and tuning sliders")
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         outer.addWidget(scroll)
@@ -430,12 +440,16 @@ class TuningPage(QWidget):
         row.setSpacing(tokens.SPACE_2)
         row.addWidget(QLabel("Profile:"))
         self.profile_combo = QComboBox()
+        name_control(self.profile_combo, "Tuning profile", "Choose a saved tuning profile to apply")
         self.profile_combo.setToolTip("A profile is a named set of the values below")
         row.addWidget(self.profile_combo, 1)
         self.load_button = QPushButton("Load")
+        name_control(self.load_button, "Load tuning profile", "Apply the selected profile to the chosen GPU")
         self.load_button.setToolTip("Apply the selected profile and show the device's read-back")
         self.save_button = QPushButton("Save current state as profile...")
+        name_control(self.save_button, "Save current state as profile", "Save the chosen GPU's confirmed values as a profile")
         self.profiles_toggle = QPushButton("Manage profiles")
+        name_control(self.profiles_toggle, "Manage profiles", "Show or hide the full profile manager")
         self.profiles_toggle.setCheckable(True)
         self.profiles_toggle.setToolTip("Show the full profile table and the auto-switch rules")
         for button in (self.load_button, self.save_button, self.profiles_toggle):
@@ -489,6 +503,10 @@ class TuningPage(QWidget):
         if self.profiles_toggle.isChecked() != bool(visible):
             self.profiles_toggle.setChecked(bool(visible))
         self.profiles_toggle.setText("Hide profile manager" if visible else "Manage profiles")
+        self.profiles_toggle.setAccessibleName(self.profiles_toggle.text())
+        description = "Hide the full profile manager" if visible else "Show the full profile manager"
+        self.profiles_toggle.setAccessibleDescription(description)
+        self.profiles_toggle.setToolTip(description)
 
 
 class WorkloadPage(QWidget):
@@ -572,6 +590,7 @@ class DaemonServicesPage(QWidget):
 
         scroll = QScrollArea()
         scroll.setObjectName("DaemonScroll")
+        name_control(scroll, "Daemon page scroll area", "Scroll runtime power and service controls")
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         outer.addWidget(scroll)
@@ -607,6 +626,13 @@ class DaemonServicesPage(QWidget):
 
 
 class MainWindow(QMainWindow):
+    #: Emitted when the window's close is requested (the X button or a
+    #: programmatic `close()`). The app decides whether that hides the
+    #: window to the tray or quits; the window itself never owns that
+    #: decision, so a test can observe the request.
+    close_requested = Signal()
+    mode_status_changed = Signal(str)
+
     def __init__(
         self,
         bridge,
@@ -617,6 +643,10 @@ class MainWindow(QMainWindow):
         parent: QWidget | None = None,
     ):
         super().__init__(parent)
+        #: When True, a close request hides the window (to the tray) instead
+        #: of closing it. The app sets this from the tray's availability;
+        #: the window only reports the request, it never decides the outcome.
+        self.hide_on_close = False
         self.setWindowTitle("RadeonTune")
         self.resize(1200, 800)
 
@@ -640,6 +670,13 @@ class MainWindow(QMainWindow):
         self.alert_bar = WatchdogAlertBar()
         outer.addWidget(self.alert_bar)
 
+        self.mode_label = QLabel("Mode: unknown")
+        self.mode_label.setObjectName("CurrentWorkloadMode")
+        name_control(self.mode_label, "Current workload mode", "Observed workload mode from the controller")
+        self.mode_receipt_label = QLabel("Profile apply: unknown")
+        self.mode_receipt_label.setObjectName("ModeApplyReceipt")
+        name_control(self.mode_receipt_label, "Profile apply result", "Most recent profile apply receipt or policy decision")
+
         body = QWidget()
         body_layout = QHBoxLayout(body)
         body_layout.setContentsMargins(0, 0, 0, 0)
@@ -648,6 +685,7 @@ class MainWindow(QMainWindow):
 
         self.nav = QListWidget()
         self.nav.setObjectName("SidebarNav")
+        name_control(self.nav, "RadeonTune pages", "Choose Dashboard, Tuning, Fan, Workload, or Daemon")
         self.nav.setFixedWidth(NAV_WIDTH)
         for name in NAV_PAGES:
             QListWidgetItem(name, self.nav)
@@ -694,10 +732,22 @@ class MainWindow(QMainWindow):
         # -- status bar -----------------------------------------------------
         status_bar = self.statusBar()
         self.connection_label = QLabel("disconnected")
+        self.beta_label = QLabel("Windows beta")
+        self.beta_label.setObjectName("WindowsBetaBadge")
+        name_control(self.beta_label, "Windows beta", "Windows support is in beta")
+        self.beta_label.setVisible(False)
+        self.capability_label = QLabel("")
+        self.capability_label.setObjectName("GpuCapabilityStatus")
+        name_control(self.capability_label, "GPU capability status", "Unsupported GPU operations and reasons")
         self.gpu_combo = QComboBox()
+        name_control(self.gpu_combo, "Selected GPU", "Choose the GPU shown and tuned by RadeonTune")
         self.gpu_combo.currentIndexChanged.connect(self._on_gpu_selected)
         self.daemon_info_label = QLabel("")
         status_bar.addWidget(self.connection_label)
+        status_bar.addWidget(self.beta_label)
+        status_bar.addWidget(self.mode_label)
+        status_bar.addWidget(self.mode_receipt_label, 1)
+        status_bar.addWidget(self.capability_label)
         status_bar.addPermanentWidget(QLabel("GPU:"))
         status_bar.addPermanentWidget(self.gpu_combo)
         status_bar.addPermanentWidget(self.daemon_info_label)
@@ -740,6 +790,44 @@ class MainWindow(QMainWindow):
         # binner.finished -> profile_manager.accept_profile (docs body).
         self.binner_page.sweep_finished.connect(self._on_binner_finished)
 
+    # -- close lifecycle ----------------------------------------------------
+
+    def update_mode_status(self, mode: str | None, profile: str | None, receipt=None) -> None:
+        """Show the controller's observed mode and daemon apply outcome."""
+        shown_mode = mode or "unknown"
+        set_status_text(self.mode_label, f"Mode: {shown_mode}")
+        if mode == "conflict":
+            detail = f"Conflict: policy choice required; keeping {profile or 'unknown'}"
+            visible_detail = f"Policy: keep {profile or 'unknown'}"
+        elif mode == "degraded":
+            detail = f"Controller degraded; keeping {profile or 'unknown'}"
+            visible_detail = f"Degraded: keep {profile or 'unknown'}"
+        elif receipt is not None and not receipt.ok:
+            detail = f"Profile apply failed: {receipt.reason or 'unknown reason'}"
+            visible_detail = "Profile apply failed"
+        elif receipt is not None and receipt.ok:
+            detail = f"Profile: {receipt.confirmed_profile} (confirmed)"
+            visible_detail = detail
+        else:
+            detail = f"Profile: {profile or 'unknown'}"
+            visible_detail = detail
+        self.mode_receipt_label.setText(visible_detail)
+        self.mode_receipt_label.setToolTip(detail)
+        self.mode_receipt_label.setAccessibleDescription(detail)
+        self.mode_status_changed.emit(shown_mode)
+
+    def closeEvent(self, event) -> None:
+        """A close request: report it, and when `hide_on_close` is set,
+        hide the window (to the tray) instead of closing it. The app owns
+        the hide-vs-quit decision via `hide_on_close`; the window only
+        reports the request and applies the hide when told to."""
+        self.close_requested.emit()
+        if self.hide_on_close:
+            self.hide()
+            event.ignore()
+        else:
+            super().closeEvent(event)
+
     # -- navigation --------------------------------------------------------
 
     def page_names(self) -> list[str]:
@@ -767,9 +855,11 @@ class MainWindow(QMainWindow):
     # -- connection lifecycle -----------------------------------------------
 
     def _on_connected(self, info: DaemonInfo) -> None:
+        self.beta_label.setVisible(info.platform == "windows")
         self.banner.set_connected(True, detail=str(info.pid))
         self.connection_label.setText("connected")
-        self.daemon_info_label.setText(f"tunerd pid={info.pid} v{info.version} ({info.driver})")
+        self.daemon_info_label.setText(f"pid={info.pid}")
+        self.daemon_info_label.setToolTip(f"tunerd pid={info.pid} v{info.version} ({info.driver})")
         # The header carries the daemon version, so the most permanent slot
         # on screen speaks the user's language instead of the status bar's
         # developer vocabulary (spec sec 5).
@@ -780,6 +870,7 @@ class MainWindow(QMainWindow):
 
     def _on_disconnected(self, reason: str) -> None:
         self.connection_label.setText("disconnected")
+        self.beta_label.setVisible(False)
         if _looks_like_permission_denied(reason):
             # docs body item 4: the socket exists and a daemon is
             # listening, this session just isn't in the tunerd group yet;
@@ -800,8 +891,17 @@ class MainWindow(QMainWindow):
         self._known_gpus = [GpuInfo.from_dict(g) for g in gpus_raw]
         self.gpu_combo.blockSignals(True)
         self.gpu_combo.clear()
+        self.gpu_combo.setPlaceholderText("" if self._known_gpus else "No GPU detected")
+        self.gpu_combo.setToolTip("")
         for gpu in self._known_gpus:
             self.gpu_combo.addItem(f"{gpu.name} ({gpu.id})", gpu.id)
+        self.gpu_combo.setMinimumWidth(
+            max(
+                (self.gpu_combo.fontMetrics().horizontalAdvance(self.gpu_combo.itemText(i)) + 36
+                 for i in range(self.gpu_combo.count())),
+                default=0,
+            )
+        )
         self.gpu_combo.blockSignals(False)
 
         target = self._initial_gpu_arg
@@ -817,7 +917,26 @@ class MainWindow(QMainWindow):
         else:
             # No GPU reported at all: the header says so rather than keeping
             # a name from an earlier connection.
+            self._current_gpu = None
             self.telemetry_hud.set_gpu_info(None)
+            self._show_gpu_capabilities(None)
+            self.capability_label.setText("No GPU reported")
+            self.capability_label.setToolTip("The connected daemon reported no GPUs")
+            self.capability_label.setAccessibleDescription("The connected daemon reported no GPUs")
+            self._bridge.call(METHOD_DAEMON_STATUS, {}, self._on_empty_gpu_status, self._on_gpus_error)
+
+    def _on_empty_gpu_status(self, status: dict) -> None:
+        if self._known_gpus or self.connection_label.text() != "connected":
+            return
+        binding = status.get("driver_capability") if isinstance(status, dict) else None
+        if not isinstance(binding, dict) or binding.get("supported") is not False:
+            return
+        reason = binding.get("reason") or "driver unavailable"
+        detail = f"GPU unavailable: {reason}"
+        self.capability_label.setText(detail)
+        self.capability_label.setToolTip(detail)
+        self.capability_label.setAccessibleDescription(detail)
+        self.gpu_combo.setToolTip(detail)
 
     def _on_gpu_selected(self, index: int) -> None:
         if index < 0:
@@ -830,6 +949,8 @@ class MainWindow(QMainWindow):
         """Switch every GPU-aware widget over to `gpu_id`
         (docs body: "ensure the gpu selector switches every widget")."""
         self._current_gpu = gpu_id
+        gpu_info = next((g for g in self._known_gpus if g.id == gpu_id), None)
+        self._show_gpu_capabilities(gpu_info)
         self.telemetry_hud.set_gpu(gpu_id)
         # The Dashboard's device header carries this card's name and address,
         # straight from the daemon's own `list_gpus`, so switching GPUs in
@@ -854,6 +975,30 @@ class MainWindow(QMainWindow):
         # Only re-targets the Sleep card; it samples nothing until the user
         # presses its Refresh, so switching GPUs stays a pure IPC action.
         self.pm_page.set_pci_address(gpu_id)
+
+    def _show_gpu_capabilities(self, gpu: GpuInfo | None) -> None:
+        """Surface optional per-operation support without hiding other data."""
+        capabilities = gpu.capabilities if gpu is not None else {}
+        unsupported = [
+            (operation, detail.get("reason") or "unsupported by connected daemon")
+            for operation, detail in capabilities.items()
+            if detail.get("supported") is False
+        ]
+        details = "; ".join(f"{operation}: {reason}" for operation, reason in unsupported)
+        operations = ", ".join(operation for operation, _reason in unsupported)
+        self.capability_label.setText(f"Unsupported: {operations}" if operations else "")
+        self.capability_label.setToolTip(details)
+        self.capability_label.setAccessibleDescription(details or "All reported operations supported")
+
+        self.fan_page.setEnabled(gpu is not None and capabilities.get("fan", {}).get("supported") is not False)
+        for operation, row_key in (
+            ("power", "power_cap_w"),
+            ("clock", "clock_offset_mhz"),
+            ("voltage", "voltage_offset_mv"),
+        ):
+            row = self.oc_sliders.rows.get(row_key)
+            if row is not None:
+                row.setEnabled(gpu is not None and capabilities.get(operation, {}).get("supported") is not False)
 
     def _on_dashboard_state(self, state_dict: dict) -> None:
         """Feed the Dashboard the daemon's read-back `GpuState`."""

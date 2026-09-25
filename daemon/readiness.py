@@ -39,6 +39,7 @@ from shared.protocol import (
     make_request,
     resolve_endpoint,
 )
+from shared.version import __version__
 
 EXIT_READY = 0
 EXIT_NOT_READY = 1
@@ -47,7 +48,7 @@ EXIT_UNREACHABLE = 2
 #: Reported to the daemon's `hello`-less status call; the probe is not a
 #: tuning client, so it keeps its own name and never claims the client's.
 PROBE_NAME = "tunerd-readiness-probe"
-PROBE_VERSION = "0.1.0"
+PROBE_VERSION = __version__
 
 #: Default per-step timeout, in seconds.
 DEFAULT_TIMEOUT_S = 5.0

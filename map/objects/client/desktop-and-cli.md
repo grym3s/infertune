@@ -3,15 +3,15 @@ type: object
 cluster: client
 universe: live
 status: verified
-verified_at: 2026-09-23
-branch: feat/pm-safe-vram-and-model-discovery
+verified_at: 2026-09-26
+branch: main
 entity: client/app.py
 ---
 
 # Desktop and CLI
 
-The Qt desktop client and one-shot `argparse` CLI are the unprivileged user
-surfaces over the daemon's JSON-RPC contract.
+The Qt desktop client, tray, optional controller service, and one-shot CLI are
+unprivileged user surfaces over the daemon's JSON-RPC contract.
 
 ## Why this shape
 
@@ -37,15 +37,25 @@ and callbacks to Qt; the CLI opens one `AsyncIpcClient` per command. Both ask
   daemon commands; its set/profile-apply mutations default to asking the
   daemon to wake a suspended card and can be refused with `--no-wake`.
   Citations: `client/cli.py:74`, `client/cli.py:268`, `client/cli.py:326`, `client/cli.py:435`
+- The desktop tray and optional user service coordinate one controller lease.
+  They seed decisions from live daemon state, preserve mode/override across
+  restart, and show pending or degraded state when apply/readback disagrees.
+  Citations: `client/app.py`, `client/controller_runtime.py`,
+  `client/controller_service.py`, `client/tray.py`.
+- The desktop negotiates protocol/capabilities before enabling actions; the
+  Windows client uses the named-pipe transport. Citations:
+  `client/ipc_client.py`, `client/windows_pipe.py`.
 
 ## Connected to
 
-- **owns:** Qt bootstrap/window composition, CLI parsing and presentation.
+- **owns:** Qt bootstrap/window composition, tray and service lifecycle, CLI
+  parsing and presentation.
 - **owned-by:** `client/app.py` GUI entry point and `client/cli.py` console
   entry point.
 - **joins:** [IPC contract](../contracts/ipc-contract.md),
   [daemon control plane](../runtime/daemon-control-plane.md), and the
-  [workload/profile card](workload-profiles-and-evidence.md).
+  [workload/profile card](workload-profiles-and-evidence.md) and
+  [mode controller](mode-controller-and-ownership.md).
 - **looks-like-but-is-not:** the UI/CLI do not read driver files or apply
   tuning directly; the GUI's optional daemon launch only starts a subprocess
   and connection success is still handled by the bridge.
@@ -67,6 +77,7 @@ and callbacks to Qt; the CLI opens one `AsyncIpcClient` per command. Both ask
 | Surface | Role |
 |---|---|
 | desktop GUI | Reads daemon state/notifications; requests daemon operations through `IpcBridge`. |
+| desktop tray and controller service | Coordinate the single controller lease and mode policy. |
 | `radeontune-cli` | Reads and requests one command through `AsyncIpcClient`; prints human or JSON output. |
 | `tunerd` | Owns request execution, safety decisions, storage, and hardware access. |
 | operator | Chooses endpoint/GPU/mock mode and invokes commands or widgets. |

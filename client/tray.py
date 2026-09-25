@@ -70,12 +70,16 @@ class TrayController(QObject):
     Signals (the module reports intent only; it never talks to the daemon):
 
     * ``profile_selected(str)``: the user picked a profile name.
+    * ``mode_selected(str)``: the user picked a workload mode.
+    * ``return_to_stock()``: the user asked to return to the Stock profile.
     * ``show_window_requested()``: the user asked for the main window.
     * ``quit_requested()``: the user asked to quit RadeonTune.
     * ``error(str)``: the tray could not be created at start time.
     """
 
     profile_selected = Signal(str)
+    mode_selected = Signal(str)
+    return_to_stock = Signal()
     show_window_requested = Signal()
     quit_requested = Signal()
     error = Signal(str)
@@ -100,7 +104,12 @@ class TrayController(QObject):
 
         self._tray: QSystemTrayIcon | None = None
         self._profiles: list[str] = []
+        self._modes: list[str] = []
+        self._current_mode: str | None = None
+        self._actions_enabled = True
         self._status: dict[str, object] = {}
+        self._start_count = 0
+        self._running = False
         # The context menu is built even without a tray so the controller is
         # fully usable (and drivable from tests) on a machine with no tray.
         # It needs a running QApplication (QMenu is a widget), so it is
@@ -108,6 +117,8 @@ class TrayController(QObject):
         self._menu: QMenu | None = None
         self._header_action: QAction | None = None
         self._profile_actions: dict[str, QAction] = {}
+        self._mode_actions: dict[str, QAction] = {}
+        self._return_to_stock_action: QAction | None = None
         self._show_action: QAction | None = None
         self._quit_action: QAction | None = None
         self._rebuild_menu()
@@ -119,6 +130,18 @@ class TrayController(QObject):
         """Whether a system tray is present (decided once, at construction)."""
         return self._available
 
+    @property
+    def start_count(self) -> int:
+        """How many times `start()` has actually tried to create the icon.
+        `start()` is idempotent, so a second call does not increment this."""
+        return self._start_count
+
+    @property
+    def is_running(self) -> bool:
+        """Whether the controller is in its started state (a tray icon is
+        showing, or the no-tray in-memory state is active)."""
+        return self._running
+
     # -- lifecycle ---------------------------------------------------------
 
     def start(self) -> bool:
@@ -126,8 +149,17 @@ class TrayController(QObject):
         no-op that keeps the existing icon. Returns True only when a tray
         icon is now showing, and False when no tray is available."""
         if self._tray is not None:
+            self._running = True
             return True
+        if self._running:
+            # A second start while the no-tray in-memory state is active is a
+            # no-op: it keeps the state and does not increment start_count.
+            return False
+        self._start_count += 1
         if not self._available:
+            # A missing tray is a normal condition: the controller stays
+            # usable (status, profiles, modes, tooltip in memory).
+            self._running = True
             return False
         try:
             icon = self._icon_factory()
@@ -147,10 +179,12 @@ class TrayController(QObject):
             self.error.emit(f"could not create the system tray icon: {exc}")
             return False
         self._tray = tray
+        self._running = True
         return True
 
     def stop(self) -> None:
         """Hide and drop the tray icon. Safe before start() and safe twice."""
+        self._running = False
         tray = self._tray
         if tray is None:
             return
@@ -213,6 +247,36 @@ class TrayController(QObject):
         self._rebuild_menu()
         self._refresh_tray()
 
+    def set_modes(self, names: Iterable[object]) -> None:
+        """Replace the offered workload-mode list (not append) and rebuild the
+        menu. The mode list is separate from the profile list: a mode is a
+        workload classification, a profile is a tuning preset."""
+        self._modes = [str(name) for name in names]
+        self._rebuild_menu()
+        self._refresh_tray()
+
+    def set_actions_enabled(self, enabled: bool) -> None:
+        """Enable profile mutations only while this process owns control."""
+        self._actions_enabled = bool(enabled)
+        self._rebuild_menu()
+
+    def set_mode(self, mode: str | None) -> None:
+        """Record the current workload mode (the controller's confirmed mode).
+        Rebuilds the menu so the mode checkmarks follow it, and refreshes the
+        tooltip so the current mode is shown truthfully."""
+        self._current_mode = str(mode) if mode is not None else None
+        self._rebuild_menu()
+        self._refresh_tray()
+
+    def mode_action(self, mode: str) -> QAction | None:
+        """The checkable menu action for `mode`, or None if it is not offered."""
+        return self._mode_actions.get(str(mode))
+
+    @property
+    def return_to_stock_action(self) -> QAction | None:
+        """The 'Return to Stock' menu action, or None before the menu exists."""
+        return self._return_to_stock_action
+
     # -- menu --------------------------------------------------------------
 
     @property
@@ -242,6 +306,7 @@ class TrayController(QObject):
             return
         menu.clear()
         self._profile_actions = {}
+        self._mode_actions = {}
 
         header = menu.addAction(f"Profile: {self._current_profile_text()}")
         header.setEnabled(False)
@@ -249,12 +314,30 @@ class TrayController(QObject):
 
         for name in self._profiles:
             action = menu.addAction(name)
+            action.setEnabled(self._actions_enabled)
             action.setCheckable(True)
             action.setChecked(name == self._status.get("profile"))
             action.triggered.connect(lambda _checked=False, chosen=name: self.profile_selected.emit(chosen))
             self._profile_actions[name] = action
 
+        if self._modes:
+            menu.addSeparator()
+            mode_header = menu.addAction(f"Mode: {self._mode_text()}")
+            mode_header.setEnabled(False)
+            for mode in self._modes:
+                action = menu.addAction(mode)
+                action.setEnabled(self._actions_enabled)
+                action.setCheckable(True)
+                action.setChecked(mode == self._current_mode)
+                action.triggered.connect(lambda _checked=False, chosen=mode: self.mode_selected.emit(chosen))
+                self._mode_actions[mode] = action
+
         menu.addSeparator()
+        return_to_stock = menu.addAction("Return to Stock")
+        return_to_stock.setEnabled(self._actions_enabled)
+        return_to_stock.triggered.connect(lambda _checked=False: self.return_to_stock.emit())
+        self._return_to_stock_action = return_to_stock
+
         show = menu.addAction("Show RadeonTune")
         show.triggered.connect(lambda _checked=False: self.show_window_requested.emit())
         self._show_action = show
@@ -280,6 +363,7 @@ class TrayController(QObject):
                 "RadeonTune",
                 f"GPU: {self._text(status.get('gpu'))}",
                 f"Profile: {self._current_profile_text(status.get('profile'))}",
+                f"Mode: {self._mode_text()}",
                 f"Power cap: {self._number(status.get('power_cap_w'), 'W')}",
                 f"Voltage offset: {self._number(status.get('voltage_offset_mv'), 'mV')}",
                 f"Junction temp: {self._number(status.get('junction_c'), 'C')}",
@@ -297,6 +381,9 @@ class TrayController(QObject):
     def _current_profile_text(self, profile: object | None = None) -> str:
         value = self._status.get("profile") if profile is None and self._status else profile
         return self._text(value)
+
+    def _mode_text(self) -> str:
+        return self._text(self._current_mode)
 
     @staticmethod
     def _text(value: object) -> str:

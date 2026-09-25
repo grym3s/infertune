@@ -24,14 +24,21 @@ Real runs need the script's root guard to pass, so they go through
 from __future__ import annotations
 
 import os
+import hashlib
+import json
 import pathlib
 import shutil
 import signal
+import socketserver
 import subprocess
+import sys
+import threading
 import time
 from types import SimpleNamespace
 
 import pytest
+
+from tests.package_sandbox import SandboxRoot
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "packaging" / "install-linux.sh"
@@ -145,11 +152,18 @@ if [[ -n "${FAKE_READINESS_SLEEP:-}" ]]; then
     printf '%s\n' "readiness-probe: waiting" >> "${FAKE_LOG}"
     sleep "${FAKE_READINESS_SLEEP}"
 fi
+if [[ "${FAKE_FAIL_REQUIRED_GPU:-0}" == "1" && " $* " == *" --require-gpu "* ]]; then
+    exit 1
+fi
 exit "${FAKE_READINESS_EXIT:-0}"
 """
 
 PYTHON_STUB = r"""#!/usr/bin/env bash
 printf '%s\n' "python $*" >> "${FAKE_LOG}"
+if [[ "${1:-}" == "-c" ]]; then
+    printf '%s\n' "${FAKE_PYTHON_IDENTITY:-cpython 3.12 linux x86_64 glibc 2.28}"
+    exit 0
+fi
 if [[ "${1:-}" == "-m" && "${2:-}" == "venv" && -n "${3:-}" ]]; then
     mkdir -p "${3}/bin"
     cat > "${3}/bin/python" <<'PYTHON'
@@ -296,7 +310,7 @@ def _make_tree(
 def _run(tree: SimpleNamespace, args: list[str], *, as_root: bool = True) -> subprocess.CompletedProcess:
     prefix = list(FAKE_ROOT_PREFIX) if as_root and FAKE_ROOT_PREFIX else []
     return subprocess.run(
-        [*prefix, "bash", str(SCRIPT), "--prefix", str(tree.app_prefix), *args],
+        [*prefix, "bash", str(SCRIPT), "--source-dev", "--prefix", str(tree.app_prefix), *args],
         capture_output=True,
         text=True,
         env=tree.env,
@@ -349,7 +363,7 @@ def _run_until_interrupt(
     """
     prefix = list(FAKE_ROOT_PREFIX) if FAKE_ROOT_PREFIX else []
     proc = subprocess.Popen(
-        [*prefix, "bash", str(SCRIPT), "--prefix", str(tree.app_prefix), "--handover-legacy"],
+        [*prefix, "bash", str(SCRIPT), "--source-dev", "--prefix", str(tree.app_prefix), "--handover-legacy"],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -409,6 +423,290 @@ def test_help_documents_the_handover_flag_and_overrides():
     out = result.stdout
     for token in ("--prefix", "--handover-legacy", "SYSFS_ROOT", "READINESS_CMD", "LEGACY_UNIT"):
         assert token in out, f"--help must document {token}"
+
+
+def test_default_system_install_requires_release_stage(tmp_path):
+    tree = _make_tree(tmp_path)
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "--prefix", str(tree.app_prefix)],
+        capture_output=True, text=True, env=tree.env,
+    )
+    assert result.returncode != 0
+    assert "requires --release-stage and --version" in result.stderr
+    assert not tree.app_prefix.exists()
+
+
+@requires_root_sim
+@pytest.mark.parametrize("identity", [
+    "cpython 3.13 linux x86_64 glibc 2.28",
+    "cpython 3.12 linux x86_64 glibc 2.27",
+    "pypy 3.12 linux x86_64 glibc 2.28",
+    "cpython 3.12 linux aarch64 glibc 2.28",
+])
+def test_release_install_refuses_wrong_python_before_service_action(tmp_path, identity):
+    tree = _make_tree(tmp_path, legacy_active=True, legacy_present=True)
+    tree.env["FAKE_PYTHON_IDENTITY"] = identity
+    tree.env["SANDBOX_ROOT"] = str(tmp_path)
+    result = subprocess.run(
+        [*FAKE_ROOT_PREFIX, "bash", str(SCRIPT), "--prefix", str(tree.app_prefix),
+         "--release-stage", str(tmp_path / "missing-stage"), "--version", "1.0.0",
+         "--handover-legacy"],
+        capture_output=True, text=True, env=tree.env,
+    )
+    assert result.returncode != 0
+    assert "CPython 3.12" in result.stderr
+    assert "systemctl" not in _calls(tree)
+    assert (tree.systemd_state / f"{LEGACY_UNIT}.active").exists()
+
+
+@requires_root_sim
+def test_release_install_refuses_untrusted_explicit_python_before_execution(tmp_path):
+    tree = _make_tree(tmp_path, legacy_active=True, legacy_present=True)
+    result = subprocess.run(
+        [*FAKE_ROOT_PREFIX, "bash", str(SCRIPT), "--prefix", str(tree.app_prefix),
+         "--release-stage", str(tmp_path / "missing-stage"), "--version", "1.0.0",
+         "--handover-legacy"],
+        capture_output=True, text=True, env=tree.env,
+    )
+    assert result.returncode != 0
+    assert "Untrusted PYTHON_BIN" in result.stderr
+    assert "python -c" not in _calls(tree)
+    assert "systemctl" not in _calls(tree)
+    assert (tree.systemd_state / f"{LEGACY_UNIT}.active").exists()
+
+
+@requires_root_sim
+def test_release_install_refuses_untrusted_coordinator_python_before_service_action(tmp_path):
+    tree = _make_tree(tmp_path, legacy_active=True, legacy_present=True)
+    trusted_test_python = tree.base / "bin" / "fake-python"
+    trusted_test_python.parent.mkdir(parents=True)
+    shutil.copy2(tmp_path / "fake-bin" / "fake-python", trusted_test_python)
+    tree.env.update({
+        "SANDBOX_ROOT": str(tree.base),
+        "PYTHON_BIN": str(trusted_test_python),
+        "COORDINATOR_PYTHON": str(tmp_path / "fake-bin" / "fake-python"),
+        "TUNERD_SOCKET": str(tree.base / "run" / "tunerd.sock"),
+    })
+    result = subprocess.run(
+        [*FAKE_ROOT_PREFIX, "bash", str(SCRIPT), "--prefix", str(tree.app_prefix),
+         "--release-stage", str(tmp_path / "missing-stage"), "--version", "1.0.0",
+         "--handover-legacy"],
+        capture_output=True, text=True, env=tree.env,
+    )
+    assert result.returncode != 0
+    assert "Untrusted COORDINATOR_PYTHON" in result.stderr
+    assert "systemctl" not in _calls(tree)
+    assert (tree.systemd_state / f"{LEGACY_UNIT}.active").exists()
+
+
+@requires_root_sim
+def test_release_verifier_override_rejects_broad_sandbox_root(tmp_path):
+    tree = _make_tree(tmp_path, legacy_active=True, legacy_present=True)
+    tree.env["SANDBOX_ROOT"] = "/"
+    tree.env["RELEASE_VERIFY_CMD"] = str(tmp_path / "fake-bin" / "readiness-probe")
+    result = subprocess.run(
+        [*FAKE_ROOT_PREFIX, "bash", str(SCRIPT), "--prefix", str(tree.app_prefix),
+         "--release-stage", str(tmp_path / "missing-stage"), "--version", "1.0.0",
+         "--handover-legacy"],
+        capture_output=True, text=True, env=tree.env,
+    )
+    assert result.returncode != 0
+    assert "isolated test root" in result.stderr
+    assert "systemctl" not in _calls(tree)
+
+
+@requires_root_sim
+def test_release_install_does_not_execute_untrusted_uv_fallback(tmp_path):
+    tree = _make_tree(tmp_path, legacy_active=True, legacy_present=True)
+    tree.env.pop("PYTHON_BIN")
+    fake_uv = tmp_path / "fake-bin" / "uv"
+    _write_stub(fake_uv.parent, fake_uv.name, "#!/bin/sh\necho invoked >> \"$FAKE_LOG\"\nexit 1\n")
+    result = subprocess.run(
+        [*FAKE_ROOT_PREFIX, "bash", str(SCRIPT), "--prefix", str(tree.app_prefix),
+         "--release-stage", str(tmp_path / "missing-stage"), "--version", "1.0.0",
+         "--handover-legacy"],
+        capture_output=True, text=True, env=tree.env,
+    )
+    assert result.returncode != 0
+    assert "No trusted system CPython 3.12" in result.stderr
+    assert "invoked" not in _calls(tree)
+    assert "systemctl" not in _calls(tree)
+
+
+@requires_root_sim
+def test_release_stage_install_upgrade_and_failed_health_restore(tmp_path):
+    tree = _make_tree(tmp_path, legacy_active=True, legacy_enabled=True, legacy_present=True)
+    sandbox = SandboxRoot(tmp_path)
+    verifier = sandbox.write_text("fake-system/bin/release-verifier", "#!/bin/sh\nexit 0\n")
+    verifier.chmod(0o755)
+    coordinator_python = sandbox.path("fake-system/bin/coordinator-python")
+    shutil.copy2("/usr/bin/python3", coordinator_python)
+    coordinator_python.chmod(0o755)
+
+    class HelloHandler(socketserver.StreamRequestHandler):
+        def handle(self):
+            request = json.loads(self.rfile.readline())
+            if request.get("method") != "hello":
+                return
+            if not (tree.systemd_state / f"{NEW_UNIT}.active").exists():
+                return
+            target = os.readlink(tree.app_prefix / "current")
+            if target.endswith("1.2.0"):
+                self.wfile.write(b'{"jsonrpc":"2.0","id":1,"error":{"code":-1}}\n')
+            else:
+                self.wfile.write(b'{"jsonrpc":"2.0","id":1,"result":{"version":"1.0.0"}}\n')
+
+    class HelloServer(socketserver.ThreadingUnixStreamServer):
+        daemon_threads = True
+
+    server = HelloServer(tree.env["TUNERD_SOCKET"], HelloHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def stage(version):
+        release = sandbox.mkdir(f"incoming/{version}")
+        files = {
+            "run.py": f"# {version}\n",
+            "requirements.lock": "setuptools==1.0 --hash=sha256:" + "0" * 64 + "\n",
+            "pyproject.toml": f"[project]\nname = 'radeontune'\nversion = '{version}'\n",
+        }
+        for name in (
+            "packaging/install-linux.sh",
+            "packaging/release/coordinator.py",
+            "packaging/tunerd.service",
+            "packaging/radeontune.svg",
+            "packaging/io.github.radeontune.RadeonTune.desktop",
+            "tools/verify_release.py",
+        ):
+            files[name] = (REPO_ROOT / name).read_text()
+        files["packaging/tunerd.service"] += f"\n# staged-version: {version}\n"
+        files["packaging/radeontune.svg"] += f"\n<!-- staged-version: {version} -->\n"
+        files["packaging/io.github.radeontune.RadeonTune.desktop"] += f"\n# staged-version: {version}\n"
+        hashes = {}
+        for name, contents in files.items():
+            sandbox.write_text(f"incoming/{version}/{name}", contents)
+            hashes[name] = hashlib.sha256(contents.encode()).hexdigest()
+        sandbox.write_text(f"incoming/{version}/build-manifest.json", json.dumps({
+            "version": version, "artifacts": hashes,
+        }))
+        return release
+
+    def install(version, *, handover=False, full_verify=False, mismatched_checkout=False):
+        env = dict(tree.env, SANDBOX_ROOT=str(sandbox.root), COORDINATOR_PYTHON=str(coordinator_python))
+        if not full_verify:
+            env["RELEASE_VERIFY_CMD"] = str(verifier)
+        release = stage(version)
+        if mismatched_checkout:
+            tool_path = release / "tools/verify_release.py"
+            tool_path.write_text(tool_path.read_text() + "\n# differs from caller\n")
+            manifest_path = release / "build-manifest.json"
+            manifest = json.loads(manifest_path.read_text())
+            manifest["artifacts"]["tools/verify_release.py"] = hashlib.sha256(tool_path.read_bytes()).hexdigest()
+            manifest_path.write_text(json.dumps(manifest))
+        options = ["--handover-legacy"] if handover else []
+        return subprocess.run(
+            [*FAKE_ROOT_PREFIX, "bash", str(SCRIPT), "--prefix", str(tree.app_prefix),
+             "--release-stage", str(release), "--version", version, *options],
+            env=env, text=True, capture_output=True, timeout=20,
+        )
+
+    try:
+        mismatch = install("1.0.0", handover=True, mismatched_checkout=True)
+        assert mismatch.returncode != 0
+        assert "release stage differs from trusted installer checkout: tools/verify_release.py" in mismatch.stderr
+        assert not (tree.app_prefix / "releases/1.0.0").exists()
+        assert f"systemctl stop {LEGACY_UNIT}" not in _calls(tree)
+        forged = install("1.0.0", handover=True, full_verify=True)
+        assert forged.returncode != 0
+        assert "FAIL:" in forged.stdout
+        assert not (tree.app_prefix / "releases/1.0.0").exists()
+        assert f"systemctl stop {LEGACY_UNIT}" not in _calls(tree)
+        fake_bin = tmp_path / "fake-bin"
+        _write_stub(fake_bin, "getent", "#!/bin/sh\nexit 1\n")
+        _write_stub(fake_bin, "groupadd", "#!/bin/sh\nexit 1\n")
+        group_failed = install("1.0.0", handover=True)
+        assert group_failed.returncode != 0
+        assert not (tree.app_prefix / "releases/1.0.0").exists()
+        assert not (tree.app_prefix / "current").exists()
+        assert (tree.systemd_state / f"{LEGACY_UNIT}.active").exists()
+        assert f"systemctl stop {LEGACY_UNIT}" not in _calls(tree)
+        _write_stub(fake_bin, "getent", SIMPLE_STUB)
+        _write_stub(fake_bin, "groupadd", SIMPLE_STUB)
+        tree.env["FAKE_FAIL_REQUIRED_GPU"] = "1"
+        rejected = install("1.0.0", handover=True)
+        assert rejected.returncode != 0
+        assert not (tree.app_prefix / "current").exists()
+        assert not (tree.app_prefix / "releases/1.0.0").exists()
+        assert (tree.systemd_state / f"{LEGACY_UNIT}.active").exists(), (rejected.stdout, rejected.stderr, _calls(tree))
+        assert not (tree.systemd_state / f"{NEW_UNIT}.enabled").exists()
+        assert not (tree.unit_dir / NEW_UNIT).exists()
+        assert not (pathlib.Path(tree.env["ICON_DIR"]) / "io.github.radeontune.RadeonTune.svg").exists()
+        assert not (pathlib.Path(tree.env["DESKTOP_DIR"]) / "io.github.radeontune.RadeonTune.desktop").exists()
+        assert not tree.dropin.exists()
+        assert _control(tree) == "on"
+        tree.env.pop("FAKE_FAIL_REQUIRED_GPU")
+        tree.fail_file.write_text(f"disable {LEGACY_UNIT}\n")
+        disable_failed = install("1.0.0", handover=True)
+        assert disable_failed.returncode != 0
+        assert not (tree.app_prefix / "current").exists()
+        assert not (tree.app_prefix / "releases/1.0.0").exists()
+        assert (tree.systemd_state / f"{LEGACY_UNIT}.active").exists()
+        assert (tree.systemd_state / f"{LEGACY_UNIT}.enabled").exists()
+        assert not (tree.systemd_state / f"{NEW_UNIT}.active").exists()
+        assert not (tree.systemd_state / f"{NEW_UNIT}.enabled").exists()
+        assert not tree.dropin.exists()
+        assert _control(tree) == "on"
+        tree.fail_file.write_text("")
+        first = install("1.0.0", handover=True)
+        assert first.returncode == 0, first.stderr
+        assert os.readlink(tree.app_prefix / "current") == "releases/1.0.0"
+        assert f"{tree.app_prefix}/current/venv/bin/python" in (tree.unit_dir / NEW_UNIT).read_text()
+        assert "# staged-version: 1.0.0" in (tree.unit_dir / NEW_UNIT).read_text()
+        assert "<!-- staged-version: 1.0.0 -->" in (pathlib.Path(tree.env["ICON_DIR"]) / "io.github.radeontune.RadeonTune.svg").read_text()
+        assert "# staged-version: 1.0.0" in (pathlib.Path(tree.env["DESKTOP_DIR"]) / "io.github.radeontune.RadeonTune.desktop").read_text()
+        assert not (tree.systemd_state / f"{LEGACY_UNIT}.active").exists()
+        assert not (tree.systemd_state / f"{LEGACY_UNIT}.enabled").exists()
+        assert _control(tree) == "on"
+        icon_dir = pathlib.Path(tree.env["ICON_DIR"])
+        desktop_dir = pathlib.Path(tree.env["DESKTOP_DIR"])
+        icon_path = icon_dir / "io.github.radeontune.RadeonTune.svg"
+        desktop_path = desktop_dir / "io.github.radeontune.RadeonTune.desktop"
+        previous_icon = icon_path.read_bytes()
+        previous_desktop = desktop_path.read_bytes()
+        _write_stub(fake_bin, "sed", '#!/usr/bin/env bash\nif [[ "$*" == *".desktop"* ]]; then exit 1; fi\nexec /usr/bin/sed "$@"\n')
+        desktop_failed = install("1.4.0")
+        assert desktop_failed.returncode != 0
+        assert os.readlink(tree.app_prefix / "current") == "releases/1.0.0"
+        assert icon_path.read_bytes() == previous_icon
+        assert desktop_path.read_bytes() == previous_desktop
+        assert not (tree.app_prefix / "releases/1.4.0").exists()
+        assert (tree.systemd_state / f"{NEW_UNIT}.active").exists()
+        (fake_bin / "sed").unlink()
+        shutil.rmtree(icon_dir)
+        icon_dir.write_text("blocks icon installation")
+        asset_failed = install("1.3.0")
+        assert asset_failed.returncode != 0
+        assert os.readlink(tree.app_prefix / "current") == "releases/1.0.0"
+        assert not (tree.app_prefix / "releases/1.3.0").exists()
+        assert (tree.systemd_state / f"{NEW_UNIT}.active").exists()
+        icon_dir.unlink()
+        icon_dir.mkdir(parents=True)
+        second = install("1.1.0")
+        assert second.returncode == 0, second.stderr
+        assert os.readlink(tree.app_prefix / "current") == "releases/1.1.0"
+        failed = install("1.2.0")
+        assert failed.returncode != 0
+        assert os.readlink(tree.app_prefix / "current") == "releases/1.1.0"
+        assert (tree.systemd_state / f"{NEW_UNIT}.active").exists()
+        assert "staged-version: 1.1.0" in icon_path.read_text()
+        assert "staged-version: 1.1.0" in desktop_path.read_text()
+        receipt = json.loads((tree.app_prefix / "last-receipt.json").read_text())
+        assert receipt["status"] == "installed"
+        assert receipt["version"] == "1.1.0"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
 
 
 def test_no_hardcoded_sysfs_path_outside_the_override():
@@ -567,6 +865,17 @@ def test_handover_success_keeps_the_hold_and_retires_the_legacy_unit(tmp_path):
 
 
 @requires_root_sim
+def test_failed_legacy_disable_aborts_and_restores_single_owner(tmp_path):
+    tree = _make_tree(tmp_path, legacy_active=True, legacy_enabled=True, legacy_present=True)
+    tree.fail_file.write_text(f"disable {LEGACY_UNIT}\n")
+
+    result = _run(tree, ["--handover-legacy"], as_root=True)
+
+    _assert_failed_closed(tree, result, result.stdout + result.stderr)
+    assert not (tree.systemd_state / f"{NEW_UNIT}.enabled").exists()
+
+
+@requires_root_sim
 def test_handover_with_an_inactive_legacy_unit_needs_no_dropin(tmp_path):
     """Enabled-but-not-running: there is no hold to preserve, so the
     transaction only has to retire the unit after the replacement is ready."""
@@ -712,7 +1021,7 @@ def test_interrupting_the_readiness_wait_rolls_back(tmp_path):
     tree.env["READINESS_TIMEOUT_S"] = "20"
     prefix = list(FAKE_ROOT_PREFIX)
     proc = subprocess.Popen(
-        [*prefix, "bash", str(SCRIPT), "--prefix", str(tree.app_prefix), "--handover-legacy"],
+        [*prefix, "bash", str(SCRIPT), "--source-dev", "--prefix", str(tree.app_prefix), "--handover-legacy"],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,

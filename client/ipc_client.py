@@ -26,7 +26,9 @@ from PySide6.QtCore import QObject, QThread, Signal, Slot
 
 from shared.protocol import (
     DaemonInfo,
+    ERROR_INCOMPATIBLE_PROTOCOL,
     GpuState,
+    HelloResult,
     JsonRpcError,
     METHOD_HELLO,
     METHOD_SUBSCRIBE,
@@ -35,18 +37,21 @@ from shared.protocol import (
     NOTIFY_STATE_CHANGED,
     NOTIFY_TELEMETRY,
     NOTIFY_WATCHDOG,
+    PROTOCOL_VERSION,
     TelemetrySample,
     decode,
     encode,
     is_error,
     is_notification,
     make_request,
+    protocol_major,
 )
+from shared.version import __version__
 
 log = logging.getLogger("client.ipc")
 
-#: Reported to the daemon's `hello` handler; kept in sync with pyproject.toml.
-CLIENT_VERSION = "0.1.0"
+#: Reported to the daemon's `hello` handler from the shared release identity.
+CLIENT_VERSION = __version__
 CLIENT_NAME = "radeontune"
 
 #: Default per-request response timeout, in seconds.
@@ -95,13 +100,14 @@ class AsyncIpcClient:
         self.endpoint = endpoint
         self.client_name = client_name
         self.version = version
+        self.protocol_version = PROTOCOL_VERSION
         self.on_notification = on_notification
         self.request_timeout = request_timeout
         self.backoff_min = backoff_min
         self.backoff_max = backoff_max
 
         self.connected = False
-        self.last_daemon_info: DaemonInfo | None = None
+        self.last_daemon_info: HelloResult | None = None
 
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
@@ -113,24 +119,14 @@ class AsyncIpcClient:
 
     # -- connection lifecycle ------------------------------------------
 
-    async def _open_connection(self) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    async def _open_connection(self) -> tuple[Any, Any]:
         if sys.platform == "win32":
-            loop = asyncio.get_running_loop()
-            if hasattr(loop, "connect_pipe"):
-                reader = asyncio.StreamReader(loop=loop)
-                protocol = asyncio.StreamReaderProtocol(reader, loop=loop)
-                transport, _ = await loop.connect_pipe(lambda: protocol, self.endpoint)  # type: ignore[attr-defined]
-                writer = asyncio.StreamWriter(transport, protocol, reader, loop)
-                return reader, writer
-            # Documented fallback: only taken on win32, only when this
-            # Python build's Proactor loop lacks connect_pipe. Mirrors
-            # daemon.ipc_server's loopback-TCP fallback; in that mode the
-            # endpoint string is "host:port" instead of a pipe path.
-            host, port_str = self.endpoint.rsplit(":", 1)
-            return await asyncio.open_connection(host=host, port=int(port_str))
+            from client.windows_pipe import open_windows_pipe
+
+            return await open_windows_pipe(self.endpoint, timeout=self.request_timeout)
         return await asyncio.open_unix_connection(path=self.endpoint)
 
-    async def connect(self, timeout: float | None = None) -> DaemonInfo:
+    async def connect(self, timeout: float | None = None) -> HelloResult:
         """Open a connection and perform the `hello` handshake. Raises on
         any failure to connect or on a `hello` error/timeout."""
         reader, writer = await asyncio.wait_for(self._open_connection(), timeout=timeout or self.request_timeout)
@@ -142,16 +138,35 @@ class AsyncIpcClient:
         try:
             result = await self.request(
                 METHOD_HELLO,
-                {"client": self.client_name, "version": self.version},
+                {
+                    "client": self.client_name,
+                    "version": self.version,
+                    "protocol": self.protocol_version,
+                    "capabilities": {},
+                },
                 timeout=timeout,
             )
+            info = HelloResult.from_dict(result)
+            if info.protocol_major != protocol_major(self.protocol_version):
+                raise JsonRpcError(
+                    ERROR_INCOMPATIBLE_PROTOCOL,
+                    f"client protocol {self.protocol_version} is incompatible with daemon protocol {info.protocol}",
+                    {"client_protocol": self.protocol_version, "daemon_protocol": info.protocol},
+                )
         except BaseException:
             await self.close()
             raise
-        info = DaemonInfo.from_dict(result)
         self.last_daemon_info = info
         self.connected = True
         return info
+
+    def supports(self, name: str, min_version: int = 1) -> bool:
+        """Whether the connected daemon negotiated an optional capability."""
+        return bool(
+            self.connected
+            and self.last_daemon_info is not None
+            and self.last_daemon_info.supports(name, min_version)
+        )
 
     async def _read_loop(self) -> None:
         try:
@@ -508,6 +523,29 @@ class IpcBridge(QObject):
                     self._invoke_result.emit(on_result, result)
 
         asyncio.run_coroutine_threadsafe(_do(), loop)
+
+    def call_sync(
+        self,
+        method: str,
+        params: dict | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        """Run a JSON-RPC request and block until the IO thread answers.
+
+        Returns the result, or raises on any failure (not connected,
+        timeout, or a daemon error). Use this from a synchronous context
+        (e.g. a daemon-backed profile applier) where the caller wants the
+        answer inline rather than via a queued callback.
+        """
+        loop = self._thread.loop
+        client = self._client
+        if client is None or loop is None or not loop.is_running():
+            raise ConnectionError("not connected to tunerd")
+
+        future = asyncio.run_coroutine_threadsafe(
+            client.request(method, params or {}, timeout=timeout), loop
+        )
+        return future.result()
 
     def call_operation(
         self,

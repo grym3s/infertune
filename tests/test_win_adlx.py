@@ -586,3 +586,146 @@ def test_map_points_to_states_expands_to_more_states():
     # non-decreasing pwm preserved
     pwms = [p[1] for p in mapped]
     assert pwms == sorted(pwms)
+
+
+# ---------------------------------------------------------------------------
+# Windows beta capability and unavailable-value reporting
+# ---------------------------------------------------------------------------
+
+
+def test_missing_dll_discovery_has_a_reason(monkeypatch):
+    def missing():
+        raise FileNotFoundError(w.DLL_NAME)
+
+    monkeypatch.setattr(w, "_load_binding", missing)
+    capability = w.discover_adlx_capability()
+    assert capability.supported is False
+    assert w.DLL_NAME in capability.reason
+
+
+def test_driver_binding_capability_reuses_loaded_adlx(fake_binding, driver, monkeypatch):
+    driver.list_gpus()
+
+    def unexpected_second_load():
+        raise AssertionError("ADLX must not initialize a second time")
+
+    monkeypatch.setattr(w, "_load_binding", unexpected_second_load)
+    capability = driver.binding_capability()
+    assert capability.supported is True
+    assert capability.reason is None
+
+
+def test_dll_dependency_load_error_keeps_discovery_empty_with_reason(monkeypatch):
+    def broken_loader():
+        raise OSError("dependent runtime DLL missing")
+
+    monkeypatch.setattr(w, "_load_binding", broken_loader)
+    driver = w.WinAdlxDriver()
+    assert driver.list_gpus() == []
+    capability = driver.binding_capability()
+    assert capability.supported is False
+    assert "dependent runtime DLL missing" in capability.reason
+
+
+def test_capabilities_keep_telemetry_when_fan_and_power_are_unsupported(fake_binding, driver):
+    fake_binding._ranges["0"]["power_cap_w"] = None
+    fake_binding._ranges["0"]["fan_points"] = 0
+    capabilities = driver.get_capabilities("0")
+    assert capabilities["telemetry"] == {"supported": True, "reason": None}
+    assert capabilities["voltage"] == {"supported": True, "reason": None}
+    assert capabilities["power"]["supported"] is False
+    assert "power" in capabilities["power"]["reason"].lower()
+    assert capabilities["fan"]["supported"] is False
+    assert "fan" in capabilities["fan"]["reason"].lower()
+
+
+def test_unsupported_ranges_are_null_with_reasons_not_zero(fake_binding, driver):
+    fake_binding._ranges["0"]["power_cap_w"] = None
+    fake_binding._ranges["0"]["voltage_offset_mv"] = None
+    fake_binding._ranges["0"]["clock_offset_mhz"] = None
+    limits = driver.get_limits("0")
+    assert limits.power_cap_w.min is None
+    assert limits.power_cap_w.max is None
+    assert limits.voltage_offset_mv.min is None
+    assert limits.voltage_offset_mv.max is None
+    assert limits.clock_offset_mhz is None
+    assert "power_cap_w" in limits.unknown_reasons
+    assert "voltage_offset_mv" in limits.unknown_reasons
+    assert "clock_offset_mhz" in limits.unknown_reasons
+
+
+def test_missing_tuning_service_keeps_gpu_and_telemetry(fake_binding, driver, monkeypatch):
+    def unsupported_ranges(native):
+        raise Unsupported("ADLX tuning service unavailable")
+
+    monkeypatch.setattr(fake_binding, "get_ranges", unsupported_ranges)
+    gpu = driver.list_gpus()[0]
+    assert gpu.supports.power_cap is False
+    assert gpu.supports.fan_control is False
+    assert driver.read_telemetry("0").power_w == 210.3
+    capabilities = driver.get_capabilities("0")
+    assert capabilities["telemetry"]["supported"] is True
+    assert capabilities["power"]["supported"] is False
+    assert "tuning service unavailable" in capabilities["power"]["reason"]
+
+
+def test_unsupported_read_back_remains_unknown_not_zero(fake_binding, driver, monkeypatch):
+    monkeypatch.setattr(fake_binding, "get_power_cap_w", lambda native: None)
+    monkeypatch.setattr(fake_binding, "get_voltage_offset_mv", lambda native: None)
+    state = driver.get_state("0")
+    assert state.power_cap_w is None
+    assert state.voltage_offset_mv is None
+    assert state.stock is False
+
+
+def test_telemetry_failure_does_not_hide_supported_tuning(fake_binding, driver, monkeypatch):
+    def unsupported_metrics(native):
+        raise Unsupported("ADLX metrics unavailable")
+
+    monkeypatch.setattr(fake_binding, "get_metrics", unsupported_metrics)
+    capabilities = driver.get_capabilities("0")
+    assert capabilities["telemetry"] == {
+        "supported": False, "reason": "ADLX metrics unavailable",
+    }
+    assert capabilities["power"] == {"supported": True, "reason": None}
+
+
+def test_capability_does_not_claim_power_write_when_read_back_is_unavailable(fake_binding, driver, monkeypatch):
+    def unreadable_power(native):
+        raise Unsupported("ADLX power read-back unavailable")
+
+    monkeypatch.setattr(fake_binding, "get_power_cap_w", unreadable_power)
+    capabilities = driver.get_capabilities("0")
+    assert capabilities["power"] == {
+        "supported": False, "reason": "ADLX power read-back unavailable",
+    }
+    assert capabilities["telemetry"]["supported"] is True
+    assert capabilities["voltage"]["supported"] is True
+
+
+def test_native_binding_missing_tuning_service_has_unknown_ranges():
+    binding = object.__new__(w._CtypesAdlxBinding)
+    binding._tuning = None
+    ranges = binding.get_ranges(object())
+    assert ranges["power_cap_w"] is None
+    assert ranges["fan_pwm_pct"] is None
+    assert "tuning service" in ranges["range_reasons"]["power_cap_w"].lower()
+
+
+def test_native_binding_missing_monitoring_service_reports_unsupported():
+    binding = object.__new__(w._CtypesAdlxBinding)
+    binding._perf = None
+    with pytest.raises(Unsupported, match="monitoring service"):
+        binding.get_metrics(object())
+
+
+def test_native_binding_one_unsupported_range_does_not_hide_other_domains(monkeypatch):
+    binding = object.__new__(w._CtypesAdlxBinding)
+    binding._tuning = object()
+    monkeypatch.setattr(binding, "_manual_power", lambda native: (_ for _ in ()).throw(Unsupported("power unavailable")))
+    monkeypatch.setattr(binding, "_manual_gfx", lambda native: None)
+    monkeypatch.setattr(binding, "_manual_fan", lambda native: None)
+    ranges = binding.get_ranges(object())
+    assert ranges["power_cap_w"] is None
+    assert ranges["range_reasons"]["power_cap_w"] == "power unavailable"
+    assert ranges["fan_points"] == 0

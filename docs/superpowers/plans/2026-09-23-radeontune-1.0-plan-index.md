@@ -1,5 +1,10 @@
 # RadeonTune 1.0 Implementation Plan Index
 
+RadeonTune is the broader app in the owner's InferTune AMD Radeon AI workload
+tuning product. The installed `r9700-tunerd` is its earlier R9700-specific
+implementation and remains a separate hardware owner until the release
+handover in plan 8.
+
 **Approved design:** `docs/superpowers/specs/2026-09-23-radeontune-ai-first-1.0-design.md`
 
 Execute these plans in order. Each slice must pass its focused tests and the

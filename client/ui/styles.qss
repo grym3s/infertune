@@ -487,3 +487,22 @@ QScrollBar::handle:horizontal {
 QScrollBar::handle:horizontal:hover {
     background: {{ACCENT}};
 }
+
+/* A focus boundary must stay visible over ordinary, accent, and error tones. */
+QPushButton:focus, QPushButton#AccentButton:focus, QPushButton#TextButton:focus,
+QComboBox:focus, QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus,
+QTableWidget:focus, QTableView:focus, QListView:focus,
+QPlainTextEdit:focus, QTextEdit:focus, QScrollArea:focus,
+QCheckBox:focus, QSlider:focus, QListWidget#SidebarNav:focus,
+QWidget#FanCurveEditor:focus {
+    border: 2px solid {{TEXT}};
+}
+
+QLabel#VerificationLine:focus {
+    border: 2px solid {{TEXT}};
+}
+
+/* The light ring loses contrast against the orange call-to-action fill. */
+QPushButton#AccentButton:focus {
+    border: 2px solid {{BG_RAIL}};
+}

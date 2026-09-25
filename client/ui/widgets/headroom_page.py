@@ -35,6 +35,7 @@ from ...headroom import (
     assess_from_status,
     format_bytes,
 )
+from ..accessibility import name_control, set_status_text, set_tab_chain
 
 log = logging.getLogger("client.ui.headroom_page")
 
@@ -81,6 +82,7 @@ class HeadroomPage(QWidget):
     def set_gpu(self, gpu: str) -> None:
         """Re-target the page at `gpu`; the next `set_status` renders it."""
         self._gpu = gpu
+        self.refresh_button.setAccessibleDescription(f"Read VRAM headroom for GPU {gpu}")
 
     @property
     def gpu(self) -> str | None:
@@ -94,7 +96,7 @@ class HeadroomPage(QWidget):
         self._bridge.call(METHOD_DAEMON_STATUS, {}, self.set_status, self._on_error)
 
     def _on_error(self, message: str) -> None:
-        self.status_label.setText(f"error: {message}")
+        set_status_text(self.status_label, f"error: {message}")
 
     # -- UI construction ---------------------------------------------------
 
@@ -124,6 +126,7 @@ class HeadroomPage(QWidget):
         self.table.setHorizontalHeaderLabels(("Metric", "Value"))
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.setTabKeyNavigation(False)
         self.table.verticalHeader().setVisible(False)
         for row, name in enumerate(_ROWS):
             metric_item = QTableWidgetItem(name)
@@ -144,6 +147,13 @@ class HeadroomPage(QWidget):
         layout.addWidget(self.note_label)
 
         layout.addStretch(1)
+        name_control(self.refresh_button, "Refresh GPU headroom", f"Read VRAM headroom for GPU {self._gpu or 'selected GPU'}")
+        name_control(self.table, "VRAM headroom metrics", "Read daemon-reported VRAM, GTT, and hold metrics")
+        self.status_label.setAccessibleName("Headroom status")
+        self.reason_label.setAccessibleName("Headroom verdict")
+        set_status_text(self.status_label, self.status_label.text())
+        set_status_text(self.reason_label, self.reason_label.text())
+        set_tab_chain(self.refresh_button, self.table)
 
     # -- rendering ---------------------------------------------------------
 
@@ -181,20 +191,20 @@ class HeadroomPage(QWidget):
         self._set_row("Hold active", self._hold_text(entry))
         self._set_row("Verdict", assessment.verdict)
 
-        self.reason_label.setText(assessment.reason)
+        set_status_text(self.reason_label, assessment.reason)
 
         if block is None:
-            self.status_label.setText(
+            set_status_text(self.status_label,
                 "The daemon did not report an eviction_guard block (an older daemon may "
                 "not send it)."
             )
         elif gpu is None:
-            self.status_label.setText(
+            set_status_text(self.status_label,
                 "The eviction guard has not reported any per-GPU measurements yet."
             )
         else:
             enabled_text = self._enabled_text(block)
-            self.status_label.setText(f"GPU {gpu}; eviction guard {enabled_text}.")
+            set_status_text(self.status_label, f"GPU {gpu}; eviction guard {enabled_text}.")
 
     def _select_entry(self, status: dict):
         """Return (guard block, this GPU's entry, gpu id) from a status dict.

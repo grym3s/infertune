@@ -9,16 +9,20 @@ reset_defaults, daemon_status, and shutdown authorization.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import os
+import threading
 
 import pytest
 
 from daemon.drivers import select_driver
 from daemon.ipc_server import IpcServer
+from daemon.readiness import PROBE_VERSION
 from daemon.state import DaemonState
 from daemon.watchdog import Watchdog
-from shared.protocol import ERROR_OUT_OF_RANGE, ERROR_UNAUTHORIZED
+from shared.protocol import ERROR_INCOMPATIBLE_PROTOCOL, ERROR_OUT_OF_RANGE, ERROR_UNAUTHORIZED, PROTOCOL_VERSION
+from shared.version import __version__
 
 
 class RpcClient:
@@ -101,8 +105,21 @@ async def test_hello(daemon_env):
     assert "result" in resp
     info = resp["result"]
     assert info["name"] == "tunerd"
+    assert info["version"] == PROBE_VERSION == __version__
     assert info["mock"] is True
     assert info["driver"] == "mock"
+    assert info["protocol"] == PROTOCOL_VERSION
+    assert info["capabilities"]["runtime_evidence"] == 1
+    client.writer.close()
+
+
+@pytest.mark.asyncio
+async def test_hello_rejects_major_mismatch_before_mutation(daemon_env):
+    server, driver, socket_path, gpu_ids, stopped = daemon_env
+    client = await _connect(socket_path)
+    response = await client.call("hello", {"client": "pytest", "version": "1.0", "protocol": "2.0"})
+    assert response["error"]["code"] == ERROR_INCOMPATIBLE_PROTOCOL
+    assert response["error"]["data"] == {"client_protocol": "2.0", "daemon_protocol": PROTOCOL_VERSION}
     client.writer.close()
 
 
@@ -122,6 +139,26 @@ async def test_list_gpus_and_limits_and_state(daemon_env):
     state_resp = await client.call("get_state", {"gpu": gpu})
     assert state_resp["result"]["gpu"] == gpu
     assert state_resp["result"]["stock"] is True
+    client.writer.close()
+
+
+@pytest.mark.asyncio
+async def test_list_gpus_exposes_driver_operation_reasons(daemon_env):
+    server, driver, socket_path, gpu_ids, stopped = daemon_env
+    driver.get_capabilities = lambda gpu: {"fan": {"supported": False, "reason": "fan API unavailable"}}
+    client = await _connect(socket_path)
+    response = await client.call("list_gpus")
+    assert response["result"][0]["capabilities"]["fan"] == {"supported": False, "reason": "fan API unavailable"}
+    client.writer.close()
+
+
+@pytest.mark.asyncio
+async def test_daemon_status_exposes_driver_binding_failure(daemon_env):
+    server, driver, socket_path, gpu_ids, stopped = daemon_env
+    driver.binding_capability = lambda: dataclasses.make_dataclass("Binding", [("supported", bool), ("reason", str)])(False, "amdadlx64.dll missing")
+    client = await _connect(socket_path)
+    response = await client.call("daemon_status")
+    assert response["result"]["driver_capability"] == {"supported": False, "reason": "amdadlx64.dll missing"}
     client.writer.close()
 
 
@@ -212,6 +249,93 @@ async def test_apply_profile_and_reset_defaults(daemon_env):
     assert reset["result"]["voltage_offset_mv"] == 0
     assert reset["result"]["stock"] is True
     client.writer.close()
+
+
+@pytest.mark.asyncio
+async def test_get_state_waits_for_disconnected_client_apply_to_finish(daemon_env):
+    server, driver, socket_path, gpu_ids, stopped = daemon_env
+    gpu = gpu_ids[0]
+    client = await _connect(socket_path)
+    profiles = (await client.call("list_profiles"))["result"]
+    efficiency = next(profile for profile in profiles if profile["name"] == "Efficiency")
+    started = threading.Event()
+    release = threading.Event()
+    original = driver.set_voltage_offset
+
+    def delayed_voltage(*args, **kwargs):
+        started.set()
+        if not release.wait(3):
+            raise TimeoutError("test never released delayed mutation")
+        return original(*args, **kwargs)
+
+    driver.set_voltage_offset = delayed_voltage
+    apply_task = asyncio.create_task(client.call("apply_profile", {"gpu": gpu, "profile": efficiency}))
+    try:
+        assert await asyncio.to_thread(started.wait, 1)
+        client.writer.close()
+        await client.writer.wait_closed()
+        apply_task.cancel()
+        await asyncio.gather(apply_task, return_exceptions=True)
+
+        next_client = await _connect(socket_path)
+        read_task = asyncio.create_task(next_client.call("get_state", {"gpu": gpu}))
+        await asyncio.sleep(0.05)
+        assert not read_task.done(), "get_state must wait while prior apply can still change hardware"
+        release.set()
+        read_back = await asyncio.wait_for(read_task, timeout=2)
+        assert read_back["result"]["voltage_offset_mv"] == -100
+        assert server.state.last_applied(gpu).voltage_offset_mv == -100
+        next_client.writer.close()
+    finally:
+        release.set()
+
+
+@pytest.mark.asyncio
+async def test_stop_drains_active_mutation_and_rejects_queued_write(daemon_env):
+    server, driver, socket_path, gpu_ids, stopped = daemon_env
+    gpu = gpu_ids[0]
+    first_client = await _connect(socket_path)
+    second_client = await _connect(socket_path)
+    started = threading.Event()
+    release = threading.Event()
+    second_wrote = threading.Event()
+    original_power = driver.set_power_cap
+    original_voltage = driver.set_voltage_offset
+
+    def held_power(*args, **kwargs):
+        started.set()
+        if not release.wait(3):
+            raise TimeoutError("test never released first mutation")
+        return original_power(*args, **kwargs)
+
+    def counted_voltage(*args, **kwargs):
+        second_wrote.set()
+        return original_voltage(*args, **kwargs)
+
+    driver.set_power_cap = held_power
+    driver.set_voltage_offset = counted_voltage
+    first = asyncio.create_task(first_client.call("set_power_cap", {"gpu": gpu, "watts": 200.0}))
+    second = None
+    try:
+        assert await asyncio.to_thread(started.wait, 1)
+        second = asyncio.create_task(second_client.call("set_voltage_offset", {"gpu": gpu, "mv": -50}))
+        await asyncio.sleep(0.05)
+        assert not second.done(), "second mutation must be queued behind the active one"
+        stopping = asyncio.create_task(server.stop())
+        await asyncio.sleep(0.05)
+        assert not stopping.done(), "stop must wait for the active hardware write"
+        release.set()
+        await asyncio.wait_for(stopping, timeout=2)
+        await asyncio.sleep(0.05)
+        assert not second_wrote.is_set(), "queued write must not start after shutdown begins"
+        applied = server.state.last_applied(gpu)
+        assert applied is not None and applied.power_cap_w == 200.0
+        assert applied.voltage_offset_mv == 0
+    finally:
+        release.set()
+        first_client.writer.close()
+        second_client.writer.close()
+        await asyncio.gather(first, *([second] if second is not None else []), return_exceptions=True)
 
 
 @pytest.mark.asyncio

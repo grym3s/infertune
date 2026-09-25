@@ -608,10 +608,21 @@ class StatusChip(QWidget):
 
         layout.addWidget(self.dot)
         layout.addWidget(self.label)
+        self.set_text(text)
         self.set_tone(tone)
 
     def set_text(self, text: str) -> None:
         self.label.setText(text)
+        if text:
+            self.setAccessibleName(text)
+            self.setAccessibleDescription(f"Status: {text}")
+            self.dot.setAccessibleName("Status indicator")
+            self.dot.setAccessibleDescription(f"Status: {text}")
+        else:
+            self.setAccessibleName("")
+            self.setAccessibleDescription("")
+            self.dot.setAccessibleName("")
+            self.dot.setAccessibleDescription("")
 
     def text(self) -> str:
         return self.label.text()

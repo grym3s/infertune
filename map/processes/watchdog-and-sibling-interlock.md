@@ -15,7 +15,8 @@ produces:
 # Watchdog startup and sibling-daemon interlock
 
 Before RadeonTune selects a hardware driver, it refuses real startup when the
-external `r9700-tunerd` is live; a permitted startup then arms the watchdog.
+earlier InferTune `r9700-tunerd` implementation is live; a permitted startup
+then arms the watchdog.
 
 ## Input → Movement → Output
 
@@ -58,7 +59,7 @@ state file alone cannot identify a live sibling, so it is corroboration only.
 
 - **Hits:** real daemon startup, GPU-owner safety, mock startup behavior,
   watchdog availability, IPC lifecycle, and operator diagnostics.
-- **Does not hit:** lifecycle of external `r9700-tunerd`, its state format, or
+- **Does not hit:** lifecycle of the predecessor `r9700-tunerd`, its state format, or
   a claim that an override/mocked test safely co-runs real hardware daemons.
 
 ## Surfaces
@@ -67,7 +68,7 @@ state file alone cannot identify a live sibling, so it is corroboration only.
 |---|---|
 | `tunerd` | owns the refusal, override, and local watchdog composition |
 | sibling detector | reads systemd, procfs, and corroborating state only |
-| `r9700-tunerd` | external competing owner; never launched/stopped here |
+| `r9700-tunerd` | predecessor hardware owner; never launched/stopped here |
 | watchdog/IPC | starts only after the local startup path is allowed |
 
 ## See

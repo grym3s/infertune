@@ -2,8 +2,8 @@
 type: process
 universe: live
 status: verified
-verified_at: 2026-09-23
-branch: feat/pm-safe-vram-and-model-discovery
+verified_at: 2026-09-26
+branch: main
 consumes:
   - ../objects/delivery/test-and-acceptance-evidence.md
   - ../objects/runtime/hardware-driver-boundary.md
@@ -21,10 +21,9 @@ captured, not when a lower class passes.
 
 The input is a developer or release owner requesting confidence in a behavior.
 The configured test suite exercises unit, mock-driver/fake-sysfs, offscreen UI,
-and simulated-root packaging paths. Its output is evidence for only the path
-run; current source has no automatic bridge that upgrades that output into an
-installed-service, physical Linux GPU, or physical Windows/ADLX acceptance
-result.
+and simulated-root packaging paths. A hash-linked acceptance ledger records
+the outcome of each gate, while pending installed-service, physical Linux GPU,
+and physical Windows/ADLX gates remain unpassed.
 
 ## Why this shape
 
@@ -48,10 +47,13 @@ Windows proof would make a release claim stronger than its evidence.
    `tests/test_packaging_uninstall.py:285-314` exercise an isolated simulated
    root, including scoped removals. This produces script-behavior evidence, not
    host installation, service, ownership, or permission evidence.
-5. `docs/superpowers/specs/2026-09-23-radeontune-ai-first-1.0-design.md:269-282`
-   names installed service/socket/permission and physical Linux/Windows classes
-   separately. They require separately captured acceptance artifacts; no cited
-   test code creates them.
+5. `tools/build_release.py` assembles a clean-commit candidate and
+   `tools/verify_release.py` checks its provenance. `tests/package_sandbox.py`
+   exercises the isolated lifecycle. `tests/ui_acceptance.py` captures 100%,
+   150%, and 200% offscreen layouts.
+6. `shared/acceptance.py` and `tools/live_acceptance.py` write append-only,
+   hash-linked receipts and reject skipped gates. The physical and final host
+   runners remain pending until their actual maintenance and install windows.
 
 ## If you change this
 
@@ -60,7 +62,7 @@ Windows proof would make a release claim stronger than its evidence.
   `docs/ARCHITECTURE.md:69-76`).
 - **Does not hit:** a host install, systemd service, real GPU mutation,
   physical telemetry correlation, hardware fallback, or Windows/ADLX behavior.
-  Passing tests cannot reinstate RadeonTune or satisfy a release gate.
+  Passing tests cannot reinstate RadeonTune or satisfy a physical release gate.
 
 ## Surfaces
 
@@ -73,5 +75,6 @@ Windows proof would make a release claim stronger than its evidence.
 ## See
 
 - Objects: [test and acceptance evidence](../objects/delivery/test-and-acceptance-evidence.md), [hardware/driver boundary](../objects/runtime/hardware-driver-boundary.md)
-- Source: `tests/test_full_app.py:48`, `tests/test_packaging_uninstall.py:285`
+- Source: `tests/test_full_app.py`, `tests/package_sandbox.py`
+- Source: `shared/acceptance.py`, `tools/live_acceptance.py`
 - Acceptance model: `docs/superpowers/specs/2026-09-23-radeontune-ai-first-1.0-design.md:267`

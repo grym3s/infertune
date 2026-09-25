@@ -38,7 +38,7 @@ nonempty artifact map and the gate's minimum evidence class.
 Read-only maintenance preparation:
 
 ```sh
-python tools/live_acceptance.py preflight --run-root "$RUN_ROOT" --out "$RUN_ROOT/maintenance-preflight.json"
+python tools/live_acceptance.py preflight --run-root "$RUN_ROOT" --out "$RUN_ROOT/preflight-physical.json"
 python tools/physical_linux_matrix.py --run-root "$RUN_ROOT" --artifact build/release/1.0.0
 python tools/final_host_lifecycle.py --run-root "$RUN_ROOT" --artifact build/release/1.0.0
 ```
@@ -52,7 +52,9 @@ appears installed. It does not stop services or open a GPU device.
 For a later approved maintenance window, `maintenance` requires both the
 preflight JSON and a separate operator approval JSON. The approval must have
 `approved: true`, a nonempty `operator`, and
-`owner_receipt_sha256` equal to the preflight file hash. The wrapper confirms
+`owner_receipt_sha256` equal to the preflight file hash. It also pins the exact
+child command and the artifact manifest and workload spec hashes, with a
+short expiry. The wrapper confirms
 the same systemd unit and PID, stops the owner, proves it stopped, runs one
 child, and restores and health-checks the owner after success, failure, TERM,
 or cancellation. It passes a signed, short lived exclusive-window receipt to
@@ -61,6 +63,191 @@ handover also requires `ship_to_production: true` in the approval JSON. Only
 the final host lifecycle child may retain the external service stopped after
 successful completion. This approval is an operator decision, never produced
 by the preparation commands.
+
+### Stage the physical child before a maintenance window
+
+The physical command imports the Binner's Qt runtime. `/usr/bin/python3` on
+this host does not provide it, and the working user venv and T9 checkout are
+mutable by a non-root user. Prepare a **root-owned, non-group-writable** source
+clone, release copy, and locked Python environment before stopping
+`r9700-tunerd.service`. These commands are a staging recipe, not an approval
+or a completed hardware test. A root-owned Python 3.12 interpreter must be
+provisioned first at `/opt/infertune-python/cpython-3.12-linux-x86_64-gnu/bin/python3.12`.
+That provisioning is a separate privileged host-prep action, after operator
+approval, using the root-owned `/usr/bin/uv`:
+
+```sh
+sudo /usr/bin/uv python install 3.12.14 --install-dir /opt/infertune-python --no-bin
+test "$(stat -c %u /opt/infertune-python/cpython-3.12-linux-x86_64-gnu/bin/python3.12)" = 0
+```
+
+No provisioning or maintenance command has been run by this document.
+
+```sh
+REPO="$(pwd -P)"
+ARTIFACT="$(realpath build/release/1.0.0)"
+COMMIT="$(/usr/bin/python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["commit"])' "$ARTIFACT/build-manifest.json")"
+STAGE="/var/lib/radeontune-acceptance/$(basename "$RUN_ROOT")"
+PY312=/opt/infertune-python/cpython-3.12-linux-x86_64-gnu/bin/python3.12
+test -x "$PY312" || { echo 'Root-owned Python 3.12 is required'; exit 1; }
+sudo install -d -m 0755 "$STAGE"
+sudo install -d -m 0755 "$STAGE/release"
+sudo git -c safe.directory="$REPO" clone --no-hardlinks --local "$REPO" "$STAGE/source"
+sudo git -C "$STAGE/source" checkout --detach "$COMMIT"
+sudo cp -r "$ARTIFACT" "$STAGE/release/1.0.0"
+sudo install -d -m 0755 "$STAGE/models" "$STAGE/tools"
+: "${SELECTED_MODEL_PATH:?Set the operator-reviewed absolute source GGUF path}"
+sudo install -o root -g root -m 0644 "$SELECTED_MODEL_PATH" \
+  "$STAGE/models/$(basename "$SELECTED_MODEL_PATH")"
+sudo /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/cc \
+  -std=c11 -O2 -Wall -Wextra -Werror -I/usr/include/libdrm \
+  "$STAGE/source/tools/vram_pressure.c" -o "$STAGE/tools/vram-pressure" \
+  -ldrm_amdgpu
+if sudo /usr/bin/readelf -d "$STAGE/tools/vram-pressure" | grep -Eq 'RPATH|RUNPATH'; then
+  echo 'Unexpected pressure helper runtime search path'; exit 1
+fi
+if [ -n "${SELECTED_SERVER_DIR:-}" ]; then
+  sudo cp -a "$SELECTED_SERVER_DIR" "$STAGE/tools/model-server"
+  sudo chown -R root:root "$STAGE/tools/model-server"
+fi
+sudo "$PY312" -m venv "$STAGE/source/.venv"
+sudo "$STAGE/source/.venv/bin/python" -m pip install --require-hashes -r "$STAGE/source/requirements.lock"
+sudo "$STAGE/source/.venv/bin/python" -c 'import PySide6; print(PySide6.__version__)'
+test -f "$RUN_ROOT/workload-spec.json" || { echo 'Review and supply the workload spec first'; exit 1; }
+sudo install -o root -g root -m 0644 "$RUN_ROOT/workload-spec.json" "$STAGE/workload-spec.json"
+sudo chmod -R go-w "$STAGE"
+"$STAGE/source/.venv/bin/python" "$STAGE/source/tools/live_acceptance.py" preflight \
+  --run-root "$RUN_ROOT" --out "$RUN_ROOT/preflight-physical.json"
+```
+
+The last command refreshes the read-only preflight receipt from the clean
+staged commit. Its source version and commit must match the release manifest;
+the earlier preparation preflight from a working checkout is not release
+evidence. Keep this file unchanged after the physical window. Use a distinct
+`preflight-ship.json` for the later ship window.
+If the operator selects the local llama-server build, set
+`SELECTED_SERVER_DIR=/home/grymes/.local/opt/llama.cpp/llama-b10784` before
+staging and use `$STAGE/tools/model-server/llama-server` as the direct ELF
+`server_command[0]`. Review and copy its sibling libraries with the binary.
+The selected model source and server command remain operator inputs; copying
+them does not establish a live R9700 lane.
+
+Run the maintenance wrapper and child **from that staged clone**, with the
+staged release as `--artifact`. The physical child verifies its source commit
+against the release manifest, a clean tracked `client/`, `shared/`, and runner,
+all staged file ownership/modes, every release file hash against the accepted
+provenance receipt, the signed exclusive window, and the selected workload
+before starting the packaged daemon. Its workload JSON must name an explicit
+loopback endpoint, model ID and absolute model path/mount, throughput source,
+absolute load and pressure command argv, `pressure_limit_mb` (1–1024), and
+`max_duration_s` (600–1200, per campaign). It also names explicit non-root
+`workload_uid` and `workload_gid`. An optional absolute `server_command` argv
+starts the selected model server after idle/guard checks, with
+`server_start_timeout_s` (5–180). For the reviewed Vulkan server, the signed
+spec may include `"server_environment": {"MESA_VK_DEVICE_SELECT": "1002:7551!"}`
+to select the R9700; no other environment override is accepted. The runtime
+still checks that the discovered server process holds the R9700 render node.
+If no server command is given, the already
+running endpoint must still prove a model process on the R9700; an iGPU lane
+cannot satisfy it. A selected model server from a user installation must be
+copied with its required sibling libraries to a root-owned, non-writable
+`$STAGE/tools/` directory before approval. The workload spec must name the
+staged model under `$STAGE/models/`, with `expected_mountpoint` set to the
+actual covering mount from `findmnt -T "$STAGE/models/<model-file>" -no TARGET`
+(often `/`, not the `$STAGE/models` directory). The pressure argv is exactly
+`["$STAGE/tools/vram-pressure", "--pci", "0000:c7:00.0", "--max-mb", "{max_mb}", "--hold-seconds", "15"]`
+(hold may be 1–30 seconds). The runner caps the VRAM allocation to 1,024 MiB
+and 5% of measured GTT capacity, which is the guard threshold denominator.
+The root-owned direct ELF bytes of pressure, load, and optional server
+executables, plus the staged GGUF bytes, must appear in the signed approval
+hashes. No endpoint or load command is invented. The signed maintenance command must use
+`$STAGE/source/.venv/bin/python` and
+`$STAGE/source/tools/physical_linux_matrix.py`, and its artifact argument is
+`$STAGE/release/1.0.0`. Each case writes a hashed receipt under
+`$RUN_ROOT/physical-linux/`; any failed or skipped case blocks the gate.
+
+The guard case first records readiness and R9700 headroom at the production
+90% GTT margin. It then restarts only the private candidate with an **earlier
+hold margin** calculated from measured idle use, runs the bounded R9700 VRAM
+pressure command, observes hold and release, and restores the 90% margin in
+`finally`. The runner requires measured R9700 VRAM use to rise while the
+pressure helper is alive, the helper to exit cleanly, and VRAM use and guard
+hold to return near baseline afterward. This controlled threshold proves the
+guard transition mechanism; it is not a claim that bounded pressure reached
+the production 90% threshold. Staging the helper and model is preparation;
+the gate remains pending until a live exclusive-window run records passing
+measurements.
+
+After reviewing the staged bytes and the exact child command, generate a
+**draft** approval with all hashes. This command leaves approval disabled;
+the operator must inspect the JSON, set `approved` to `true`, enter their
+name in `operator`, and confirm that `expires_at` is still within one hour
+when the maintenance wrapper runs. Recreate the draft if any staged input or
+command changes. `ship_to_production` stays `false` for the physical matrix.
+
+```sh
+RUN_ROOT="$RUN_ROOT" STAGE="$STAGE" /usr/bin/python3 - <<'PY'
+import datetime as dt
+import hashlib
+import json
+import os
+from pathlib import Path
+
+run = Path(os.environ["RUN_ROOT"]).resolve(strict=True)
+stage = Path(os.environ["STAGE"]).resolve(strict=True)
+child = [
+    str(stage / "source/.venv/bin/python"),
+    str(stage / "source/tools/physical_linux_matrix.py"),
+    "--run-root", str(run),
+    "--artifact", str(stage / "release/1.0.0"),
+    "--workload-spec", str(stage / "workload-spec.json"),
+]
+inputs = [
+    stage / "source/tools/live_acceptance.py",
+    stage / "source/.venv/bin/python",
+    stage / "source/tools/physical_linux_matrix.py",
+    stage / "release/1.0.0/build-manifest.json",
+    stage / "workload-spec.json",
+]
+workload = json.loads((stage / "workload-spec.json").read_text())
+inputs.append(Path(workload["model_path"]))
+for field in ("pressure_command", "load_command", "server_command"):
+    if workload.get(field) is not None:
+        inputs.append(Path(workload[field][0]))
+approved_hashes = {}
+for input_path in inputs:
+    resolved = input_path.resolve(strict=True)
+    with resolved.open("rb") as source:
+        approved_hashes[str(resolved)] = hashlib.file_digest(source, "sha256").hexdigest()
+preflight = run / "preflight-physical.json"
+draft = {
+    "approved": False,
+    "operator": "",
+    "owner_receipt_sha256": hashlib.sha256(preflight.read_bytes()).hexdigest(),
+    "child_command_sha256": hashlib.sha256(
+        json.dumps(child, ensure_ascii=False, separators=(",", ":")).encode()
+    ).hexdigest(),
+    "input_sha256": approved_hashes,
+    "expires_at": (dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=45)).isoformat(),
+    "ship_to_production": False,
+}
+destination = run / "physical-approval.json"
+destination.write_text(json.dumps(draft, sort_keys=True, indent=2) + "\n")
+print(destination)
+print("Draft only: operator review and explicit approval are still required.")
+PY
+```
+
+The maintenance command uses that exact child list:
+
+```sh
+sudo /usr/bin/python3 "$STAGE/source/tools/live_acceptance.py" maintenance \
+  --run-root "$RUN_ROOT" --owner-receipt "$RUN_ROOT/preflight-physical.json" \
+  --approval-file "$RUN_ROOT/physical-approval.json" -- \
+  "$STAGE/source/.venv/bin/python" "$STAGE/source/tools/physical_linux_matrix.py" \
+  --run-root "$RUN_ROOT" --artifact "$STAGE/release/1.0.0" \
+  --workload-spec "$STAGE/workload-spec.json"
+```
 
 After every required gate is backed by actual evidence:
 

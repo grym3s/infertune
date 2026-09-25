@@ -1,10 +1,15 @@
-# RadeonTune / tunerD
+# InferTune successor app — RadeonTune / tunerD
 
 Open-source AMD Radeon GPU tuning for Linux and Windows: a small privileged
 daemon (`tunerd`) that talks to the hardware, and a desktop client
 (`RadeonTune`) that never touches sysfs/ADLX directly. See
 `docs/ARCHITECTURE.md`, `docs/PROTOCOL.md`, and `docs/SAFETY.md` for the
 full design; this file is the practical "how do I run/install/use it" guide.
+
+InferTune is the owner's AI workload tuning product goal. The installed
+R9700-specific predecessor is in `../r9700-tunerd/`; this repository develops
+its broader successor. The two hardware daemons have distinct code and state
+until the controlled installation handover below.
 
 ## What it is
 
@@ -80,8 +85,11 @@ It also installs `packaging/tunerd-user.service` to
 `~/.config/systemd/user/tunerd.service` (a user-session daemon at
 `$XDG_RUNTIME_DIR/tunerd.sock`, mock driver only — see that file's
 comments for why real-hardware tuning still needs the privileged system
-service below) but deliberately does **not** enable or start it. Opt in
-yourself when you're ready:
+service below) but deliberately does **not** enable or start it. The optional
+`radeontune-controller.service` is likewise installed disabled. It connects
+to the privileged system `tunerd`, so enable it only after a system install;
+it does not control the mock user daemon. Opt in to the mock daemon when
+you're ready:
 
 ```sh
 systemctl --user enable --now tunerd
@@ -90,11 +98,24 @@ systemctl --user enable --now tunerd
 ### 3. System install (real hardware, no password per launch)
 
 ```sh
-sudo ./packaging/install-linux.sh
+# Use a validated release tree produced by the release build.
+sudo PYTHON_BIN=/root-owned/path/to/python3.12 ./packaging/install-linux.sh --release-stage build/release/VERSION --version VERSION
 # log out/in once so your new 'tunerd' group membership takes effect
 ```
 
-This installs the app to `/opt/radeontune`, creates the `tunerd` system
+The release stage must contain `build-manifest.json` and its checked
+artifacts. The installer validates it, prepares a versioned release under
+`/opt/radeontune/releases/VERSION`, and atomically switches
+`/opt/radeontune/current`, checks health, and restores the previous release
+if activation fails. The release installer requires a trusted CPython 3.12
+interpreter matching the locked Linux wheels, owned by root throughout its
+path. It checks that path before service or GPU access. The user-owned uv
+Python is unsuitable for a privileged install. Set `PYTHON_BIN` in the command
+above to the actual root-owned interpreter path. A source-tree development
+install requires the explicit `--source-dev` flag and is not release
+acceptance.
+
+The system install creates the `tunerd` system
 group, installs and enables `tunerd.service` (see `packaging/tunerd.service`
 — `RuntimeDirectory=tunerd`, `ProtectSystem=strict`,
 `ReadWritePaths=/sys`), and adds the desktop launcher + icon. Needs root
@@ -126,12 +147,18 @@ python -m venv .venv
 .venv\Scripts\python run.py --mock
 ```
 
-To install `tunerd` as a Windows service plus a Start Menu shortcut, from
-an elevated PowerShell prompt:
+The Windows beta service installer takes a manifest-verified release ZIP or
+directory produced from a clean commit. Build the package, then run the
+installer from an elevated PowerShell 7 prompt:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File packaging\windows\install-service.ps1
+python tools/build_windows_release.py --out build/windows-release
+pwsh -File packaging\windows\install-service.ps1 -PackagePath build\windows-release\RadeonTune-1.0.0-win_amd64.zip
 ```
+
+Use the actual ZIP path printed by the builder. Windows service, pipe, and
+AMD hardware acceptance remain beta gates; a Linux simulation is not their
+replacement.
 
 ### From a PyInstaller build
 

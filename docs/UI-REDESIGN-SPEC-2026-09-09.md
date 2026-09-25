@@ -1,5 +1,11 @@
 # InferTune UI redesign: design spec
 
+> Historical design input, preserved for provenance. The approved RadeonTune
+> 1.0 design is [`docs/superpowers/specs/2026-09-23-radeontune-ai-first-1.0-design.md`](superpowers/specs/2026-09-23-radeontune-ai-first-1.0-design.md).
+> The implemented navigation is five pages: Dashboard, Tuning, Fan, Workload,
+> and Daemon. Current UI acceptance steps and scale captures are in
+> [`docs/acceptance/ui/README.md`](acceptance/ui/README.md).
+
 Vale (UI/UX). 2026-09-09. Written against the real tree at `b0cbbc6`
 (`feat/pm-safe-vram-and-model-discovery`), not from the brief alone.
 
@@ -395,7 +401,7 @@ the acknowledgement pattern before Workload and Daemon inherit it.
 
 ---
 
-## 8. Acceptance: what a reviewer must see
+## 8. Historical review list (superseded by current acceptance procedure)
 
 Per the brief's verification rules, and these are the owner-facing artefact.
 

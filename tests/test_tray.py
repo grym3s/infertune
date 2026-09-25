@@ -161,7 +161,7 @@ def test_every_unknown_field_renders_unknown():
     controller = _controller()
     lines = controller.tooltip_text().splitlines()
     # Header plus one labelled line per field.
-    assert len(lines) == 8
+    assert len(lines) == 9
     for line in lines[1:]:
         label, _, value = line.partition(": ")
         assert label, line

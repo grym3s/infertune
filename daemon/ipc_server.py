@@ -1,6 +1,5 @@
 """JSON-RPC 2.0 server for tunerd: UNIX socket on Linux (SO_PEERCRED auth,
-S5 chmod), named pipe on Windows (loopback-TCP fallback only on win32 when
-the Proactor named-pipe API is unavailable). Dispatches every method in
+S5 chmod), secured named pipe on Windows. Dispatches every method in
 docs/PROTOCOL.md, tracks per-connection subscriptions, and runs one
 telemetry broadcast task per subscribed GPU at the maximum currently
 requested rate (0.5..2.0 Hz, capped by `--hz-max`).
@@ -34,13 +33,15 @@ import time
 from typing import Any, Awaitable, Callable
 
 from shared.profiles import BUILTIN_PROFILE_NAMES, builtin_profiles
+from shared.version import __version__
 from shared.protocol import (
     AutoSwitchRule,
     ClockSample,
-    DaemonInfo,
+    HelloResult,
     DaemonStatus,
     ERROR_DRIVER_ERROR,
     ERROR_INVALID_PARAMS,
+    ERROR_INCOMPATIBLE_PROTOCOL,
     ERROR_LOCKED,
     ERROR_METHOD_NOT_FOUND,
     ERROR_UNAUTHORIZED,
@@ -72,6 +73,7 @@ from shared.protocol import (
     NOTIFY_STATE_CHANGED,
     NOTIFY_TELEMETRY,
     Profile,
+    PROTOCOL_VERSION,
     REQUEST_METHODS,
     TempSample,
     TelemetrySample,
@@ -80,6 +82,7 @@ from shared.protocol import (
     make_error,
     make_notification,
     make_result,
+    protocol_major,
 )
 
 from .drivers.base import BaseDriver
@@ -89,7 +92,7 @@ from .watchdog import Watchdog
 log = logging.getLogger("tunerd.ipc")
 
 #: Reported in DaemonInfo.version / DaemonStatus (kept in sync with pyproject.toml).
-DAEMON_VERSION = "0.1.0"
+DAEMON_VERSION = __version__
 
 MIN_TELEMETRY_HZ = 0.5
 MAX_TELEMETRY_HZ = 2.0
@@ -181,10 +184,13 @@ class IpcServer:
         self._idle_sensor_interval_s = float(idle_sensor_interval_s)
         self._quiet_sensor_interval_s = float(quiet_sensor_interval_s)
 
-        self._server: asyncio.AbstractServer | None = None
+        self._server: Any = None
         self._connections: dict[int, Connection] = {}
         self._next_conn_id = 0
         self._telemetry_tasks: dict[str, asyncio.Task] = {}
+        self._mutation_locks: dict[str, asyncio.Lock] = {}
+        self._inflight_mutations: set[asyncio.Task] = set()
+        self._stopping_mutations = False
         #: Last sample actually read from hardware per gpu (subscribed
         #: cadence loop only; docs body item 1/2), used both to repeat a
         #: sample with `stale_s` set while backed off, and to let the
@@ -221,6 +227,7 @@ class IpcServer:
     # -- lifecycle ---------------------------------------------------------
 
     async def start(self) -> None:
+        self._stopping_mutations = False
         if self.platform == "windows":
             await self._start_windows()
         else:
@@ -252,31 +259,19 @@ class IpcServer:
                 log.warning("could not set socket group to 'tunerd': %s", exc)
 
     async def _start_windows(self) -> None:
-        loop = asyncio.get_running_loop()
-        if sys.platform == "win32" and hasattr(loop, "start_serving_pipe"):
-            def factory() -> asyncio.StreamReaderProtocol:
-                reader = asyncio.StreamReader(loop=loop)
-                return asyncio.StreamReaderProtocol(reader, self._client_connected, loop=loop)
-
-            # Proactor event loop named-pipe server (docs/PROTOCOL.md
-            # \\.\pipe\tunerd[-<user>]); StreamReaderProtocol adapts the
-            # pipe transport onto the same reader/writer interface the
-            # UNIX-socket path uses, so _client_connected is shared.
-            self._server = await loop.start_serving_pipe(factory, self.socket_path)  # type: ignore[attr-defined]
-        elif sys.platform == "win32":
-            # Documented fallback: only ever taken on win32, only when this
-            # Python build's Proactor loop lacks start_serving_pipe. Binds
-            # loopback-only (no network exposure) on an OS-assigned port.
-            log.warning(
-                "start_serving_pipe unavailable on this Python build; "
-                "falling back to a loopback TCP listener for %s",
-                self.socket_path,
-            )
-            self._server = await asyncio.start_server(self._client_connected, host="127.0.0.1", port=0)
-        else:
+        if sys.platform != "win32":
             raise RuntimeError("windows IPC transport requested on a non-Windows platform")
+        from .windows_pipe import WindowsPipeServer
+
+        self._server = WindowsPipeServer(self.socket_path, self._client_connected, mock=self.mock)
+        await self._server.start()
 
     async def stop(self) -> None:
+        # Reject new and queued writes, then drain every mutation admitted
+        # before this point. Tasks register before waiting for a GPU lock.
+        self._stopping_mutations = True
+        if self._inflight_mutations:
+            await asyncio.gather(*list(self._inflight_mutations), return_exceptions=True)
         for task in list(self._telemetry_tasks.values()):
             task.cancel()
         for task in list(self._telemetry_tasks.values()):
@@ -289,11 +284,14 @@ class IpcServer:
             conn.writer.close()
         self._connections.clear()
         if self._server is not None:
-            self._server.close()
-            try:
-                await self._server.wait_closed()
-            except Exception:
-                pass
+            if self.platform == "windows":
+                await self._server.stop()
+            else:
+                self._server.close()
+                try:
+                    await self._server.wait_closed()
+                except Exception:
+                    pass
             self._server = None
         if self.platform != "windows" and os.path.exists(self.socket_path):
             try:
@@ -389,6 +387,42 @@ class IpcServer:
     async def _after_mutation(self, state) -> None:
         self.state.record_applied(state)
         await self.notify_all(NOTIFY_STATE_CHANGED, state.to_dict())
+
+    def _gpu_mutation_lock(self, gpu: str) -> asyncio.Lock:
+        return self._mutation_locks.setdefault(gpu, asyncio.Lock())
+
+    async def _run_gpu_mutation(self, gpu: str, operation: Callable[[], Awaitable[Any]]) -> Any:
+        """Keep a hardware write and its recorded read-back behind one GPU barrier.
+
+        The work is detached from the client handler once admitted. Client
+        cancellation cannot release the barrier while a threadpool driver
+        call is still writing hardware.
+        """
+        if self._stopping_mutations:
+            raise JsonRpcError(ERROR_LOCKED, "daemon is stopping; mutation refused")
+        lock = self._gpu_mutation_lock(gpu)
+
+        async def complete() -> Any:
+            async with lock:
+                if self._stopping_mutations:
+                    raise JsonRpcError(ERROR_LOCKED, "daemon is stopping; queued mutation refused")
+                self._check_not_locked(gpu)
+                state = await operation()
+                await self._after_mutation(state)
+                return state
+
+        # Track the task before its first await, including time spent queued
+        # for another mutation. A client timeout/cancel cannot drop it.
+        task = asyncio.create_task(complete(), name=f"tunerd-mutation-{gpu}")
+        self._inflight_mutations.add(task)
+
+        def finished(done: asyncio.Task) -> None:
+            self._inflight_mutations.discard(done)
+            if not done.cancelled():
+                done.exception()  # consume a failure if the client disconnected
+
+        task.add_done_callback(finished)
+        return await asyncio.shield(task)
 
     async def notify_all(self, method: str, params: dict) -> None:
         """Broadcast a notification to every connected client. Used for
@@ -635,7 +669,18 @@ class IpcServer:
         version = params.get("version")
         if not isinstance(client, str) or not isinstance(version, str):
             raise JsonRpcError(ERROR_INVALID_PARAMS, "hello requires {client: str, version: str}")
-        info = DaemonInfo(
+        client_protocol = params.get("protocol", PROTOCOL_VERSION)
+        try:
+            major = protocol_major(client_protocol)
+        except ValueError as exc:
+            raise JsonRpcError(ERROR_INVALID_PARAMS, str(exc)) from exc
+        if major != protocol_major(PROTOCOL_VERSION):
+            raise JsonRpcError(
+                ERROR_INCOMPATIBLE_PROTOCOL,
+                f"client protocol {client_protocol} is incompatible with daemon protocol {PROTOCOL_VERSION}",
+                {"client_protocol": client_protocol, "daemon_protocol": PROTOCOL_VERSION},
+            )
+        info = HelloResult(
             name="tunerd",
             version=DAEMON_VERSION,
             platform=self.platform,
@@ -643,12 +688,20 @@ class IpcServer:
             pid=os.getpid(),
             socket=self.socket_path,
             driver=self.driver.name,
+            capabilities={"runtime_evidence": 1, "eviction_guard": 1} if self.watchdog is not None else {"runtime_evidence": 1},
         )
         return info.to_dict()
 
     async def _h_list_gpus(self, conn: Connection, params: dict) -> list[dict]:
         gpus = await self._call_driver(self.driver.list_gpus)
-        return [g.to_dict() for g in gpus]
+        get_capabilities = getattr(self.driver, "get_capabilities", None)
+        result = []
+        for gpu in gpus:
+            item = gpu.to_dict()
+            if get_capabilities is not None:
+                item["capabilities"] = await self._call_driver(get_capabilities, gpu.id)
+            result.append(item)
+        return result
 
     async def _h_get_limits(self, conn: Connection, params: dict) -> dict:
         gpu = self._require_gpu(params)
@@ -657,7 +710,8 @@ class IpcServer:
 
     async def _h_get_state(self, conn: Connection, params: dict) -> dict:
         gpu = self._require_gpu(params)
-        state = await self._call_driver(self.driver.get_state, gpu)
+        async with self._gpu_mutation_lock(gpu):
+            state = await self._call_driver(self.driver.get_state, gpu)
         return state.to_dict()
 
     async def _h_get_telemetry(self, conn: Connection, params: dict) -> dict:
@@ -689,9 +743,7 @@ class IpcServer:
         if not isinstance(watts, (int, float)) or isinstance(watts, bool):
             raise JsonRpcError(ERROR_INVALID_PARAMS, "'watts' must be a number")
         wake = bool(params.get("wake", False))
-        self._check_not_locked(gpu)
-        state = await self._call_driver(self.driver.set_power_cap, gpu, float(watts), wake=wake)
-        await self._after_mutation(state)
+        state = await self._run_gpu_mutation(gpu, lambda: self._call_driver(self.driver.set_power_cap, gpu, float(watts), wake=wake))
         return state.to_dict()
 
     async def _h_set_voltage_offset(self, conn: Connection, params: dict) -> dict:
@@ -700,9 +752,7 @@ class IpcServer:
         if not isinstance(mv, (int, float)) or isinstance(mv, bool):
             raise JsonRpcError(ERROR_INVALID_PARAMS, "'mv' must be a number")
         wake = bool(params.get("wake", False))
-        self._check_not_locked(gpu)
-        state = await self._call_driver(self.driver.set_voltage_offset, gpu, int(mv), wake=wake)
-        await self._after_mutation(state)
+        state = await self._run_gpu_mutation(gpu, lambda: self._call_driver(self.driver.set_voltage_offset, gpu, int(mv), wake=wake))
         return state.to_dict()
 
     async def _h_set_clock_offset(self, conn: Connection, params: dict) -> dict:
@@ -711,9 +761,7 @@ class IpcServer:
         if not isinstance(mhz, (int, float)) or isinstance(mhz, bool):
             raise JsonRpcError(ERROR_INVALID_PARAMS, "'mhz' must be a number")
         wake = bool(params.get("wake", False))
-        self._check_not_locked(gpu)
-        state = await self._call_driver(self.driver.set_clock_offset, gpu, int(mhz), wake=wake)
-        await self._after_mutation(state)
+        state = await self._run_gpu_mutation(gpu, lambda: self._call_driver(self.driver.set_clock_offset, gpu, int(mhz), wake=wake))
         return state.to_dict()
 
     async def _h_set_fan_mode(self, conn: Connection, params: dict) -> dict:
@@ -725,11 +773,11 @@ class IpcServer:
         if pwm_pct is not None and (not isinstance(pwm_pct, (int, float)) or isinstance(pwm_pct, bool)):
             raise JsonRpcError(ERROR_INVALID_PARAMS, "'pwm_pct' must be a number")
         wake = bool(params.get("wake", False))
-        self._check_not_locked(gpu)
-        state = await self._call_driver(
-            self.driver.set_fan_mode, gpu, mode, int(pwm_pct) if pwm_pct is not None else None, wake=wake
+        state = await self._run_gpu_mutation(
+            gpu, lambda: self._call_driver(
+                self.driver.set_fan_mode, gpu, mode, int(pwm_pct) if pwm_pct is not None else None, wake=wake
+            )
         )
-        await self._after_mutation(state)
         return state.to_dict()
 
     async def _h_set_fan_curve(self, conn: Connection, params: dict) -> dict:
@@ -738,9 +786,7 @@ class IpcServer:
         if not isinstance(points, list):
             raise JsonRpcError(ERROR_INVALID_PARAMS, "'points' must be a list of [temp_c, pwm_pct] pairs")
         wake = bool(params.get("wake", False))
-        self._check_not_locked(gpu)
-        state = await self._call_driver(self.driver.set_fan_curve, gpu, points, wake=wake)
-        await self._after_mutation(state)
+        state = await self._run_gpu_mutation(gpu, lambda: self._call_driver(self.driver.set_fan_curve, gpu, points, wake=wake))
         return state.to_dict()
 
     async def _apply_profile_fields(self, gpu: str, profile: Profile, wake: bool):
@@ -819,17 +865,13 @@ class IpcServer:
 
         validate_profile(profile)
         wake = bool(params.get("wake", False))
-        self._check_not_locked(gpu)
-        final_state = await self._apply_profile_fields(gpu, profile, wake)
-        await self._after_mutation(final_state)
+        final_state = await self._run_gpu_mutation(gpu, lambda: self._apply_profile_fields(gpu, profile, wake))
         return final_state.to_dict()
 
     async def _h_reset_defaults(self, conn: Connection, params: dict) -> dict:
         gpu = self._require_gpu(params)
         wake = bool(params.get("wake", False))
-        self._check_not_locked(gpu)
-        state = await self._call_driver(self.driver.reset_defaults, gpu, wake=wake)
-        await self._after_mutation(state)
+        state = await self._run_gpu_mutation(gpu, lambda: self._call_driver(self.driver.reset_defaults, gpu, wake=wake))
         return state.to_dict()
 
     async def _h_list_profiles(self, conn: Connection, params: dict) -> list[dict]:
@@ -927,6 +969,10 @@ class IpcServer:
             runtime_evidence=runtime_evidence,
         )
         result = status.to_dict()
+        binding_capability = getattr(self.driver, "binding_capability", None)
+        if binding_capability is not None:
+            binding = await self._call_driver(binding_capability)
+            result["driver_capability"] = {"supported": binding.supported, "reason": binding.reason}
         # Purely additive: the eviction guard's read-only state rides
         # alongside the existing keys. "enabled": False with no GPUs is the
         # honest answer when this server has no watchdog (the guard is not

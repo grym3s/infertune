@@ -3,8 +3,8 @@ type: object
 cluster: contracts
 universe: live
 status: verified
-verified_at: 2026-09-23
-branch: feat/pm-safe-vram-and-model-discovery
+verified_at: 2026-09-26
+branch: main
 entity: shared/protocol.py
 ---
 
@@ -34,6 +34,14 @@ read-back state across the privilege boundary.
 - `Limits.source` distinguishes live, cached, and unknown values; optional
   state and telemetry fields preserve absence as unknown rather than a guess.
   Citations: `shared/protocol.py:423`, `shared/protocol.py:435`, `shared/protocol.py:617`, `shared/protocol.py:696`
+- `hello` negotiates protocol 1.0 and named capabilities before the client
+  offers an action. Incompatible major versions return error 1008. Missing
+  optional capability keeps the corresponding action unavailable. Citations:
+  `shared/protocol.py:26-39`, `shared/protocol.py:196`,
+  `shared/protocol.py:275-355`, `client/ipc_client.py`.
+- Linux uses a Unix socket; Windows uses a secured local named pipe with the
+  same bounded JSON-line wire format. Citations: `shared/jsonline_transport.py`,
+  `client/windows_pipe.py`, `daemon/windows_pipe.py`.
 
 ## Connected to
 
@@ -68,6 +76,7 @@ read-back state across the privilege boundary.
 | `daemon/ipc_server.py` | reads requests; writes results, errors, and notifications |
 | `shared/protocol.py` | owns serialization, parsing, names, errors, and models |
 | `docs/PROTOCOL.md` | companion documentation; not code authority |
+| Windows named pipe | local transport for the same protocol, scoped by DACL |
 
 ## See
 

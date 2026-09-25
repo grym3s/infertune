@@ -8,15 +8,23 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from types import SimpleNamespace
 
 import pytest
 
+import client.ipc_client as ipc_module
+import client.windows_pipe as windows_pipe
 from client.ipc_client import AsyncIpcClient, ConnectionClosed, IpcBridge
 from daemon.drivers import select_driver
 from daemon.ipc_server import IpcServer
 from daemon.state import DaemonState
 from daemon.watchdog import Watchdog
-from shared.protocol import METHOD_SUBSCRIBE
+from shared.protocol import METHOD_SUBSCRIBE, JsonRpcError
+from shared.version import __version__
+
+
+def test_client_hello_version_uses_shared_release_version():
+    assert ipc_module.CLIENT_VERSION == __version__
 
 
 class _StalledWriter:
@@ -83,7 +91,53 @@ async def test_hello_handshake(daemon_env):
     assert info.name == "tunerd"
     assert info.mock is True
     assert client.connected is True
+    assert client.supports("runtime_evidence")
+    assert not client.supports("unknown_feature")
     await client.close()
+    assert not client.supports("runtime_evidence")
+
+
+@pytest.mark.asyncio
+async def test_protocol_major_mismatch_has_specific_error(daemon_env):
+    _, _, _, socket_path, _, _ = daemon_env
+    client = AsyncIpcClient(socket_path)
+    client.protocol_version = "2.0"
+    with pytest.raises(JsonRpcError) as error:
+        await client.connect(timeout=5.0)
+    assert error.value.code == 1008
+    assert client.connected is False
+
+
+@pytest.mark.asyncio
+async def test_windows_endpoint_uses_bounded_named_pipe(monkeypatch):
+    reader, writer = object(), object()
+    calls = []
+
+    async def fake_open(path, *, timeout):
+        calls.append((path, timeout))
+        return reader, writer
+
+    monkeypatch.setattr(ipc_module, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(windows_pipe, "open_windows_pipe", fake_open)
+    endpoint = r"\\.\pipe\tunerd"
+    client = AsyncIpcClient(endpoint, request_timeout=2.5)
+    assert await client._open_connection() == (reader, writer)
+    assert calls == [(endpoint, 2.5)]
+
+
+@pytest.mark.asyncio
+async def test_windows_pipe_failure_has_no_tcp_fallback(monkeypatch):
+    async def unavailable(_path, *, timeout):
+        raise windows_pipe.WindowsPipeUnavailable("pipe unavailable")
+
+    async def unexpected_tcp(*_args, **_kwargs):
+        raise AssertionError("TCP fallback must not run")
+
+    monkeypatch.setattr(ipc_module, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(windows_pipe, "open_windows_pipe", unavailable)
+    monkeypatch.setattr(ipc_module.asyncio, "open_connection", unexpected_tcp)
+    with pytest.raises(windows_pipe.WindowsPipeUnavailable):
+        await AsyncIpcClient(r"\\.\pipe\tunerd")._open_connection()
 
 
 @pytest.mark.asyncio

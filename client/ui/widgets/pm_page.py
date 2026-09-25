@@ -41,6 +41,7 @@ from ...pmdiag import (
     first_card_address,
     format_duration_ms,
 )
+from ..accessibility import name_control, set_status_text, set_tab_chain
 
 log = logging.getLogger("client.ui.pm_page")
 
@@ -118,6 +119,9 @@ class PmPage(QWidget):
     def set_pci_address(self, pci_address: str | None) -> None:
         """Re-target the page; the next `refresh` diagnoses this address."""
         self._pci_address = pci_address
+        self.refresh_button.setAccessibleDescription(
+            f"Diagnose runtime power management for {pci_address or 'selected GPU'}"
+        )
 
     def set_guard_holding(self, holding: bool | None) -> None:
         """Record the tuner's own eviction-guard state for the next refresh."""
@@ -137,7 +141,7 @@ class PmPage(QWidget):
             )
         except Exception as exc:  # noqa: BLE001 - a diagnosis must never crash the UI
             log.warning("pm diagnosis failed: %s", exc)
-            self.status_label.setText(f"error: {exc}")
+            set_status_text(self.status_label, f"error: {exc}")
             return
         self._render(diagnosis)
 
@@ -174,6 +178,7 @@ class PmPage(QWidget):
         self.table.setHorizontalHeaderLabels(("Metric", "Value"))
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.setTabKeyNavigation(False)
         self.table.verticalHeader().setVisible(False)
         for row, name in enumerate(_ROWS):
             metric_item = QTableWidgetItem(name)
@@ -188,6 +193,7 @@ class PmPage(QWidget):
         self.holders_table.setHorizontalHeaderLabels(_HOLDER_HEADERS)
         self.holders_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.holders_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.holders_table.setTabKeyNavigation(False)
         self.holders_table.verticalHeader().setVisible(False)
         layout.addWidget(self.holders_table)
 
@@ -206,6 +212,15 @@ class PmPage(QWidget):
         layout.addWidget(self.note_label)
 
         layout.addStretch(1)
+        name_control(self.refresh_button, "Refresh GPU sleep diagnosis", f"Diagnose runtime power management for {self._pci_address or 'selected GPU'}")
+        name_control(self.table, "GPU sleep metrics", "Read device power state and runtime PM measurements")
+        name_control(self.holders_table, "Processes holding GPU device open", "Inspect processes and device nodes blocking sleep")
+        self.status_label.setAccessibleName("Sleep diagnosis status")
+        self.blockers_label.setAccessibleName("GPU sleep blockers")
+        self.reason_label.setAccessibleName("GPU sleep verdict")
+        for label in (self.status_label, self.blockers_label, self.reason_label):
+            set_status_text(label, label.text())
+        set_tab_chain(self.refresh_button, self.table, self.holders_table)
 
     # -- rendering ---------------------------------------------------------
 
@@ -246,14 +261,14 @@ class PmPage(QWidget):
         self._render_holders(diagnosis)
 
         if diagnosis.blockers:
-            self.blockers_label.setText("Blockers: " + ", ".join(diagnosis.blockers))
+            set_status_text(self.blockers_label, "Blockers: " + ", ".join(diagnosis.blockers))
         else:
-            self.blockers_label.setText("Blockers: none")
+            set_status_text(self.blockers_label, "Blockers: none")
 
-        self.reason_label.setText(diagnosis.reason or "No reason was reported.")
+        set_status_text(self.reason_label, diagnosis.reason or "No reason was reported.")
 
         target = diagnosis.pci_address or "no card found"
-        self.status_label.setText(f"{target}: {diagnosis.verdict}.")
+        set_status_text(self.status_label, f"{target}: {diagnosis.verdict}.")
 
         # Forward the freshly-read diagnosis so the Dashboard can render the
         # suspended share (its headline claim) without measuring anything.

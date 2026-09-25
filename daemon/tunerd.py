@@ -105,20 +105,26 @@ async def _probe_existing_daemon(socket_path: str, platform_name: str, *, timeou
     frozen `tunerd` bundle, which does not ship the `client` package
     (packaging/radeontune.spec), can still run this check. Any failure to
     connect/handshake (including a stale socket file with nothing
-    listening) is treated as "no existing daemon", never raised.
+    listening) is treated as "no existing daemon", never raised. On Windows,
+    startup then claims the first pipe instance before selecting a driver, so
+    a missed probe or simultaneous start cannot touch hardware twice.
     """
 
     async def _connect():
         if platform_name == "windows":
-            loop = asyncio.get_running_loop()
-            if hasattr(loop, "connect_pipe"):
-                reader = asyncio.StreamReader(loop=loop)
-                protocol = asyncio.StreamReaderProtocol(reader, loop=loop)
-                transport, _ = await loop.connect_pipe(lambda: protocol, socket_path)  # type: ignore[attr-defined]
-                writer = asyncio.StreamWriter(transport, protocol, reader, loop)
-                return reader, writer
-            host, port_str = socket_path.rsplit(":", 1)
-            return await asyncio.open_connection(host=host, port=int(port_str))
+            from shared.jsonline_transport import JsonLineStreamReader, JsonLineStreamWriter, WindowsPipeUnavailable
+
+            from .windows_pipe import LOCAL_PIPE_PREFIX, PIPE_CLIENT_ACCESS, _PipeHandle, _load_api
+
+            if not socket_path.startswith(LOCAL_PIPE_PREFIX):
+                raise WindowsPipeUnavailable("RadeonTune IPC requires a local Windows named-pipe path")
+            api = _load_api()
+            _, _, win32con, win32file, _, _ = api
+            handle = await asyncio.to_thread(
+                win32file.CreateFile, socket_path, PIPE_CLIENT_ACCESS, 0, None, win32con.OPEN_EXISTING, 0, None
+            )
+            pipe = _PipeHandle(api, handle)
+            return JsonLineStreamReader(pipe.read), JsonLineStreamWriter(pipe.write, pipe.close)
         return await asyncio.open_unix_connection(path=socket_path)
 
     try:
@@ -143,7 +149,12 @@ async def _probe_existing_daemon(socket_path: str, platform_name: str, *, timeou
             pass
 
 
-async def amain(args: argparse.Namespace) -> int:
+async def amain(
+    args: argparse.Namespace,
+    *,
+    ready_event: asyncio.Event | None = None,
+    stop_event: asyncio.Event | None = None,
+) -> int:
     logging.basicConfig(level=getattr(logging, args.log_level), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
     # docs/SAFETY.md S8: refuse to start while the sibling r9700-tunerd daemon
@@ -208,66 +219,98 @@ async def amain(args: argparse.Namespace) -> int:
         )
         return EXIT_ALREADY_RUNNING
 
-    driver = select_driver(args.mock, platform_name, state)
-    gpu_infos = driver.list_gpus()
-    gpu_ids = [g.id for g in gpu_infos]
+    reserved_pipe = None
+    if platform_name == "windows":
+        from .windows_pipe import WindowsPipeServer
 
-    stop_event = asyncio.Event()
+        async def _starting(_reader, writer) -> None:
+            # The endpoint is claimed before driver selection. Connections
+            # arriving before dispatch is ready get EOF and can retry.
+            writer.close()
 
-    async def trigger_shutdown() -> None:
-        stop_event.set()
+        reserved_pipe = WindowsPipeServer(socket_path, _starting, mock=args.mock)
+        await reserved_pipe.start()
 
-    server = IpcServer(
-        driver,
-        state,
-        socket_path,
-        mock=args.mock,
-        platform=platform_name,
-        hz_max=args.hz_max,
-        on_shutdown=trigger_shutdown,
-    )
-    watchdog = Watchdog(driver, state, server.notify_all, gpu_ids, telemetry_source=server)
-    server.watchdog = watchdog
+    driver = None
+    server = None
+    watchdog = None
+    gpu_ids: list[str] = []
+    try:
+        driver = select_driver(args.mock, platform_name, state)
+        gpu_infos = driver.list_gpus()
+        gpu_ids = [g.id for g in gpu_infos]
 
-    loop = asyncio.get_running_loop()
+        if stop_event is None:
+            stop_event = asyncio.Event()
 
-    def _request_stop() -> None:
-        stop_event.set()
+        async def trigger_shutdown() -> None:
+            stop_event.set()
 
-    if hasattr(loop, "add_signal_handler"):
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            # Not every event loop (notably ProactorEventLoop on Windows)
-            # implements add_signal_handler; default OS signal handling
-            # applies there instead.
-            loop.add_signal_handler(sig, _request_stop)
+        server = IpcServer(
+            driver,
+            state,
+            socket_path,
+            mock=args.mock,
+            platform=platform_name,
+            hz_max=args.hz_max,
+            on_shutdown=trigger_shutdown,
+        )
+        watchdog = Watchdog(driver, state, server.notify_all, gpu_ids, telemetry_source=server)
+        server.watchdog = watchdog
 
-    await watchdog.start()
-    await server.start()
-    log.info(
-        "tunerd listening on %s (driver=%s mock=%s gpus=%s)",
-        socket_path,
-        driver.name,
-        args.mock,
-        gpu_ids,
-    )
+        loop = asyncio.get_running_loop()
 
-    await stop_event.wait()
-    log.info("shutting down")
+        def _request_stop() -> None:
+            stop_event.set()
 
-    # Clean shutdown: if the watchdog is still holding any GPU in a thermal
-    # emergency lock, make sure the fan is explicitly left in auto mode
-    # before the daemon exits, even though the emergency handler already
-    # requested this (docs/SAFETY.md S1/S4 — defense in depth on exit).
-    for gpu in gpu_ids:
-        if watchdog.is_locked(gpu):
-            try:
-                driver.set_fan_mode(gpu, "auto")
-                log.warning("shutdown: %s is in emergency lock; fan mode forced to auto", gpu)
-            except Exception:
-                log.exception("shutdown: failed to force fan auto for locked gpu %s", gpu)
+        if hasattr(loop, "add_signal_handler"):
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                # ProactorEventLoop on Windows does not support signal handlers.
+                try:
+                    loop.add_signal_handler(sig, _request_stop)
+                except RuntimeError:
+                    pass
 
-    await watchdog.stop()
-    await server.stop()
+        if reserved_pipe is not None:
+            # Reuse the instance that proved exclusivity; IpcServer.start()
+            # would try to bind a second pipe after driver initialization.
+            reserved_pipe.client_connected = server._client_connected
+            server._server = reserved_pipe
+            reserved_pipe = None
+
+        await watchdog.start()
+        if platform_name != "windows":
+            await server.start()
+        if ready_event is not None:
+            ready_event.set()
+        log.info(
+            "tunerd listening on %s (driver=%s mock=%s gpus=%s)",
+            socket_path,
+            driver.name,
+            args.mock,
+            gpu_ids,
+        )
+
+        await stop_event.wait()
+        log.info("shutting down")
+    finally:
+        # Leave an emergency-locked GPU in fan auto even on startup failure.
+        if watchdog is not None and driver is not None:
+            for gpu in gpu_ids:
+                if watchdog.is_locked(gpu):
+                    try:
+                        driver.set_fan_mode(gpu, "auto")
+                        log.warning("shutdown: %s is in emergency lock; fan mode forced to auto", gpu)
+                    except Exception:
+                        log.exception("shutdown: failed to force fan auto for locked gpu %s", gpu)
+        try:
+            if watchdog is not None:
+                await watchdog.stop()
+        finally:
+            if server is not None:
+                await server.stop()
+            if reserved_pipe is not None:
+                await reserved_pipe.stop()
     return 0
 
 

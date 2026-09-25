@@ -56,6 +56,7 @@ from ...models import (
     ScanResult,
 )
 from ...workload_identity import WorkloadSelection, build_workload_identity
+from ..accessibility import name_control, set_status_text, set_tab_chain
 
 log = logging.getLogger("client.ui.models_page")
 
@@ -211,7 +212,7 @@ class ModelsPage(QWidget):
         task.signals.finished.connect(self._on_scan_finished)
         self._scan_task = task
         self.refresh_button.setEnabled(False)
-        self.status_label.setText("Scanning for local model servers...")
+        set_status_text(self.status_label, "Scanning for local model servers...")
         QThreadPool.globalInstance().start(task)
 
     def set_daemon_status(self, status: dict) -> None:
@@ -279,8 +280,16 @@ class ModelsPage(QWidget):
         self.table.setHorizontalHeaderLabels(_TABLE_HEADERS)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.setTabKeyNavigation(False)
         self.table.itemSelectionChanged.connect(self._emit_selected_workload)
         layout.addWidget(self.table)
+        name_control(self.refresh_button, "Refresh workload discovery", "Scan configured and local model servers")
+        name_control(self.table, "Discovered model servers", "Select a server to inspect its workload evidence")
+        self.status_label.setAccessibleName("Model discovery status")
+        self.detail_label.setAccessibleName("Model discovery detail")
+        set_status_text(self.status_label, self.status_label.text())
+        set_status_text(self.detail_label, self.detail_label.text())
+        set_tab_chain(self.refresh_button, self.table)
 
     # -- rendering -----------------------------------------------------------
 
@@ -294,8 +303,8 @@ class ModelsPage(QWidget):
         self.table.setRowCount(0)
         for server in result.servers:
             self._append_row(server)
-        self.status_label.setText(result.status_text)
-        self.detail_label.setText(self._detail_text(result))
+        set_status_text(self.status_label, result.status_text)
+        set_status_text(self.detail_label, self._detail_text(result))
 
     def _identity_for(self, server: DiscoveredServer, scanned_endpoint: ListeningEndpoint | None):
         """Make an identity from the scan itself; no seed/default is selected."""

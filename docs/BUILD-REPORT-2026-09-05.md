@@ -71,3 +71,18 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/pip install -e .[dev] && QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/
 .venv/bin/pyinstaller packaging/radeontune.spec
 ```
+
+## 2026-09-26 provenance follow-up
+
+The overnight report above remains historical. The current 1.0.0 candidate
+has source-owned versioning, hash-locked Linux and Windows dependency inputs,
+and release builder/verifier code. The Linux builder is designed to produce an
+installable source tree at `OUT/VERSION`, frozen mock-tested bundles, a
+CycloneDX SBOM, SHA256SUMS, a build manifest, and a changelog excerpt from a
+clean committed revision. The signed-tag CI workflow uploads verified
+candidate artifacts; it does not install or deploy them.
+
+This follow-up records code and local test evidence, not a completed clean
+release build or installed-runtime acceptance. The prior 2026-09-05 mock
+self-test and real-hardware read-only observations do not prove the current
+candidate's packaging or physical-hardware gates.

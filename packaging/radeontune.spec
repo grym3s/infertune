@@ -26,6 +26,9 @@ _client_datas = [
 
 _hidden_imports_common = [
     "shared.protocol",
+    "shared.version",
+    "shared.schema",
+    "shared.jsonline_transport",
     "shared.safety",
     "shared.profiles",
 ]
@@ -39,6 +42,7 @@ radeontune_a = Analysis(
     + [
         "client.cli",
         "client.ipc_client",
+        "client.windows_pipe",
         "client.binner",
         "client.ui.main_window",
         "client.ui.widgets.telemetry_hud",
@@ -92,6 +96,7 @@ tunerd_a = Analysis(
     hiddenimports=_hidden_imports_common
     + [
         "daemon.ipc_server",
+        "daemon.windows_pipe",
         "daemon.state",
         "daemon.watchdog",
         "daemon.drivers",

@@ -26,7 +26,7 @@ therefore reconnect without gaining hardware-write authority.
   `tunerd --mock`; Windows has the corresponding elevated/fallback path.
 - A launcher-owned child is terminated at GUI exit unless `--keep-daemon`.
 - The installed system unit is real-hardware `tunerd`; the user unit is
-  deliberately mock-only. `r9700-tunerd` is external, not a launcher target.
+  deliberately mock-only. The predecessor `r9700-tunerd` is not a launcher target.
 
 Citations: `run.py:134`, `run.py:188`, `run.py:267`, `run.py:307`, `client/app.py:71`, `packaging/tunerd.service:6`, `packaging/tunerd-user.service:12`
 
@@ -35,14 +35,14 @@ Citations: `run.py:134`, `run.py:188`, `run.py:267`, `run.py:307`, `client/app.p
 - **owns:** endpoint probe, optional child lifecycle, GUI argument forwarding.
 - **owned-by:** source invocation, installed desktop entry, or systemd.
 - **joins:** [daemon control plane](daemon-control-plane.md) and the Qt client.
-- **looks-like-but-is-not:** `r9700-tunerd` is a separate external GPU owner;
+- **looks-like-but-is-not:** `r9700-tunerd` is the earlier InferTune GPU owner;
   it is detected by this project's daemon, never launched as RadeonTune.
 
 ## If you change this
 
 - **Hits:** endpoint selection, privilege/fallback messaging, GUI connection,
   child shutdown, packaging smoke paths.
-- **Does not hit:** IPC method semantics, driver mutations, or external
+- **Does not hit:** IPC method semantics, driver mutations, or predecessor
   `r9700-tunerd` lifecycle.
 
 ## Surfaces

@@ -24,6 +24,12 @@ RELEASE_GATES = (
     "accessibility-scales", "physical-linux", "uninstall",
     "final-install-health", "old-surface-absence",
 )
+PHYSICAL_REQUIRED_CASES = (
+    "ownership", "telemetry-correlation", "mutation-readback",
+    "fan-clean", "fan-term", "fan-kill", "fan-crash",
+    "runtime-pm", "eviction-headroom", "inference-soak",
+    "campaign-abort-restore", "final-stock-restore",
+)
 GATE_MIN_CLASS = {
     **dict.fromkeys(RELEASE_GATES[:2], 3),
     **dict.fromkeys(RELEASE_GATES[2:5], 5),
@@ -70,6 +76,63 @@ def artifact_hashes(path: pathlib.Path) -> dict[str, str]:
         elif item.is_file():
             hashes[str(item)] = sha256_file(item)
     return hashes
+
+
+def _artifacts_match_current_bytes(artifacts: Mapping[str, str]) -> bool:
+    if not artifacts:
+        return False
+    for name, expected in artifacts.items():
+        if not isinstance(name, str) or not pathlib.Path(name).is_absolute() or not isinstance(expected, str):
+            return False
+        path = pathlib.Path(name)
+        try:
+            if path.is_symlink():
+                actual = hashlib.sha256(b"link\0" + os.readlink(path).encode()).hexdigest()
+            elif path.is_file():
+                actual = sha256_file(path)
+            else:
+                return False
+        except (OSError, ValueError):
+            return False
+        if actual != expected:
+            return False
+    return True
+
+
+def _candidate_identity(receipt: "EvidenceReceipt") -> tuple[str, str] | None:
+    if (not isinstance(receipt.version, str) or
+        not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", receipt.version) or
+        not isinstance(receipt.commit, str) or
+        not re.fullmatch(r"[0-9a-f]{40}", receipt.commit)):
+        return None
+    return receipt.version, receipt.commit
+
+
+def _timestamp(value: object) -> dt.datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
+def _trusted_window_receipt(path: pathlib.Path) -> bool:
+    """A signed window is trusted only from root-controlled private staging."""
+    if (not path.is_absolute() or ".." in path.parts or
+        path.parent.name != "maintenance" or
+        path.parent.parent.parent != pathlib.Path("/var/lib/radeontune-acceptance") or
+        not re.fullmatch(r"[0-9a-f]{32}(?:\.result)?\.json", path.name)):
+        return False
+    try:
+        for part in (path, *path.parents):
+            info = part.lstat()
+            if info.st_uid != 0 or info.st_mode & 0o022 or part.is_symlink():
+                return False
+        return path.is_file()
+    except OSError:
+        return False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -185,13 +248,160 @@ class AcceptanceLedger:
         finally:
             os.close(fd)
 
+    def _physical_evidence_matches(self, receipt: EvidenceReceipt,
+                                   candidate: tuple[str, str]) -> bool:
+        summary_path = self.path.parent.resolve() / "physical-linux.json"
+        if receipt.artifacts.get(str(summary_path)) is None:
+            return False
+        try:
+            summary = json.loads(summary_path.read_text())
+        except (OSError, ValueError):
+            return False
+        if (not isinstance(summary, dict) or summary != receipt.observations or
+            summary.get("passed") is not True or
+            (summary.get("artifact_version"), summary.get("artifact_commit")) != candidate):
+            return False
+        rows = summary.get("rows")
+        if not isinstance(rows, list) or len(rows) != len(PHYSICAL_REQUIRED_CASES):
+            return False
+        seen: set[str] = set()
+        for row in rows:
+            if not isinstance(row, dict) or row.get("status") != "pass":
+                return False
+            name = row.get("name")
+            if name not in PHYSICAL_REQUIRED_CASES or name in seen:
+                return False
+            seen.add(name)
+            path = self.path.parent.resolve() / "physical-linux" / f"{name}.json"
+            if row.get("artifact") != str(path) or row.get("sha256") is None:
+                return False
+            try:
+                if sha256_file(path) != row["sha256"]:
+                    return False
+                stored = json.loads(path.read_text())
+            except (OSError, ValueError):
+                return False
+            if stored != {key: value for key, value in row.items()
+                          if key not in ("artifact", "sha256")}:
+                return False
+        return seen == set(PHYSICAL_REQUIRED_CASES)
+
+    def _has_maintenance_link(self, receipt: EvidenceReceipt, records: list[EvidenceReceipt],
+                              candidate: tuple[str, str]) -> bool:
+        physical = receipt.gate == "physical-linux"
+        script = "physical_linux_matrix.py" if physical else "final_host_lifecycle.py"
+        gate_index = records.index(receipt)
+        event_time = _timestamp(receipt.observations.get("captured_at") if physical
+                                else receipt.started_at)
+        if event_time is None:
+            return False
+        for window_index, window in enumerate(records):
+            if (window.gate != "maintenance-window" or window.passed is not True or
+                window.evidence_class < 7 or window.exit_code != 0 or
+                _candidate_identity(window) != candidate or
+                not _artifacts_match_current_bytes(window.artifacts) or
+                len(window.command) < 2 or pathlib.Path(window.command[1]).name != script):
+                continue
+            if (physical and window_index >= gate_index) or (not physical and window_index <= gate_index):
+                continue
+            if (window.observations.get("owner_unit") != "r9700-tunerd.service" or
+                not window.observations.get("approval_operator") or
+                (not physical and window.observations.get("external_owner_retained_stopped") is not True)):
+                continue
+            signed_name = window.observations.get("signed_window_path")
+            result_name = window.observations.get("signed_result_path")
+            if not isinstance(signed_name, str) or not isinstance(result_name, str):
+                continue
+            signed_path = pathlib.Path(signed_name)
+            result_path = pathlib.Path(result_name)
+            # The complete artifact map was rehashed above. Keep this check
+            # tied to that same map rather than reopening a mutable path here.
+            if (not _trusted_window_receipt(signed_path) or
+                signed_name not in window.artifacts or
+                result_path != signed_path.with_suffix(".result.json") or
+                not _trusted_window_receipt(result_path) or
+                result_name not in window.artifacts):
+                continue
+            try:
+                signed = json.loads(signed_path.read_text())
+                payload = signed["payload"]
+                signature = signed["signature"]
+                result = json.loads(result_path.read_text())
+                result_payload = result["payload"]
+                result_signature = result["signature"]
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            inputs = payload.get("approved_input_sha256") if isinstance(payload, dict) else None
+            if (not isinstance(signature, str) or not re.fullmatch(r"[0-9a-f]{64}", signature) or
+                not isinstance(inputs, dict) or not inputs or
+                any(not isinstance(path, str) or not pathlib.Path(path).is_absolute() or
+                    not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                    for path, digest in inputs.items()) or
+                payload.get("run_root") != str(self.path.parent.resolve()) or
+                payload.get("owner_unit") != "r9700-tunerd.service" or
+                payload.get("child_command") != list(window.command) or
+                payload.get("ship_to_production_approved") is not (not physical) or
+                payload.get("retain_external_stopped_on_success") is not (not physical)):
+                continue
+            if (not isinstance(result_payload, dict) or
+                not isinstance(result_signature, str) or
+                not re.fullmatch(r"[0-9a-f]{64}", result_signature) or
+                result_payload.get("window_receipt_sha256") != window.artifacts[signed_name] or
+                result_payload.get("passed") is not True or
+                type(result_payload.get("child_exit_code")) is not int or
+                result_payload["child_exit_code"] != 0 or
+                result_payload.get("owner_disposition") !=
+                    ("restored_healthy" if physical else "retained_stopped")):
+                continue
+            started, finished = _timestamp(window.started_at), _timestamp(window.finished_at)
+            recorded = _timestamp(receipt.started_at)
+            opened = _timestamp(payload.get("opened_at"))
+            result_finished = _timestamp(result_payload.get("finished_at"))
+            if (started is None or finished is None or recorded is None or
+                opened is None or result_finished is None or
+                not started <= opened <= result_finished <= finished or
+                not started <= event_time <= finished or
+                (physical and recorded < finished)):
+                continue
+            for preflight in records[:window_index]:
+                if (preflight.gate == "maintenance-preflight" and preflight.passed is True and
+                    preflight.evidence_class >= 7 and preflight.exit_code == 0 and
+                    _candidate_identity(preflight) == candidate and
+                    _artifacts_match_current_bytes(preflight.artifacts) and
+                    any(window.artifacts.get(path) == digest == payload.get("owner_receipt_sha256")
+                        for path, digest in preflight.artifacts.items())):
+                    return True
+        return False
+
     def verify(self, gates: tuple[str, ...] = RELEASE_GATES) -> GateResult:
         records = self.records()
         latest = {record.gate: record for record in records}
-        satisfied = tuple(gate for gate in gates if gate in latest and
-                          latest[gate].passed is True and
-                          latest[gate].evidence_class >= GATE_MIN_CLASS.get(gate, 0) and
-                          bool(latest[gate].artifacts))
+        candidate_ids = {
+            _candidate_identity(receipt) for gate, receipt in latest.items()
+            if (gate in RELEASE_GATES or gate.startswith("host-")) and receipt.passed is True
+        }
+        candidate = next(iter(candidate_ids)) if len(candidate_ids) == 1 else None
+        if candidate is None:
+            candidate_ids = set()
+
+        def accepted(gate: str) -> bool:
+            receipt = latest.get(gate)
+            if receipt is None or receipt.passed is not True:
+                return False
+            minimum = 7 if gate.startswith("host-") else GATE_MIN_CLASS.get(gate, 0)
+            if receipt.evidence_class < minimum or not _artifacts_match_current_bytes(receipt.artifacts):
+                return False
+            if gate in RELEASE_GATES or gate.startswith("host-"):
+                if not candidate_ids or _candidate_identity(receipt) != candidate:
+                    return False
+            if gate == "physical-linux":
+                return (self._physical_evidence_matches(receipt, candidate) and
+                        self._has_maintenance_link(receipt, records, candidate))
+            if gate in ("uninstall", "final-install-health", "old-surface-absence") or gate.startswith("host-"):
+                return self._has_maintenance_link(receipt, records, candidate)
+            return True
+
+        satisfied = tuple(gate for gate in gates if accepted(gate))
         missing = tuple(gate for gate in gates if gate not in satisfied)
         return GateResult(not missing, missing, satisfied)
 
@@ -222,8 +432,6 @@ class AcceptanceRun:
             root.mkdir(mode=0o700)
             lease = {"root": str(root), "run_id": run_id, "created_at": utc_now()}
             (root / "lease.json").write_bytes(canonical(lease) + b"\n")
-            (root / "window-key").write_bytes(os.urandom(32))
-            (root / "window-key").chmod(0o600)
             os.write(fd, canonical(lease) + b"\n")
             os.fsync(fd)
             return cls(root)

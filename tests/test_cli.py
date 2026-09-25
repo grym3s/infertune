@@ -30,6 +30,7 @@ from client.workload_identity import (
     WorkloadIdentity,
 )
 from shared.evidence import EvidenceDatum
+from shared.protocol import ERROR_INCOMPATIBLE_PROTOCOL, JsonRpcError
 
 
 @pytest.fixture
@@ -171,6 +172,23 @@ async def test_status_human_output(daemon_env, capsys):
 
 
 @pytest.mark.asyncio
+async def test_windows_status_labels_beta_support(daemon_env, capsys, monkeypatch):
+    original_connect = cli._connect
+
+    async def windows_connect(args):
+        client = await original_connect(args)
+        client.last_daemon_info.platform = "windows"
+        return client
+
+    monkeypatch.setattr(cli, "_connect", windows_connect)
+    server, driver, socket_path, gpu_ids, stopped = daemon_env
+    code = await _run_cli(["--socket", socket_path, "status"], capsys)
+    out = capsys.readouterr().out
+    assert code == cli.EXIT_OK
+    assert "Windows beta" in out
+
+
+@pytest.mark.asyncio
 async def test_status_json_output(daemon_env, capsys):
     server, driver, socket_path, gpu_ids, stopped = daemon_env
     code = await _run_cli(["--socket", socket_path, "--json", "status"], capsys)
@@ -181,6 +199,19 @@ async def test_status_json_output(daemon_env, capsys):
 
 
 @pytest.mark.asyncio
+async def test_cli_reports_protocol_mismatch_instead_of_launch_hint(capsys, monkeypatch):
+    async def incompatible(_args):
+        raise JsonRpcError(ERROR_INCOMPATIBLE_PROTOCOL, "client protocol 2.0 is incompatible with daemon protocol 1.0")
+
+    monkeypatch.setattr(cli, "_connect", incompatible)
+    code = await _run_cli(["status"], capsys)
+    error = capsys.readouterr().err
+    assert code == cli.EXIT_CANNOT_CONNECT
+    assert "IncompatibleProtocol" in error
+    assert "Launch it" not in error
+
+
+@pytest.mark.asyncio
 async def test_gpus_list(daemon_env, capsys):
     server, driver, socket_path, gpu_ids, stopped = daemon_env
     code = await _run_cli(["--socket", socket_path, "gpus"], capsys)
@@ -188,6 +219,50 @@ async def test_gpus_list(daemon_env, capsys):
     assert code == cli.EXIT_OK
     for gpu in gpu_ids:
         assert gpu in out
+
+
+@pytest.mark.asyncio
+async def test_gpus_show_unsupported_operation_reason(daemon_env, capsys):
+    server, driver, socket_path, gpu_ids, stopped = daemon_env
+    driver.get_capabilities = lambda gpu: {"fan": {"supported": False, "reason": "ADLX fan API unavailable"}}
+    code = await _run_cli(["--socket", socket_path, "gpus"], capsys)
+    out = capsys.readouterr().out
+    assert code == cli.EXIT_OK
+    assert "fan: unsupported by connected daemon (ADLX fan API unavailable)" in out
+
+
+@pytest.mark.asyncio
+async def test_gpus_show_driver_binding_reason_when_discovery_empty(daemon_env, capsys):
+    server, driver, socket_path, gpu_ids, stopped = daemon_env
+    driver.list_gpus = lambda: []
+    driver.binding_capability = lambda: type("Binding", (), {"supported": False, "reason": "amdadlx64.dll missing"})()
+    code = await _run_cli(["--socket", socket_path, "gpus"], capsys)
+    assert code == cli.EXIT_OK
+    assert "unsupported by connected daemon (amdadlx64.dll missing)" in capsys.readouterr().out
+
+
+@pytest.mark.asyncio
+async def test_cli_refuses_unsupported_fan_mutation_with_reason(daemon_env, capsys):
+    server, driver, socket_path, gpu_ids, stopped = daemon_env
+    driver.get_capabilities = lambda gpu: {"fan": {"supported": False, "reason": "ADLX fan API unavailable"}}
+    code = await _run_cli(["--socket", socket_path, "--gpu", gpu_ids[0], "set", "fan-mode", "auto"], capsys)
+    assert code == cli.EXIT_ERROR
+    assert "unsupported by connected daemon" in capsys.readouterr().err
+
+
+@pytest.mark.asyncio
+async def test_headroom_reports_missing_daemon_capability(capsys):
+    class OldDaemon:
+        def supports(self, name: str, min_version: int = 1) -> bool:
+            return False
+
+        async def request(self, method: str, params=None):
+            return {"gpus": []}
+
+    args = cli.build_parser().parse_args(["workload", "headroom"])
+    code = await cli._cmd_workload(OldDaemon(), args)
+    assert code == cli.EXIT_ERROR
+    assert "unsupported by connected daemon" in capsys.readouterr().err
 
 
 @pytest.mark.asyncio

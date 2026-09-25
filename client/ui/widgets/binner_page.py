@@ -49,6 +49,7 @@ from ...campaign import CampaignRecord
 from ...optimization import OptimizationController
 from ...workload import NullThroughput, build_throughput_source
 from ...workload_identity import WorkloadSelection
+from ..accessibility import name_control, set_status_text, set_tab_chain
 from ..primitives import stamp_hhmm
 
 log = logging.getLogger("client.ui.binner_page")
@@ -106,7 +107,21 @@ class BinnerPage(QWidget):
         while a sweep is running (switching mid-sweep would corrupt it)."""
         if self._runner is not None and self._runner.running:
             return
+        if gpu == self._gpu:
+            return
         self._gpu = gpu
+        self._last_profile = None
+        self._campaign = None
+        self._baseline_directory = os.path.join(default_results_dir(), "baselines")
+        self.table.setRowCount(0)
+        self._curve.setData([], [])
+        set_status_text(self.campaign_outcome_label, "No campaign evidence available for this GPU.")
+        set_status_text(self.restore_label, "")
+        set_status_text(self.analysis_label, "")
+        set_status_text(self.proposal_label, "")
+        set_status_text(self.status_label, f"Selected GPU {gpu}; previous sweep and campaign results cleared. Run a new campaign on this GPU.")
+        self._update_buttons(running=False)
+        self._update_action_descriptions()
 
     @property
     def gpu(self) -> str:
@@ -134,9 +149,21 @@ class BinnerPage(QWidget):
         self._workload_selection = selection
         if not self._throughput_override:
             self.throughput_edit.setText(selection.throughput_spec)
-        self.status_label.setText(
+        set_status_text(self.status_label,
             f"Selected workload: {selection.identity.endpoint} ({selection.identity.gpu.confidence} GPU correlation)."
         )
+        self._update_action_descriptions()
+
+    def _update_action_descriptions(self) -> None:
+        target = f"GPU {self._gpu}"
+        source = self._workload_selection.identity.endpoint if self._workload_selection else "configured workload"
+        self.start_button.setAccessibleDescription(f"Start benchmark of {source} on {target}")
+        self.stop_button.setAccessibleDescription(f"Abort benchmark on {target} and restore the stable offset")
+        self.save_button.setAccessibleDescription(f"Save measured benchmark result for {target} as a profile")
+        if self._campaign is None:
+            self.adopt_proposal_button.setAccessibleDescription(f"No reviewed campaign proposal for {target}; run a campaign first")
+        else:
+            self.adopt_proposal_button.setAccessibleDescription(f"Apply reviewed campaign proposal to {target}")
 
     # -- UI construction -----------------------------------------------------
 
@@ -254,6 +281,7 @@ class BinnerPage(QWidget):
         self.table.setHorizontalHeaderLabels(_TABLE_HEADERS)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.setTabKeyNavigation(False)
         layout.addWidget(self.table)
 
         self.plot = pg.PlotWidget(title="Efficiency vs voltage offset")
@@ -262,6 +290,44 @@ class BinnerPage(QWidget):
         self.plot.showGrid(x=True, y=True, alpha=0.3)
         self._curve = self.plot.plot([], [], pen=pg.mkPen(width=2), symbol="o")
         layout.addWidget(self.plot)
+        for widget, name, description in (
+            (self.floor_spin, "Voltage floor", "Lowest voltage offset in the benchmark sweep"),
+            (self.step_spin, "Voltage step", "Voltage offset change between benchmark steps"),
+            (self.seconds_spin, "Seconds per step", "Measurement time for each voltage step"),
+            (self.cooldown_spin, "Cool-down seconds", "Pause between benchmark steps"),
+            (self.repeats_spin, "Repeats per offset", "Number of measurements averaged at each offset"),
+            (self.randomise_check, "Randomise offset order", "Visit offsets in seeded random order after baseline"),
+            (self.workload_edit, "Workload command", "Optional command to run during benchmark"),
+            (self.throughput_edit, "Throughput source", "Source for measured tokens per second"),
+            (self.start_button, "Start benchmark", "Start benchmark sweep"),
+            (self.stop_button, "Stop benchmark", "Abort benchmark and restore the stable offset"),
+            (self.save_button, "Save benchmark profile", "Save measured benchmark result as a profile"),
+            (self.save_proposal_button, "Save campaign proposal", "Save reviewed campaign proposal without applying"),
+            (self.adopt_proposal_button, "Adopt campaign proposal", "Apply reviewed campaign proposal"),
+            (self.table, "Benchmark measurements", "Read measured voltage, power, throughput, and stability for each step"),
+        ):
+            name_control(widget, name, description)
+        for spin in (self.floor_spin, self.step_spin, self.seconds_spin, self.cooldown_spin, self.repeats_spin):
+            name_control(spin.lineEdit(), spin.accessibleName(), spin.accessibleDescription())
+        name_control(self.plot, "Benchmark efficiency chart", "Visual summary of measured efficiency by voltage offset; values are in the measurement table")
+        self.plot.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.plot.viewport().setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        for label, name in (
+            (self.campaign_outcome_label, "Campaign outcome"),
+            (self.restore_label, "Campaign restore result"),
+            (self.analysis_label, "Campaign analysis"),
+            (self.proposal_label, "Campaign proposal"),
+            (self.status_label, "Benchmark status"),
+        ):
+            label.setAccessibleName(name)
+            set_status_text(label, label.text())
+        self._update_action_descriptions()
+        set_tab_chain(
+            self.floor_spin, self.step_spin, self.seconds_spin, self.cooldown_spin,
+            self.repeats_spin, self.randomise_check, self.workload_edit, self.throughput_edit,
+            self.start_button, self.stop_button, self.save_button,
+            self.save_proposal_button, self.adopt_proposal_button, self.table,
+        )
 
     def _mark_throughput_override(self, _text: str) -> None:
         self._throughput_override = True
@@ -274,7 +340,7 @@ class BinnerPage(QWidget):
         self.table.setRowCount(0)
         self._curve.setData([], [])
         self._last_profile = None
-        self.status_label.setText(f"Running sweep on {self._gpu} ...")
+        set_status_text(self.status_label, f"Running sweep on {self._gpu} ...")
 
         throughput_source = build_throughput_source(self.throughput_edit.text())
         self.plot.setLabel(
@@ -307,8 +373,15 @@ class BinnerPage(QWidget):
 
     def _on_stop_clicked(self) -> None:
         if self._runner is not None:
-            self.status_label.setText("Stopping (restoring last stable offset)...")
+            set_status_text(self.status_label, "Stopping (restoring last stable offset)...")
             self._runner.stop()
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802 - Qt override
+        if event.key() == Qt.Key_Escape and self._runner is not None and self._runner.running:
+            self._on_stop_clicked()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def _update_buttons(self, *, running: bool) -> None:
         self.start_button.setEnabled(not running)
@@ -318,7 +391,11 @@ class BinnerPage(QWidget):
 
     def _update_review_controls(self) -> None:
         record = self._campaign
-        has_proposal = record is not None and record.proposed_profile is not None
+        has_proposal = (
+            record is not None
+            and (record.hardware.get("gpu") or record.hardware.get("id")) == self._gpu
+            and record.proposed_profile is not None
+        )
         connected = self._daemon_connected and self._bridge is not None
         self.save_proposal_button.setEnabled(bool(has_proposal and connected and not self._review_operation_running))
         adoptable = bool(
@@ -370,11 +447,11 @@ class BinnerPage(QWidget):
         self._last_profile = profile if isinstance(profile, Profile) else None
         self._update_buttons(running=False)
         if self._last_profile is not None:
-            self.status_label.setText(
+            set_status_text(self.status_label,
                 f"Sweep finished: {self._last_profile.description}"
             )
         else:
-            self.status_label.setText("Sweep finished with no stable steps recorded.")
+            set_status_text(self.status_label, "Sweep finished with no stable steps recorded.")
         self.sweep_finished.emit(self._last_profile)
         if self._runner is not None:
             self._runner.close()
@@ -392,18 +469,22 @@ class BinnerPage(QWidget):
     def _on_campaign_finished(self, campaign: object) -> None:
         if not isinstance(campaign, CampaignRecord):
             return
+        campaign_gpu = campaign.hardware.get("gpu") or campaign.hardware.get("id")
+        if campaign_gpu != self._gpu:
+            set_status_text(self.status_label, f"Ignored campaign for GPU {campaign_gpu}; selected GPU is {self._gpu}.")
+            return
         self._campaign = campaign
         if self._runner is not None:
             self._baseline_directory = os.path.join(self._runner.results_dir, "baselines")
-        self.campaign_outcome_label.setText(f"Campaign outcome: {campaign.outcome} (id: {campaign.id}).")
+        set_status_text(self.campaign_outcome_label, f"Campaign outcome: {campaign.outcome} (id: {campaign.id}).")
         restore = campaign.restore
         restore_text = "confirmed" if restore.confirmed else "NOT confirmed"
         restore_reason = f" Reason: {restore.reason}" if restore.reason else ""
-        self.restore_label.setText(f"Pre-campaign restore: {restore_text}.{restore_reason}")
+        set_status_text(self.restore_label, f"Pre-campaign restore: {restore_text}.{restore_reason}")
         rejected = campaign.analysis.get("rejected_samples", {})
         reasons = "; ".join(f"{offset} mV: {reason}" for offset, reason in rejected.items()) if rejected else "none"
         errors = "; ".join(campaign.errors) if campaign.errors else "none"
-        self.analysis_label.setText(f"Analysis/rejections: {reasons}. Campaign errors: {errors}.")
+        set_status_text(self.analysis_label, f"Analysis/rejections: {reasons}. Campaign errors: {errors}.")
         proposal = campaign.proposed_profile
         if proposal is None:
             withheld = (
@@ -411,7 +492,7 @@ class BinnerPage(QWidget):
                 if campaign.outcome != "completed"
                 else "pre-campaign restore was not confirmed"
             )
-            self.proposal_label.setText(
+            set_status_text(self.proposal_label,
                 f"Proposed values/provenance: no proposal was produced because {withheld}."
             )
         else:
@@ -420,14 +501,17 @@ class BinnerPage(QWidget):
                 if proposal.get(key) is not None
             ) or "no tunable values"
             provenance = proposal.get("provenance", {})
-            self.proposal_label.setText(
+            set_status_text(self.proposal_label,
                 f"Proposed values: {values}. Provenance: {json.dumps(dict(provenance), sort_keys=True)}"
             )
         self._update_review_controls()
+        self._update_action_descriptions()
 
     def _run_review_operation(self, action: str) -> None:
         record = self._campaign
         if record is None or self._bridge is None:
+            return
+        if (record.hardware.get("gpu") or record.hardware.get("id")) != self._gpu:
             return
         if action == "adopt" and (record.outcome != "completed" or not record.restore.confirmed):
             return
@@ -443,15 +527,15 @@ class BinnerPage(QWidget):
             self._review_operation_running = False
             if action == "save":
                 name = result.get("name", "proposal") if isinstance(result, dict) else "proposal"
-                self.status_label.setText(f"Proposal saved as {name!r}; it was not applied.")
+                set_status_text(self.status_label, f"Proposal saved as {name!r}; it was not applied.")
             else:
                 name = getattr(result, "profile_name", "proposal")
-                self.status_label.setText(f"Proposal {name!r} adopted after daemon read-back confirmation.")
+                set_status_text(self.status_label, f"Proposal {name!r} adopted after daemon read-back confirmation.")
             self._update_review_controls()
 
         def failed(message: str) -> None:
             self._review_operation_running = False
-            self.status_label.setText(f"Proposal {action} failed: {message}")
+            set_status_text(self.status_label, f"Proposal {action} failed: {message}")
             self._update_review_controls()
 
         call_operation = getattr(self._bridge, "call_operation", None)
@@ -467,7 +551,7 @@ class BinnerPage(QWidget):
         self._run_review_operation("adopt")
 
     def _on_error(self, message: str) -> None:
-        self.status_label.setText(f"Error: {message}")
+        set_status_text(self.status_label, f"Error: {message}")
         log.warning("binner error: %s", message)
 
     def _on_log(self, message: str) -> None:
@@ -488,7 +572,7 @@ class BinnerPage(QWidget):
             # claims one would be a lie about where the number came from
             # (spec sec 4.4 asked for a read-back; this path has none to give,
             # so it says what it does have).
-            self.status_label.setText(self._saved_line(saved))
+            set_status_text(self.status_label, self._saved_line(saved))
             self.status_label.setToolTip(
                 "The daemon stored the sweep's result and returned it; the values are the "
                 "measurement this client took, not a device read-back. Saving a profile "
@@ -497,7 +581,7 @@ class BinnerPage(QWidget):
 
         def _on_error(message: str) -> None:
             # The raw reason, unwrapped, so a bug report is possible.
-            self.status_label.setText(f"Save failed: {message}")
+            set_status_text(self.status_label, f"Save failed: {message}")
             QMessageBox.warning(self, "Save profile failed", message)
 
         self._bridge.call(METHOD_SAVE_PROFILE, {"profile": profile.to_dict()}, _on_result, _on_error)

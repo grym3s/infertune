@@ -50,6 +50,7 @@ from shared.protocol import (
 )
 
 from ...ipc_client import IpcBridge
+from ..accessibility import name_control, set_status_text, set_tab_chain
 
 log = logging.getLogger("client.ui.profile_manager")
 
@@ -73,6 +74,14 @@ class _SaveProfileDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addRow(buttons)
+        name_control(self.name_edit, "Profile name", "Name for the saved GPU profile")
+        name_control(self.description_edit, "Profile description", "Optional description of the saved GPU profile")
+        name_control(buttons.button(QDialogButtonBox.Ok), "Save profile", "Confirm the profile name and description")
+        name_control(buttons.button(QDialogButtonBox.Cancel), "Cancel profile save", "Close without saving a profile")
+        set_tab_chain(
+            self.name_edit, self.description_edit,
+            buttons.button(QDialogButtonBox.Ok), buttons.button(QDialogButtonBox.Cancel),
+        )
 
     def values(self) -> tuple[str, str]:
         return self.name_edit.text().strip(), self.description_edit.toPlainText().strip()
@@ -112,6 +121,8 @@ class ProfileManager(QWidget):
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setTabKeyNavigation(False)
+        self.table.itemSelectionChanged.connect(self._update_action_descriptions)
         layout.addWidget(self.table, stretch=2)
 
         self.status_label = QLabel("")
@@ -135,6 +146,7 @@ class ProfileManager(QWidget):
         layout.addWidget(QLabel("Auto-switch rules (process name -> profile):"))
         self.rules_table = QTableWidget(0, 3)
         self.rules_table.setHorizontalHeaderLabels(["Process", "Profile", "Enabled"])
+        self.rules_table.setTabKeyNavigation(False)
         self.rules_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.rules_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
         layout.addWidget(self.rules_table, stretch=1)
@@ -150,6 +162,35 @@ class ProfileManager(QWidget):
         rules_row.addWidget(self.remove_rule_button)
         rules_row.addWidget(self.save_rules_button)
         layout.addLayout(rules_row)
+        for widget, name, description in (
+            (self.table, "Saved profiles", "Select a profile to inspect, apply, export, or delete"),
+            (self.apply_button, "Apply selected profile", "Apply the selected profile to the target GPU"),
+            (self.save_button, "Save current state as profile", "Save daemon-confirmed GPU settings as a named profile"),
+            (self.delete_button, "Delete selected profile", "Delete the selected user profile"),
+            (self.export_button, "Export selected profile", "Export the selected profile to a file"),
+            (self.import_button, "Import profile", "Import a profile from a file"),
+            (self.rules_table, "Automatic profile rules", "Edit process names, profiles, and enabled states"),
+            (self.add_rule_button, "Add automatic profile rule", "Add a process-to-profile rule"),
+            (self.remove_rule_button, "Remove selected profile rule", "Remove the selected automatic profile rule"),
+            (self.save_rules_button, "Save automatic profile rules", "Save the current process-to-profile rules"),
+        ):
+            name_control(widget, name, description)
+        self.status_label.setAccessibleName("Profile operation status")
+        set_status_text(self.status_label, self.status_label.text())
+        self._update_action_descriptions()
+        set_tab_chain(
+            self.table, self.apply_button, self.save_button, self.delete_button,
+            self.export_button, self.import_button, self.rules_table,
+            self.add_rule_button, self.remove_rule_button, self.save_rules_button,
+        )
+
+    def _update_action_descriptions(self) -> None:
+        selected = self._selected_profile()
+        profile = selected.get("name", "selected profile") if selected else "selected profile"
+        self.apply_button.setAccessibleDescription(f"Apply {profile} to GPU {self.gpu_id}")
+        self.save_button.setAccessibleDescription(f"Save daemon-confirmed state of GPU {self.gpu_id} as a profile")
+        self.delete_button.setAccessibleDescription(f"Delete {profile} if it is a user profile")
+        self.export_button.setAccessibleDescription(f"Export {profile} to a file")
 
     # -- loading -----------------------------------------------------------
 
@@ -164,6 +205,7 @@ class ProfileManager(QWidget):
         gpu-agnostic (`list_profiles` is global) so only the target gpu
         changes."""
         self.gpu_id = gpu_id
+        self._update_action_descriptions()
 
     def _on_profiles_loaded(self, profiles: list[dict]) -> None:
         self._profiles = list(profiles)
@@ -172,11 +214,11 @@ class ProfileManager(QWidget):
             self.table.setItem(row, _NAME_COL, QTableWidgetItem(profile["name"]))
             self.table.setItem(row, _SOURCE_COL, QTableWidgetItem(profile["source"]))
             self.table.setItem(row, _DESC_COL, QTableWidgetItem(profile.get("description", "")))
-        self.status_label.setText("")
+        set_status_text(self.status_label, "")
         self.profiles_changed.emit()
 
     def _on_error(self, message: str) -> None:
-        self.status_label.setText(f"error: {message}")
+        set_status_text(self.status_label, f"error: {message}")
 
     def _selected_profile(self) -> dict | None:
         rows = self.table.selectionModel().selectedRows() if self.table.selectionModel() else []
@@ -208,7 +250,7 @@ class ProfileManager(QWidget):
         """
         row = next((i for i, p in enumerate(self._profiles) if p.get("name") == name), None)
         if row is None:
-            self.status_label.setText(f"no such profile: {name}")
+            set_status_text(self.status_label, f"no such profile: {name}")
             return False
         self.table.selectRow(row)
         self._on_apply_clicked()
@@ -224,14 +266,14 @@ class ProfileManager(QWidget):
     def _on_apply_clicked(self) -> None:
         profile = self._selected_profile()
         if profile is None:
-            self.status_label.setText("select a profile to apply")
+            set_status_text(self.status_label, "select a profile to apply")
             return
         self.bridge.call(
             METHOD_APPLY_PROFILE, {"gpu": self.gpu_id, "profile": profile}, self._on_apply_result, self._on_error
         )
 
     def _on_apply_result(self, state_dict: dict) -> None:
-        self.status_label.setText(f"applied {state_dict.get('profile')!r}: read-back confirmed")
+        set_status_text(self.status_label, f"applied {state_dict.get('profile')!r}: read-back confirmed")
         from shared.protocol import GpuState
 
         self.applied.emit(GpuState.from_dict(state_dict))
@@ -242,10 +284,10 @@ class ProfileManager(QWidget):
             return
         name, description = dialog.values()
         if not name:
-            self.status_label.setText("profile name is required")
+            set_status_text(self.status_label, "profile name is required")
             return
         if name in BUILTIN_PROFILE_NAMES:
-            self.status_label.setText(f"cannot save over the builtin profile {name!r}")
+            set_status_text(self.status_label, f"cannot save over the builtin profile {name!r}")
             return
         self.bridge.call(
             METHOD_GET_STATE,
@@ -278,16 +320,16 @@ class ProfileManager(QWidget):
         self.bridge.call(METHOD_SAVE_PROFILE, {"profile": profile.to_dict()}, self._on_save_result, self._on_error)
 
     def _on_save_result(self, saved: dict) -> None:
-        self.status_label.setText(f"saved profile {saved['name']!r}")
+        set_status_text(self.status_label, f"saved profile {saved['name']!r}")
         self.refresh()
 
     def _on_delete_clicked(self) -> None:
         profile = self._selected_profile()
         if profile is None:
-            self.status_label.setText("select a profile to delete")
+            set_status_text(self.status_label, "select a profile to delete")
             return
         if profile["name"] in BUILTIN_PROFILE_NAMES:
-            self.status_label.setText(f"cannot delete the builtin profile {profile['name']!r}")
+            set_status_text(self.status_label, f"cannot delete the builtin profile {profile['name']!r}")
             return
         confirm = QMessageBox.question(
             self,
@@ -303,15 +345,15 @@ class ProfileManager(QWidget):
         `_on_delete_clicked` after the user confirms, and directly by
         tests/scripting. Refuses builtin profiles, matching the daemon."""
         if name in BUILTIN_PROFILE_NAMES:
-            self.status_label.setText(f"cannot delete the builtin profile {name!r}")
+            set_status_text(self.status_label, f"cannot delete the builtin profile {name!r}")
             return
         self.bridge.call(METHOD_DELETE_PROFILE, {"name": name}, self._on_delete_result, self._on_error)
 
     def _on_delete_result(self, result: dict) -> None:
         if result.get("deleted"):
-            self.status_label.setText("profile deleted")
+            set_status_text(self.status_label, "profile deleted")
         else:
-            self.status_label.setText("no such profile")
+            set_status_text(self.status_label, "no such profile")
         self.refresh()
 
     # -- Export / Import -----------------------------------------------
@@ -319,7 +361,7 @@ class ProfileManager(QWidget):
     def _on_export_clicked(self) -> None:
         profile = self._selected_profile()
         if profile is None:
-            self.status_label.setText("select a profile to export")
+            set_status_text(self.status_label, "select a profile to export")
             return
         path, _filter = QFileDialog.getSaveFileName(self, "Export profile", f"{profile['name']}.json", "JSON (*.json)")
         if not path:
@@ -329,7 +371,7 @@ class ProfileManager(QWidget):
     def export_profile_to_path(self, profile: dict, path: str) -> None:
         with open(path, "w", encoding="utf-8") as f:
             json.dump(profile, f, indent=2, sort_keys=True)
-        self.status_label.setText(f"exported {profile['name']!r} to {path}")
+        set_status_text(self.status_label, f"exported {profile['name']!r} to {path}")
 
     def _on_import_clicked(self) -> None:
         path, _filter = QFileDialog.getOpenFileName(self, "Import profile", "", "JSON (*.json)")
@@ -342,15 +384,15 @@ class ProfileManager(QWidget):
             with open(path, "r", encoding="utf-8") as f:
                 raw = json.load(f)
         except (OSError, json.JSONDecodeError) as exc:
-            self.status_label.setText(f"import failed: {exc}")
+            set_status_text(self.status_label, f"import failed: {exc}")
             return
         if raw.get("name") in BUILTIN_PROFILE_NAMES:
-            self.status_label.setText(f"cannot import over the builtin profile {raw.get('name')!r}")
+            set_status_text(self.status_label, f"cannot import over the builtin profile {raw.get('name')!r}")
             return
         self.bridge.call(METHOD_SAVE_PROFILE, {"profile": raw}, self._on_import_result, self._on_error)
 
     def _on_import_result(self, saved: dict) -> None:
-        self.status_label.setText(f"imported profile {saved['name']!r}")
+        set_status_text(self.status_label, f"imported profile {saved['name']!r}")
         self.refresh()
 
     # -- Auto-switch rules ---------------------------------------------
@@ -362,6 +404,7 @@ class ProfileManager(QWidget):
         self.rules_table.setItem(row, 1, QTableWidgetItem(""))
         enabled_box = QCheckBox()
         enabled_box.setChecked(True)
+        name_control(enabled_box, f"Enable rule {row + 1}", "Enable or disable this process-to-profile rule")
         self.rules_table.setCellWidget(row, 2, enabled_box)
 
     def _on_remove_rule_clicked(self) -> None:
@@ -387,7 +430,7 @@ class ProfileManager(QWidget):
         try:
             rules = self._collect_rules()
         except (KeyError, ValueError, TypeError) as exc:
-            self.status_label.setText(f"invalid auto-switch rule: {exc}")
+            set_status_text(self.status_label, f"invalid auto-switch rule: {exc}")
             return
         self.bridge.call(
             METHOD_SET_AUTO_SWITCH,
@@ -398,7 +441,7 @@ class ProfileManager(QWidget):
 
     def _on_rules_saved(self, result: dict) -> None:
         self._auto_switch_rules = list(result.get("rules", []))
-        self.status_label.setText(f"saved {len(self._auto_switch_rules)} auto-switch rule(s)")
+        set_status_text(self.status_label, f"saved {len(self._auto_switch_rules)} auto-switch rule(s)")
 
     def load_auto_switch_rules(self, rules: list[dict]) -> None:
         """Populate the rules table from a `set_auto_switch`-shaped list
@@ -411,4 +454,5 @@ class ProfileManager(QWidget):
             self.rules_table.setItem(row, 1, QTableWidgetItem(rule.get("profile", "")))
             enabled_box = QCheckBox()
             enabled_box.setChecked(bool(rule.get("enabled", True)))
+            name_control(enabled_box, f"Enable rule {row + 1}", "Enable or disable this process-to-profile rule")
             self.rules_table.setCellWidget(row, 2, enabled_box)

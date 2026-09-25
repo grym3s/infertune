@@ -1,4 +1,4 @@
-# tunerD ⇄ RadeonTune protocol (frozen for the 2026-09-05 build)
+# tunerD ⇄ RadeonTune protocol
 
 Transport: **JSON-RPC 2.0**, one JSON object per line (`\n`-delimited, UTF-8),
 bidirectional on one connection.
@@ -17,7 +17,7 @@ The client and the daemon import it; neither may hand-write a message shape.
 
 | Method | Params | Result |
 |---|---|---|
-| `hello` | `{client: str, version: str}` | `DaemonInfo` |
+| `hello` | `{client: str, version: str, protocol?: str, capabilities?: object}` | `HelloResult` |
 | `list_gpus` | `{}` | `[GpuInfo]` |
 | `get_limits` | `{gpu: str}` | `Limits` |
 | `get_state` | `{gpu: str}` | `GpuState` |
@@ -83,14 +83,16 @@ the cached ones (docs/SAFETY.md S1/S2).
 | `watchdog` | `{gpu, event: "thermal_emergency"\|"driver_reset"\|"recovered"\|"woke", detail: str}`; the `woke` event (the card returned from runtime suspend) also carries `reapplied: bool` (did the daemon re-apply the last known state) |
 | `daemon_log` | `{level, message}` |
 
-## Data models (all fields present; unknown = `null`)
+## Data models (core fields present; unknown = `null`)
 
 ```
 DaemonInfo     {name:"tunerd", version, platform:"linux"|"windows", mock:bool, pid:int,
                 socket:str, driver:str}
+HelloResult    {DaemonInfo fields, protocol:"1.0", capabilities:{name:version}}
 GpuInfo        {id:str, name:str, vendor_id:str, device_id:str, subsystem:str|null,
                 bus:str|null, driver:str, vram_mb:int|null, supports:{power_cap,
-                voltage_offset, clock_offset, fan_control, runtime_pm}: bool}
+                voltage_offset, clock_offset, fan_control, runtime_pm}: bool,
+                capabilities?:{operation:{supported:bool, reason:str|null}}}
 Limits         {gpu, power_cap_w:{min,max,default}, voltage_offset_mv:{min,max},
                 clock_offset_mhz:{min,max}|null, fan_pwm_pct:{min,max}, temp_c:{max_safe,
                 emergency}, source?:"live"|"cached"|"unknown" (optional, default "live")}
@@ -107,9 +109,18 @@ Profile        {name, description, power_cap_w|null, voltage_offset_mv|null,
                 clock_offset_mhz|null, fan:{mode, pwm_pct|null, curve|null}|null,
                 created:str, source:"user"|"builtin"|"binner"}
 AutoSwitchRule {process:str, profile:str, enabled:bool}
- DaemonStatus   {uptime_s, connections:int, driver, gpus:[id], watchdog:{armed,
-                 last_event|null}, applied:{gpu:GpuState}}
+DaemonStatus   {uptime_s, connections:int, driver, gpus:[id], watchdog:{armed,
+                last_event|null}, applied:{gpu:GpuState},
+                driver_capability?:{supported:bool, reason:str|null}}
 ```
+
+`hello` defaults an omitted protocol to the daemon's current major version
+for older clients. Clients must reject an incompatible major version before
+using other methods. Capability versions are additive; a missing name means
+unsupported. On Windows, `GpuInfo.capabilities` gives operation-specific ADLX
+support and reasons. An empty GPU list can still carry an ADLX binding reason
+through `daemon_status.driver_capability`. Missing optional fields on older
+daemons mean unknown, not supported.
 
 `daemon_status.eviction_guard` is additive, read-only guard evidence. Its
 per-GPU entry separates the last measurement provenance (`vram_reason` and
@@ -221,6 +232,7 @@ states that, where the nulls alone would only say that nothing was read.
 | 1005 | GpuAsleep | the GPU is runtime-suspended, so its hwmon/OD attributes cannot be read or written (they fail with EBUSY while it is down). `wake: true` resumes it first (see above) and the mutation proceeds; without it, or when the resume itself fails, the message names the state that was read, the resume attempt and its outcome, and the remedy left to a client that opens the card |
 | 1006 | Locked | watchdog holds the GPU in emergency state |
 | 1007 | Unauthorized | `shutdown` from another user |
+| 1008 | IncompatibleProtocol | client and daemon protocol major versions differ |
 
 A GUI connection failure is not a protocol error: the client shows an
 actionable banner (launch daemon / use `--mock`).

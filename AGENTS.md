@@ -1,7 +1,10 @@
-# RadeonTune agent router
+# InferTune successor app — RadeonTune agent router
 
 RadeonTune is an AI-inference-first AMD GPU tuning application with a
 privileged hardware daemon and an unprivileged desktop/CLI client.
+It is the broader successor to the installed R9700-specific InferTune tuner
+in `../r9700-tunerd/`. The two daemons remain distinct hardware owners until
+the release handover; a shared product identity does not imply shared code.
 
 ## Start here
 

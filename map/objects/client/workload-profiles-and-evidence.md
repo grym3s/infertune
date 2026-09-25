@@ -3,16 +3,16 @@ type: object
 cluster: client
 universe: live
 status: verified
-verified_at: 2026-09-23
-branch: feat/pm-safe-vram-and-model-discovery
+verified_at: 2026-09-26
+branch: main
 entity: client/workload.py
 ---
 
 # Workload, profiles, and evidence
 
 The wired workload page combines model-server discovery and Binner sweeps;
-profiles preserve daemon-owned tuning settings, while several evidence helpers
-remain library/test-only rather than automatic product behavior.
+profiles preserve daemon-owned tuning settings. The client mode controller now
+uses workload observations to choose and apply profiles through the daemon.
 
 ## Why this shape
 
@@ -38,26 +38,27 @@ and its source adapters only read HTTP/files. A missing measurement stays
 - `ThroughputSource` adapters parse llama.cpp/vLLM counters or a user-written
   file; they only measure, never drive a workload or touch a driver.
   Citations: `client/workload.py:1`, `client/workload.py:181`, `client/workload.py:608`
-- The daemon wires `ProfileStore` for persisted profiles. Profile provenance
-  selection, workload classification/switch rules, ledger, regression,
-  volatility, auto-revert, analysis, and reporting are helper-only today:
-  no production path invokes an automatic workload-switch or a
-  ledger/report/regression/volatility/auto-revert pipeline.
-  Citations: `daemon/state.py:21`, `shared/profiles.py:333`, `shared/profiles.py:521`, `shared/ledger.py:1`, `client/regression.py:103`, `client/volatility.py:36`, `client/autorevert.py:381`, `client/report.py:520`
+- The daemon persists profiles. The desktop and optional controller service
+  invoke `ModeController` for workload classification, rules, hysteresis,
+  manual override, and verified profile transitions. Ledger, regression,
+  volatility, auto-revert, analysis, and reporting remain separate helpers.
+  Citations: `daemon/state.py`, `client/app.py`, `client/controller_runtime.py`,
+  `client/mode_controller.py`, `client/controller_service.py`.
 
 ## Connected to
 
 - **owns:** workload measurement adapters, model-server observation, Binner
-  results/profile proposal, and helper-only evidence formats/decisions.
+  results/profile proposal, and workload observation for mode selection.
 - **owned-by:** the desktop Workload page and the daemon's profile RPC/store.
 - **joins:** [desktop and CLI](desktop-and-cli.md),
   [IPC contract](../contracts/ipc-contract.md),
   [safety contract](../contracts/safety-contract.md), and
-  [test/acceptance evidence](../delivery/test-and-acceptance-evidence.md).
+  [test/acceptance evidence](../delivery/test-and-acceptance-evidence.md), and
+  [mode controller and ownership](mode-controller-and-ownership.md).
 - **looks-like-but-is-not:** Binner's persisted sweep/profile is measurement
   evidence, not physical-card verification; the Models scan is HTTP/procfs
-  observation, not GPU discovery; helper-only rules do not cause a profile
-  apply until an integration calls them.
+  observation, not GPU discovery; policy decisions request a daemon apply,
+  while device readback remains the authority for confirmed state.
 
 ## If you change this
 
@@ -66,7 +67,7 @@ and its source adapters only read HTTP/files. A missing measurement stays
   sweep sequencing/restore and its JSON schema (`client/binner.py:296`,
   `client/binner.py:641`); throughput adapter semantics (`client/workload.py:181`);
   model-scan identity/budgets (`client/models.py:105`); profile provenance or
-  helper-only workload selection (`shared/profiles.py:333`, `shared/profiles.py:606`).
+  workload selection (`client/mode_controller.py`, `client/controller_runtime.py`).
 - **Does not hit:** direct driver policy or hardware safety limits; those are
   daemon-owned. Editing a helper-only module does not change live behavior
   without first wiring it into a client or daemon path.
@@ -79,7 +80,8 @@ and its source adapters only read HTTP/files. A missing measurement stays
 | model servers | Read-only HTTP identity, slot, and model evidence. |
 | Binner | Requests daemon operations and records client-measured sweep evidence. |
 | daemon profile store | Persists/returns profiles; only daemon application mutates device state. |
-| helper modules | Pure or file-format utilities; currently not auto-invoked by production flows. |
+| mode controller | Observes workload and requests mode/profile transitions through the daemon. |
+| evidence helpers | Pure or file-format utilities; some remain outside production flows. |
 
 ## See
 

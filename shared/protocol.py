@@ -16,11 +16,21 @@ import json
 import math
 import os
 import platform as _platform
+import re
 import sys
 import tempfile
 from typing import Any
 
 from shared.evidence import EvidenceDatum
+
+PROTOCOL_VERSION = "1.0"
+
+
+def protocol_major(version: str) -> int:
+    """Return the major wire version, rejecting malformed version strings."""
+    if not isinstance(version, str) or re.fullmatch(r"[1-9][0-9]*\.[0-9]+", version) is None:
+        raise ValueError(f"invalid protocol version {version!r}")
+    return int(version.split(".", 1)[0])
 
 # ---------------------------------------------------------------------------
 # Framing
@@ -183,6 +193,7 @@ ERROR_DRIVER_ERROR = 1004
 ERROR_GPU_ASLEEP = 1005
 ERROR_LOCKED = 1006
 ERROR_UNAUTHORIZED = 1007
+ERROR_INCOMPATIBLE_PROTOCOL = 1008
 
 #: code -> canonical name, from the docs/PROTOCOL.md error table.
 ERROR_NAMES: dict[int, str] = {
@@ -195,6 +206,7 @@ ERROR_NAMES: dict[int, str] = {
     ERROR_GPU_ASLEEP: "GpuAsleep",
     ERROR_LOCKED: "Locked",
     ERROR_UNAUTHORIZED: "Unauthorized",
+    ERROR_INCOMPATIBLE_PROTOCOL: "IncompatibleProtocol",
 }
 
 
@@ -297,6 +309,50 @@ class DaemonInfo:
         )
 
 
+@dataclasses.dataclass(frozen=True)
+class Capability:
+    name: str
+    version: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not self.name:
+            raise ValueError("capability name must be nonempty")
+        if type(self.version) is not int or self.version < 1:
+            raise ValueError("capability version must be a positive integer")
+
+
+@dataclasses.dataclass
+class HelloResult(DaemonInfo):
+    protocol: str = PROTOCOL_VERSION
+    capabilities: dict[str, int] = dataclasses.field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        protocol_major(self.protocol)
+        if not isinstance(self.capabilities, dict):
+            raise TypeError("capabilities must be an object")
+        for name, version in self.capabilities.items():
+            Capability(name, version)
+
+    @property
+    def protocol_major(self) -> int:
+        return protocol_major(self.protocol)
+
+    def supports(self, name: str, min_version: int = 1) -> bool:
+        return self.capabilities.get(name, 0) >= min_version
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "HelloResult":
+        _require_keys(d, ("name", "version"), cls.__name__)
+        return cls(
+            name=d["name"], version=d["version"],
+            platform=d.get("platform", "linux"), mock=d.get("mock", False),
+            pid=d.get("pid", 0), socket=d.get("socket", ""), driver=d.get("driver", ""),
+            protocol=d.get("protocol", PROTOCOL_VERSION),
+            capabilities=d.get("capabilities", {}),
+        )
+
+
 @dataclasses.dataclass
 class GpuSupports:
     power_cap: bool
@@ -335,6 +391,7 @@ class GpuInfo:
     driver: str
     vram_mb: int | None
     supports: GpuSupports
+    capabilities: dict[str, dict[str, bool | str | None]] = dataclasses.field(default_factory=dict)
 
     def __post_init__(self) -> None:
         _require_type("id", self.id, str)
@@ -349,6 +406,13 @@ class GpuInfo:
         if self.vram_mb is not None:
             _require_type("vram_mb", self.vram_mb, int)
         _require_type("supports", self.supports, GpuSupports)
+        if not isinstance(self.capabilities, dict):
+            raise TypeError("capabilities must be an object")
+        for operation, detail in self.capabilities.items():
+            if not isinstance(operation, str) or not isinstance(detail, dict):
+                raise TypeError("capabilities must map operation names to objects")
+            if type(detail.get("supported")) is not bool or not (detail.get("reason") is None or isinstance(detail.get("reason"), str)):
+                raise TypeError("capability details require supported: bool and reason: str|null")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -361,6 +425,7 @@ class GpuInfo:
             "driver": self.driver,
             "vram_mb": self.vram_mb,
             "supports": self.supports.to_dict(),
+            "capabilities": self.capabilities,
         }
 
     @classmethod
@@ -380,6 +445,7 @@ class GpuInfo:
             driver=d["driver"],
             vram_mb=d["vram_mb"],
             supports=GpuSupports.from_dict(d["supports"]),
+            capabilities=d.get("capabilities", {}),
         )
 
 

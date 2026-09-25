@@ -44,6 +44,7 @@ from PySide6.QtWidgets import (
 from shared.protocol import GpuState, Limits, RUNTIME_PM_SUSPENDED
 
 from .. import tokens
+from ..accessibility import name_control, set_status_text, set_tab_chain
 from ..primitives import Verification, acknowledgement_line, repolish
 
 #: Fraction of a control's full magnitude (measured from the "safe" zero
@@ -125,6 +126,7 @@ class _ControlRow(QGroupBox):
         self.ack_label.setObjectName("VerificationLine")
         self.ack_label.setWordWrap(True)
         self.ack_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.ack_label.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         #: Same as the error line: the receipt keeps its space only while there
         #: is a receipt. It still persists until the next apply on this control
         #: (spec sec 4.3); it just does not hold a blank line open before one
@@ -153,13 +155,25 @@ class _ControlRow(QGroupBox):
         layout.addWidget(self.ack_label)
 
         self.slider.valueChanged.connect(self._on_slider_changed)
+        name_control(self.slider, f"{spec.title} request", f"Choose requested {spec.title.lower()} in {spec.unit}")
+        name_control(self.apply_button, f"Apply {spec.title}", f"Apply requested {spec.title.lower()} through the daemon")
+        name_control(self.revert_button, f"Revert {spec.title}", f"Restore last confirmed {spec.title.lower()}")
+        name_control(self.wake_button, f"Wake and apply {spec.title}", f"Wake the GPU and apply requested {spec.title.lower()}")
+        self.readback_label.setAccessibleName(f"{spec.title} read-back")
+        self.verify_label.setAccessibleName(f"{spec.title} verification")
+        self.ack_label.setAccessibleName(f"{spec.title} apply receipt")
+        self.error_label.setAccessibleName(f"{spec.title} error")
+        for label in (self.readback_label, self.verify_label, self.ack_label, self.error_label):
+            set_status_text(label, label.text())
+        set_tab_chain(self.slider, self.apply_button, self.revert_button, self.wake_button, self.ack_label)
 
     # -- verification state (spec sec 4) ------------------------------------
 
     def set_verification(self, verification: Verification) -> None:
         """Render this control's sec 4 state."""
         self.verification = verification
-        self.verify_label.setText(verification.text)
+        set_status_text(self.verify_label, verification.text)
+        self.verify_label.setAccessibleDescription(verification.text)
         self.verify_label.setProperty("state", verification.state.value)
         repolish(self.verify_label)
 
@@ -172,7 +186,7 @@ class _ControlRow(QGroupBox):
         (`clear_acknowledgement`), so no caller can hand it a number the device
         did not report.
         """
-        self.ack_label.setText(text)
+        set_status_text(self.ack_label, text)
         self.ack_label.setVisible(bool(text))
         self.ack_label.setProperty("state", self.verification.state.value)
         repolish(self.ack_label)
@@ -218,10 +232,12 @@ class _ControlRow(QGroupBox):
     def configure(self, limits, current_value: float | None, supported: bool) -> None:
         self.supported = supported
         if not supported or current_value is None:
+            self.last_applied_value = None
             self.slider.setEnabled(False)
             self.apply_button.setEnabled(False)
+            self.revert_button.setEnabled(False)
             self.value_label.setText("Unsupported")
-            self.readback_label.setText("read-back: unsupported by driver")
+            set_status_text(self.readback_label, "read-back: unsupported by driver")
             return
         self.min_value = limits.min
         self.max_value = limits.max
@@ -230,14 +246,30 @@ class _ControlRow(QGroupBox):
         self.slider.setValue(int(current_value))
         self.slider.blockSignals(False)
         self.value_label.setText(f"{int(current_value)} {self.spec.unit}")
-        self.readback_label.setText(f"read-back: {current_value:g} {self.spec.unit}")
+        set_status_text(self.readback_label, f"read-back: {current_value:g} {self.spec.unit}")
         self.last_applied_value = current_value
+        self.slider.setEnabled(True)
         self.apply_button.setEnabled(True)
+        self.revert_button.setEnabled(True)
         self.wake_button.setVisible(False)
+
+    def clear_for_gpu_switch(self) -> None:
+        """Remove read-back, receipt, and controls belonging to the old GPU."""
+        self.last_applied_value = None
+        self.supported = False
+        self.slider.setEnabled(False)
+        self.apply_button.setEnabled(False)
+        self.revert_button.setEnabled(False)
+        self.wake_button.setVisible(False)
+        self.value_label.setText("--")
+        set_status_text(self.readback_label, "read-back: --")
+        self.set_error("")
+        self.clear_acknowledgement()
+        self.set_verification(Verification.unverified())
 
     def set_readback(self, value: float) -> None:
         self.last_applied_value = value
-        self.readback_label.setText(f"read-back: {value:g} {self.spec.unit}")
+        set_status_text(self.readback_label, f"read-back: {value:g} {self.spec.unit}")
         self.slider.blockSignals(True)
         self.slider.setValue(int(value))
         self.slider.blockSignals(False)
@@ -246,7 +278,7 @@ class _ControlRow(QGroupBox):
         self.wake_button.setVisible(False)
 
     def set_error(self, message: str) -> None:
-        self.error_label.setText(message)
+        set_status_text(self.error_label, message)
         # The line is only there while it has something to say; see __init__.
         self.error_label.setVisible(bool(message))
 
@@ -289,6 +321,9 @@ class OcSliders(QWidget):
         self._bridge = bridge
         self._gpu: str | None = None
         self._limits: Limits | None = None
+        self._pending_state: GpuState | None = None
+        self._request_generation = 0
+        self._ready_for_target = False
         #: Overridable confirmation hook (tests replace this to avoid a
         #: real modal QMessageBox).
         self.confirm_fn: ConfirmFn = _default_confirm
@@ -298,6 +333,7 @@ class OcSliders(QWidget):
         outer.setSpacing(12)
 
         self.lock_checkbox = QCheckBox("Unlock voltage / clock offset controls")
+        name_control(self.lock_checkbox, "Unlock offset controls", "Enable voltage and clock offset edits after reviewing the risk")
         outer.addWidget(self.lock_checkbox)
 
         self.rows: dict[str, _ControlRow] = {}
@@ -312,21 +348,46 @@ class OcSliders(QWidget):
         outer.addStretch(1)
         self.lock_checkbox.toggled.connect(self._on_lock_toggled)
         self._on_lock_toggled(False)
+        set_tab_chain(
+            self.lock_checkbox,
+            *(control for row in self.rows.values() for control in (
+                row.slider, row.apply_button, row.revert_button, row.wake_button, row.ack_label
+            )),
+        )
 
     def _on_lock_toggled(self, checked: bool) -> None:
         for spec in _CONTROLS:
             row = self.rows[spec.key]
             if spec.requires_unlock and row.supported:
-                row.slider.setEnabled(checked)
-                row.apply_button.setEnabled(checked)
+                row.slider.setEnabled(checked and self._ready_for_target)
+                row.apply_button.setEnabled(checked and self._ready_for_target)
 
     # -- wiring --------------------------------------------------------
 
     def set_gpu(self, gpu_id: str) -> None:
         self._gpu = gpu_id
+        self._request_generation += 1
+        generation = self._request_generation
+        self._ready_for_target = False
+        for row in self.rows.values():
+            row.clear_for_gpu_switch()
+            title = row.spec.title.lower()
+            row.apply_button.setAccessibleDescription(f"Apply requested {title} to GPU {gpu_id} through the daemon")
+            row.wake_button.setAccessibleDescription(f"Wake GPU {gpu_id} and apply requested {title}")
+            row.revert_button.setAccessibleDescription(f"Restore last confirmed {title} for GPU {gpu_id}")
         self._limits = None
-        self._bridge.call("get_limits", {"gpu": gpu_id}, self._on_limits, self._on_error_generic)
-        self._bridge.call("get_state", {"gpu": gpu_id}, self._on_state_result, self._on_error_generic)
+        self._pending_state = None
+        current = lambda: generation == self._request_generation and gpu_id == self._gpu
+        self._bridge.call(
+            "get_limits", {"gpu": gpu_id},
+            lambda limits: self._on_limits(limits) if current() else None,
+            lambda message: self._on_error_generic(message) if current() else None,
+        )
+        self._bridge.call(
+            "get_state", {"gpu": gpu_id},
+            lambda state: self._on_state_result(state) if current() else None,
+            lambda message: self._on_error_generic(message) if current() else None,
+        )
 
     def _on_error_generic(self, message: str) -> None:
         for row in self.rows.values():
@@ -334,11 +395,17 @@ class OcSliders(QWidget):
             row.set_verification(Verification.failed(message))
 
     def _on_limits(self, limits_dict: dict) -> None:
-        self._limits = Limits.from_dict(limits_dict)
+        limits = Limits.from_dict(limits_dict)
+        if limits.gpu != self._gpu:
+            return
+        self._limits = limits
         self._maybe_configure()
 
     def _on_state_result(self, state_dict: dict) -> None:
-        self._pending_state = GpuState.from_dict(state_dict)
+        state = GpuState.from_dict(state_dict)
+        if state.gpu != self._gpu:
+            return
+        self._pending_state = state
         self._maybe_configure()
 
     @staticmethod
@@ -352,10 +419,13 @@ class OcSliders(QWidget):
         )
 
     def _maybe_configure(self) -> None:
-        if self._limits is None or getattr(self, "_pending_state", None) is None:
+        if self._limits is None or self._pending_state is None:
             return
         state = self._pending_state
         limits = self._limits
+        if state.gpu != self._gpu or limits.gpu != self._gpu:
+            return
+        self._ready_for_target = True
         self.rows["power_cap_w"].configure(limits.power_cap_w, state.power_cap_w, True)
         self.rows["voltage_offset_mv"].configure(limits.voltage_offset_mv, state.voltage_offset_mv, True)
         clock_supported = limits.clock_offset_mhz is not None
@@ -403,9 +473,15 @@ class OcSliders(QWidget):
     # -- apply -----------------------------------------------------------
 
     def _on_apply(self, spec: _ControlSpec, *, wake: bool) -> None:
-        if self._gpu is None:
+        if self._gpu is None or not self._ready_for_target:
             return
         row = self.rows[spec.key]
+        if not row.supported or (not row.apply_button.isEnabled() and not wake):
+            return
+        if spec.requires_unlock and not self.lock_checkbox.isChecked():
+            return
+        generation = self._request_generation
+        gpu_id = self._gpu
         value = row.slider.value()
         if not wake and row.is_beyond_safe_band(value):
             message = (
@@ -425,7 +501,11 @@ class OcSliders(QWidget):
         row.set_verification(Verification.pending(f"{value} {spec.unit}"))
 
         def on_result(state_dict: dict) -> None:
+            if generation != self._request_generation or gpu_id != self._gpu:
+                return
             state = GpuState.from_dict(state_dict)
+            if state.gpu != gpu_id:
+                return
             self.on_state(state)
             # The receipt is composed from the daemon's read-back, never from
             # the requested value: if 220 W was asked for and the device
@@ -435,6 +515,8 @@ class OcSliders(QWidget):
             row.acknowledge()
 
         def on_error(message: str) -> None:
+            if generation != self._request_generation or gpu_id != self._gpu:
+                return
             if "[1005]" in message:
                 reason = "GPU is asleep (runtime-suspended); wake it to apply this change."
                 row.wake_button.setVisible(True)

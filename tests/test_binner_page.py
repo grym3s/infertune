@@ -19,7 +19,7 @@ from client.campaign import (
     finalise_campaign,
 )
 from client.ui.widgets.binner_page import BinnerPage
-from shared.protocol import METHOD_APPLY_PROFILE, METHOD_SAVE_PROFILE
+from shared.protocol import METHOD_APPLY_PROFILE, METHOD_SAVE_PROFILE, Profile
 
 
 class _Rpc:
@@ -116,3 +116,46 @@ def test_review_controls_save_then_explicitly_adopt_through_controller(qtbot):
     page.adopt_proposal_button.click()
     assert bridge.rpc.calls == [METHOD_SAVE_PROFILE, METHOD_SAVE_PROFILE, METHOD_APPLY_PROFILE]
     assert "read-back confirmation" in page.status_label.text().lower()
+
+
+def test_switching_gpu_discards_prior_campaign_before_adoption(qtbot):
+    """A GPU switch must not leave the previous GPU's campaign actionable."""
+    bridge = _Bridge()
+    page = BinnerPage(bridge, "ipc", "gpu-0")
+    qtbot.addWidget(page)
+    page._on_finished(Profile(
+        name="gpu-0-result", description="GPU 0 sweep", power_cap_w=200,
+        voltage_offset_mv=-20, clock_offset_mhz=None, fan=None,
+        created="2026-09-23T00:01:00+00:00", source="binner",
+    ))
+    page._on_campaign_finished(_campaign())
+    bridge.connected.emit(object())
+    assert page.save_button.isEnabled()
+    assert page.adopt_proposal_button.isEnabled()
+
+    page.set_gpu("gpu-1")
+
+    assert page.gpu == "gpu-1"
+    assert not page.save_button.isEnabled()
+    assert not page.save_proposal_button.isEnabled()
+    assert not page.adopt_proposal_button.isEnabled()
+    assert "gpu-1" in page.status_label.text().lower()
+    assert "no campaign" in page.campaign_outcome_label.text().lower()
+    assert "no reviewed campaign" in page.adopt_proposal_button.accessibleDescription().lower()
+    page._on_adopt_proposal_clicked()
+    assert bridge.rpc.calls == []
+
+
+def test_campaign_for_another_gpu_cannot_be_adopted(qtbot):
+    """A delayed campaign signal must not activate review on another GPU."""
+    bridge = _Bridge()
+    page = BinnerPage(bridge, "ipc", "gpu-1")
+    qtbot.addWidget(page)
+    bridge.connected.emit(object())
+
+    page._on_campaign_finished(_campaign())
+
+    assert not page.save_proposal_button.isEnabled()
+    assert not page.adopt_proposal_button.isEnabled()
+    page._on_adopt_proposal_clicked()
+    assert bridge.rpc.calls == []

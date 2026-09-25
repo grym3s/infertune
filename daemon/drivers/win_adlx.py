@@ -71,6 +71,7 @@ from __future__ import annotations
 
 import abc
 import ctypes
+import dataclasses
 import glob
 import os
 import platform as _platform
@@ -595,21 +596,31 @@ class _CtypesAdlxBinding:
         self._system = _ComObject(sys_ptr.value or 0)
         self._system._VTBL = _IADLXSystemVtbl
 
+        self._perf = None
         perf_ptr = c_void_p()
-        adlx_call(
-            self._system.vt.GetPerformanceMonitoringServices(self._system._ptr, byref(perf_ptr)),
-            "IADLXSystem::GetPerformanceMonitoringServices",
-        )
-        self._perf = _ComObject(perf_ptr.value or 0)
-        self._perf._VTBL = _IADLXPerformanceMonitoringServicesVtbl
+        try:
+            adlx_call(
+                self._system.vt.GetPerformanceMonitoringServices(self._system._ptr, byref(perf_ptr)),
+                "IADLXSystem::GetPerformanceMonitoringServices",
+            )
+        except Unsupported:
+            pass
+        else:
+            self._perf = _ComObject(perf_ptr.value or 0)
+            self._perf._VTBL = _IADLXPerformanceMonitoringServicesVtbl
 
+        self._tuning = None
         tuning_ptr = c_void_p()
-        adlx_call(
-            self._system.vt.GetGPUTuningServices(self._system._ptr, byref(tuning_ptr)),
-            "IADLXSystem::GetGPUTuningServices",
-        )
-        self._tuning = _ComObject(tuning_ptr.value or 0)
-        self._tuning._VTBL = _IADLXGPUTuningServicesVtbl
+        try:
+            adlx_call(
+                self._system.vt.GetGPUTuningServices(self._system._ptr, byref(tuning_ptr)),
+                "IADLXSystem::GetGPUTuningServices",
+            )
+        except Unsupported:
+            pass
+        else:
+            self._tuning = _ComObject(tuning_ptr.value or 0)
+            self._tuning._VTBL = _IADLXGPUTuningServicesVtbl
 
     def __del__(self):  # pragma: no cover - native cleanup
         try:
@@ -664,6 +675,8 @@ class _CtypesAdlxBinding:
             gpu_list.close()
 
     def _manual_fan(self, native: _ComObject) -> _ComObject | None:
+        if self._tuning is None:
+            return None
         supported = ctypes.c_int()
         adlx_call(
             self._tuning.vt.IsSupportedManualFanTuning(self._tuning._ptr, native._ptr, byref(supported)),
@@ -681,6 +694,8 @@ class _CtypesAdlxBinding:
         return obj
 
     def _manual_power(self, native: _ComObject) -> _ComObject | None:
+        if self._tuning is None:
+            return None
         supported = ctypes.c_int()
         adlx_call(
             self._tuning.vt.IsSupportedManualPowerTuning(self._tuning._ptr, native._ptr, byref(supported)),
@@ -698,6 +713,8 @@ class _CtypesAdlxBinding:
         return obj
 
     def _manual_gfx(self, native: _ComObject) -> _ComObject | None:
+        if self._tuning is None:
+            return None
         supported = ctypes.c_int()
         adlx_call(
             self._tuning.vt.IsSupportedManualGFXTuning(self._tuning._ptr, native._ptr, byref(supported)),
@@ -719,44 +736,85 @@ class _CtypesAdlxBinding:
             "power_cap_w": None,
             "voltage_offset_mv": None,
             "clock_offset_mhz": None,
-            "fan_pwm_pct": (0, 100),
-            "fan_temp_c": (0, 110),
+            "fan_pwm_pct": None,
+            "fan_temp_c": None,
             "fan_points": 0,
         }
-        power = self._manual_power(native)
-        if power is not None:
-            r = _IntRange()
-            adlx_call(power.vt.GetTuningRange(power._ptr, byref(r)), "IADLXManualPowerTuning::GetTuningRange")
-            result["power_cap_w"] = (float(r.minValue), float(r.maxValue), 0.0)
-        gfx = self._manual_gfx(native)
-        if gfx is not None:
-            cr = _IntRange()
-            adlx_call(gfx.vt.GetGFXClockRange(gfx._ptr, byref(cr)), "IADLXManualGraphicsTuning::GetGFXClockRange")
-            result["clock_offset_mhz"] = (float(cr.minValue), float(cr.maxValue))
-            vr = _IntRange()
-            adlx_call(gfx.vt.GetGFXVoltageRange(gfx._ptr, byref(vr)), "IADLXManualGraphicsTuning::GetGFXVoltageRange")
-            result["voltage_offset_mv"] = (float(vr.minValue), float(vr.maxValue))
-        fan = self._manual_fan(native)
-        if fan is not None:
-            sr, tr = _IntRange(), _IntRange()
-            adlx_call(
-                fan.vt.GetFanTuningRanges(fan._ptr, byref(sr), byref(tr)),
-                "IADLXManualFanTuning::GetFanTuningRanges",
-            )
-            result["fan_pwm_pct"] = (float(sr.minValue), float(sr.maxValue))
-            result["fan_temp_c"] = (float(tr.minValue), float(tr.maxValue))
-            states_ptr = c_void_p()
-            adlx_call(
-                fan.vt.GetEmptyFanTuningStates(fan._ptr, byref(states_ptr)),
-                "IADLXManualFanTuning::GetEmptyFanTuningStates",
-            )
-            states = _ComObject(states_ptr.value or 0)
-            states._VTBL = _IADLXFanTuningStateListVtbl
-            result["fan_points"] = states.vt.Size(states._ptr)
-            states.close()
+        if self._tuning is None:
+            reason = "ADLX tuning service unavailable"
+            result["range_reasons"] = {key: reason for key in (
+                "power_cap_w", "voltage_offset_mv", "clock_offset_mhz", "fan_pwm_pct", "fan_control",
+            )}
+            return result
+        reasons: dict[str, str] = {}
+        try:
+            power = self._manual_power(native)
+            if power is not None:
+                try:
+                    r = _IntRange()
+                    adlx_call(power.vt.GetTuningRange(power._ptr, byref(r)), "IADLXManualPowerTuning::GetTuningRange")
+                    result["power_cap_w"] = (float(r.minValue), float(r.maxValue), 0.0)
+                finally:
+                    power.close()
+        except Unsupported as exc:
+            reasons["power_cap_w"] = exc.message
+
+        try:
+            gfx = self._manual_gfx(native)
+            if gfx is not None:
+                try:
+                    cr = _IntRange()
+                    try:
+                        adlx_call(gfx.vt.GetGFXClockRange(gfx._ptr, byref(cr)), "IADLXManualGraphicsTuning::GetGFXClockRange")
+                        result["clock_offset_mhz"] = (float(cr.minValue), float(cr.maxValue))
+                    except Unsupported as exc:
+                        reasons["clock_offset_mhz"] = exc.message
+                    vr = _IntRange()
+                    try:
+                        adlx_call(gfx.vt.GetGFXVoltageRange(gfx._ptr, byref(vr)), "IADLXManualGraphicsTuning::GetGFXVoltageRange")
+                        result["voltage_offset_mv"] = (float(vr.minValue), float(vr.maxValue))
+                    except Unsupported as exc:
+                        reasons["voltage_offset_mv"] = exc.message
+                finally:
+                    gfx.close()
+        except Unsupported as exc:
+            reasons["clock_offset_mhz"] = exc.message
+            reasons["voltage_offset_mv"] = exc.message
+
+        try:
+            fan = self._manual_fan(native)
+            if fan is not None:
+                try:
+                    sr, tr = _IntRange(), _IntRange()
+                    adlx_call(
+                        fan.vt.GetFanTuningRanges(fan._ptr, byref(sr), byref(tr)),
+                        "IADLXManualFanTuning::GetFanTuningRanges",
+                    )
+                    result["fan_pwm_pct"] = (float(sr.minValue), float(sr.maxValue))
+                    result["fan_temp_c"] = (float(tr.minValue), float(tr.maxValue))
+                    states_ptr = c_void_p()
+                    adlx_call(
+                        fan.vt.GetEmptyFanTuningStates(fan._ptr, byref(states_ptr)),
+                        "IADLXManualFanTuning::GetEmptyFanTuningStates",
+                    )
+                    states = _ComObject(states_ptr.value or 0)
+                    states._VTBL = _IADLXFanTuningStateListVtbl
+                    try:
+                        result["fan_points"] = states.vt.Size(states._ptr)
+                    finally:
+                        states.close()
+                finally:
+                    fan.close()
+        except Unsupported as exc:
+            reasons["fan_pwm_pct"] = exc.message
+            reasons["fan_control"] = exc.message
+        if reasons:
+            result["range_reasons"] = reasons
         return result
 
     def get_metrics(self, native: _ComObject) -> dict[str, Any]:
+        if self._perf is None:
+            raise Unsupported("ADLX performance monitoring service unavailable")
         metrics_ptr = c_void_p()
         adlx_call(
             self._perf.vt.GetCurrentGPUMetrics(self._perf._ptr, native._ptr, byref(metrics_ptr)),
@@ -946,6 +1004,8 @@ class _CtypesAdlxBinding:
             fan.close()
 
     def reset_to_factory(self, native: _ComObject) -> None:
+        if self._tuning is None:
+            raise Unsupported("ADLX tuning service unavailable; reset is unsupported")
         adlx_call(
             self._tuning.vt.ResetToFactory(self._tuning._ptr, native._ptr),
             "IADLXGPUTuningServices::ResetToFactory",
@@ -1004,6 +1064,22 @@ def _load_binding() -> AdlxBinding:
     return _CtypesAdlxBinding(dll_path)
 
 
+@dataclasses.dataclass(frozen=True)
+class AdlxCapability:
+    supported: bool
+    reason: str | None = None
+
+
+def discover_adlx_capability() -> AdlxCapability:
+    """Report whether the ADLX binding can load, including the failure reason."""
+    try:
+        _load_binding()
+    except (Unsupported, DriverError, OSError) as exc:
+        reason = exc.message if isinstance(exc, (Unsupported, DriverError)) else str(exc)
+        return AdlxCapability(False, reason)
+    return AdlxCapability(True)
+
+
 # ---------------------------------------------------------------------------
 # WinAdlxDriver
 # ---------------------------------------------------------------------------
@@ -1038,9 +1114,21 @@ class WinAdlxDriver(BaseDriver):
             try:
                 self._binding = _load_binding()
             except Unsupported as exc:
-                self._binding_error = str(exc)
+                self._binding_error = exc.message
                 raise
+            except (DriverError, OSError) as exc:
+                detail = exc.message if isinstance(exc, DriverError) else str(exc)
+                self._binding_error = f"{DLL_NAME} could not initialize: {detail}"
+                raise Unsupported(self._binding_error) from exc
             return self._binding
+
+    def binding_capability(self) -> AdlxCapability:
+        """Binding availability without initializing ADLX a second time."""
+        try:
+            self._ensure_binding()
+        except (Unsupported, OSError) as exc:
+            return AdlxCapability(False, exc.message if isinstance(exc, Unsupported) else str(exc))
+        return AdlxCapability(True)
 
     def _refresh_gpus(self) -> AdlxBinding:
         binding = self._ensure_binding()
@@ -1054,6 +1142,74 @@ class WinAdlxDriver(BaseDriver):
             raise DriverError(f"unknown gpu id {gpu!r}")
         return self._gpus[gpu]
 
+    @staticmethod
+    def _ranges_for(binding: AdlxBinding, native: Any) -> dict[str, Any]:
+        try:
+            return binding.get_ranges(native)
+        except Unsupported as exc:
+            reason = exc.message
+            return {
+                "power_cap_w": None,
+                "voltage_offset_mv": None,
+                "clock_offset_mhz": None,
+                "fan_pwm_pct": None,
+                "fan_temp_c": None,
+                "fan_points": 0,
+                "range_reasons": {key: reason for key in (
+                    "power_cap_w", "voltage_offset_mv", "clock_offset_mhz", "fan_pwm_pct", "fan_control",
+                )},
+            }
+
+    def get_capabilities(self, gpu: str) -> dict[str, dict[str, bool | str | None]]:
+        """Per-operation availability for the optional Windows beta wire field."""
+        record = self._lookup(gpu)
+        binding = self._ensure_binding()
+        native = record["native"]
+        ranges = self._ranges_for(binding, native)
+        reasons = ranges.get("range_reasons", {})
+
+        def capability(supported: bool, key: str, fallback: str) -> dict[str, bool | str | None]:
+            return {"supported": supported, "reason": None if supported else reasons.get(key, fallback)}
+
+        def readable(
+            supported: bool, key: str, fallback: str, read
+        ) -> dict[str, bool | str | None]:
+            if not supported:
+                return capability(False, key, fallback)
+            try:
+                value = read(native)
+            except (Unsupported, DriverError) as exc:
+                return {"supported": False, "reason": exc.message}
+            if value is None or value == []:
+                return {"supported": False, "reason": f"ADLX {key} read-back unavailable for this GPU"}
+            return capability(True, key, fallback)
+
+        power = ranges["power_cap_w"] is not None
+        clock = ranges["clock_offset_mhz"] is not None
+        voltage = ranges["voltage_offset_mv"] is not None
+        fan = ranges["fan_points"] > 0
+        try:
+            metrics = binding.get_metrics(native)
+            telemetry = capability(any(value is not None for value in metrics.values()), "telemetry", "ADLX returned no telemetry metrics")
+        except (Unsupported, DriverError) as exc:
+            telemetry = {"supported": False, "reason": exc.message}
+        power_capability = readable(power, "power_cap_w", "ADLX power tuning range unavailable for this GPU", binding.get_power_cap_w)
+        clock_capability = readable(clock, "clock_offset_mhz", "ADLX clock tuning range unavailable for this GPU", binding.get_clock_offset_mhz)
+        voltage_capability = readable(voltage, "voltage_offset_mv", "ADLX voltage tuning range unavailable for this GPU", binding.get_voltage_offset_mv)
+        fan_capability = readable(fan, "fan_control", "ADLX fan tuning unavailable for this GPU", binding.get_fan_curve)
+        tuning = any(item["supported"] for item in (
+            power_capability, clock_capability, voltage_capability, fan_capability,
+        ))
+        return {
+            "telemetry": telemetry,
+            "power": power_capability,
+            "clock": clock_capability,
+            "voltage": voltage_capability,
+            "fan": fan_capability,
+            "reset": capability(tuning, "reset", "ADLX tuning service unavailable; reset cannot be confirmed"),
+            "read_back": capability(tuning, "read_back", "ADLX tuning read-back unavailable for this GPU"),
+        }
+
     # -- BaseDriver ----------------------------------------------------
 
     def list_gpus(self) -> list[GpuInfo]:
@@ -1063,7 +1219,7 @@ class WinAdlxDriver(BaseDriver):
             return []
         infos: list[GpuInfo] = []
         for record in self._gpus.values():
-            ranges = binding.get_ranges(record["native"])
+            ranges = self._ranges_for(binding, record["native"])
             supports = GpuSupports(
                 power_cap=ranges["power_cap_w"] is not None,
                 voltage_offset=ranges["voltage_offset_mv"] is not None,
@@ -1089,20 +1245,27 @@ class WinAdlxDriver(BaseDriver):
     def get_limits(self, gpu: str) -> Limits:
         record = self._lookup(gpu)
         binding = self._ensure_binding()
-        ranges = binding.get_ranges(record["native"])
+        ranges = self._ranges_for(binding, record["native"])
         power = ranges["power_cap_w"]
         voltage = ranges["voltage_offset_mv"]
         clock = ranges["clock_offset_mhz"]
-        fan_pwm_lo, fan_pwm_hi = ranges["fan_pwm_pct"]
+        fan_pwm = ranges["fan_pwm_pct"]
+        reasons = ranges.get("range_reasons", {})
+        unknown_reasons = {
+            key: reasons.get(key, f"ADLX {key} range unavailable for this GPU")
+            for key in ("power_cap_w", "voltage_offset_mv", "clock_offset_mhz", "fan_pwm_pct")
+            if ranges[key] is None
+        }
         return Limits(
             gpu=gpu,
-            power_cap_w=Range(min=power[0], max=power[1], default=power[2]) if power else Range(min=0, max=0),
-            voltage_offset_mv=Range(min=voltage[0], max=voltage[1]) if voltage else Range(min=0, max=0),
+            power_cap_w=Range(min=power[0], max=power[1], default=power[2]) if power else Range(min=None, max=None),
+            voltage_offset_mv=Range(min=voltage[0], max=voltage[1]) if voltage else Range(min=None, max=None),
             clock_offset_mhz=Range(min=clock[0], max=clock[1]) if clock else None,
-            fan_pwm_pct=Range(min=fan_pwm_lo, max=fan_pwm_hi),
+            fan_pwm_pct=Range(min=fan_pwm[0], max=fan_pwm[1]) if fan_pwm else Range(min=None, max=None),
             temp_c=TempLimits(
                 max_safe=safety.THERMAL_WARNING_C, emergency=safety.THERMAL_EMERGENCY_JUNCTION_C
             ),
+            unknown_reasons=unknown_reasons,
         )
 
     def get_state(self, gpu: str) -> GpuState:
@@ -1152,9 +1315,15 @@ class WinAdlxDriver(BaseDriver):
 
         record = self._lookup(gpu)
         binding = self._ensure_binding()
-        power_w = binding.get_power_cap_w(record["native"])
-        voltage_mv = binding.get_voltage_offset_mv(record["native"])
-        clock_mhz = binding.get_clock_offset_mhz(record["native"])
+        def optional_read(read):
+            try:
+                return read(record["native"])
+            except Unsupported:
+                return None
+
+        power_w = optional_read(binding.get_power_cap_w)
+        voltage_mv = optional_read(binding.get_voltage_offset_mv)
+        clock_mhz = optional_read(binding.get_clock_offset_mhz)
         try:
             curve = binding.get_fan_curve(record["native"])
         except Unsupported:
@@ -1164,22 +1333,22 @@ class WinAdlxDriver(BaseDriver):
         fan = FanState(mode=mode, pwm_pct=pwm_pct, curve=curve if mode == FAN_MODE_CURVE else None)
         power_default = None
         try:
-            ranges = binding.get_ranges(record["native"])
+            ranges = self._ranges_for(binding, record["native"])
             power_range = ranges["power_cap_w"]
             if power_range is not None:
                 power_default = power_range[2]
         except Unsupported:
             power_default = None
         stock = (
-            (power_default is None or power_w is None or power_w == power_default)
-            and (voltage_mv is None or voltage_mv == 0)
-            and (clock_mhz is None or clock_mhz == 0)
+            power_default is not None and power_w is not None and power_w == power_default
+            and voltage_mv is not None and voltage_mv == 0
+            and clock_mhz is not None and clock_mhz == 0
             and mode == FAN_MODE_AUTO
         )
         return GpuState(
             gpu=gpu,
-            power_cap_w=power_w if power_w is not None else 0.0,
-            voltage_offset_mv=int(voltage_mv or 0),
+            power_cap_w=power_w,
+            voltage_offset_mv=int(voltage_mv) if voltage_mv is not None else None,
             clock_offset_mhz=int(clock_mhz) if clock_mhz is not None else None,
             fan=fan,
             profile=None,

@@ -1,0 +1,22 @@
+[Unit]
+Description=RadeonTune workload controller (user session, system tunerd)
+After=graphical-session.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=@RADEONTUNE_PREFIX@/venv/bin/radeontune-controller
+WorkingDirectory=@RADEONTUNE_PREFIX@
+# This optional user process connects to the privileged system tunerd socket.
+# It does not launch tunerd and is disabled by the installer.
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=15s
+NoNewPrivileges=yes
+PrivateTmp=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+
+[Install]
+WantedBy=default.target
