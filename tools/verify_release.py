@@ -37,6 +37,7 @@ def frozen_selftest(executable: Path, *, cwd: Path, env: dict[str, str] | None =
                 [str(executable), "--mock", "--selftest"], cwd=cwd,
                 capture_output=True, text=True, timeout=90,
                 env={**(env or os.environ), "QT_QPA_PLATFORM": "offscreen",
+                     "QT_QPA_PLATFORMTHEME": "",
                      "XDG_RUNTIME_DIR": runtime,
                      "RADEONTUNE_ACCEPTANCE_SELFTEST_REPORT": str(report),
                      "RADEONTUNE_ACCEPTANCE_SELFTEST_NONCE": nonce},

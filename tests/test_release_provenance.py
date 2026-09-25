@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -277,6 +278,31 @@ def test_frozen_selftest_requires_runtime_report(tmp_path, body, expected):
     executable.chmod(0o755)
     _, failure = frozen_selftest(executable, cwd=tmp_path)
     assert failure is not None and expected in failure
+
+
+def test_frozen_selftest_ignores_desktop_gtk_theme_in_offscreen_mode(tmp_path):
+    executable = tmp_path / "theme-sensitive-gui"
+    executable.write_text("""#!/usr/bin/env python3
+import json
+import os
+import sys
+if os.environ.get('QT_QPA_PLATFORMTHEME'):
+    sys.exit(9)
+with open(os.environ['RADEONTUNE_ACCEPTANCE_SELFTEST_REPORT'], 'w') as output:
+    json.dump({
+        'nonce': os.environ['RADEONTUNE_ACCEPTANCE_SELFTEST_NONCE'],
+        'passed': True, 'connected': True, 'gpu': '0000:c7:00.0',
+        'window_visible': True, 'tray_started': True,
+        'controller_started': True, 'controller_owns_lease': True,
+        'mock_child_pid': os.getpid(), 'mock_child_exit_code': None,
+    }, output)
+""")
+    executable.chmod(0o755)
+    _, failure = frozen_selftest(
+        executable, cwd=tmp_path,
+        env={**os.environ, "QT_QPA_PLATFORMTHEME": "gtk3"},
+    )
+    assert failure is None
 
 
 def test_verifier_does_not_execute_failed_stage(release_dir, tmp_path):
