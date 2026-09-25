@@ -486,3 +486,14 @@ def test_campaign_regression_uses_adopted_baseline_without_daemon(tmp_path, caps
     payload = json.loads(capsys.readouterr().out)
     assert payload["label"] == "healthy"
     assert payload["verdict"]["compared"] is True
+
+
+def test_campaign_show_prints_measured_volatile_settings(tmp_path, capsys):
+    record, path = _saved_cli_campaign(tmp_path)
+
+    code = cli.main(["campaign", "show", path])
+
+    captured = capsys.readouterr()
+    assert code == cli.EXIT_OK
+    assert "volatile table: voltage_offset_mv lost-on-suspend" in captured.out
+    assert "volatile table: power_cap_w lost-on-cold-boot" in captured.out

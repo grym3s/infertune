@@ -489,3 +489,33 @@ def test_write_report_defaults_next_to_the_sweep(tmp_path):
     assert md_path == str(tmp_path / "binner-def.md")
     assert html_path == str(tmp_path / "binner-def.html")
     assert os.path.exists(md_path) and os.path.exists(html_path)
+
+
+def test_campaign_report_lists_measured_volatile_settings_even_without_events():
+    """The measured VOLATILITY table must reach the report on its own:
+    an operator reading a clean campaign still needs to know which
+    settings a suspend or cold boot clears."""
+    campaign = _campaign_record(reapply_history=[])
+
+    markdown = render_markdown(campaign)
+    html_out = render_html(campaign)
+
+    for setting in ("voltage_offset_mv", "power_cap_w", "fan_mode", "fan_curve"):
+        assert setting in markdown
+        assert setting in html_out
+    assert "lost-on-suspend" in markdown
+    assert "lost-on-cold-boot" in markdown
+
+
+def test_report_volatility_table_lists_history_settings_once():
+    campaign = _campaign_record(reapply_history=[{
+        "setting": "voltage_offset_mv", "value": -20,
+        "at": 1000.0, "reason": "wake from D3cold",
+    }])
+
+    markdown = render_markdown(campaign)
+
+    # The volatility table lists the setting exactly once (as a
+    # "volatile: " bullet), independent of the history line for the event.
+    assert markdown.count("- volatile: voltage_offset_mv ") == 1
+    assert "wake from D3cold" in markdown

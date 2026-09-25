@@ -24,7 +24,8 @@ from client.discovery import ListeningEndpoint
 from client.campaign import finalise_campaign, load_campaign
 from client.optimization import baseline_from_campaign
 from client.regression import DEFAULT_DRIFT_THRESHOLD, DriftVerdict, compare, load_baseline, verdict_label
-from client.report import write_report
+from client.report import _volatility_lines, write_report
+from client.volatility import describe, volatile_settings
 from client.headroom import assess_from_status
 from client.models import ModelServerScanner
 from client.workload_identity import WorkloadIdentity, build_workload_identity
@@ -639,6 +640,10 @@ def _run_campaign_offline(args: argparse.Namespace) -> int:
     print(f"analysis: {record.analysis.get('reason') or 'unavailable'}")
     print(f"restore: {'confirmed' if record.restore.confirmed else 'not confirmed'}")
     print(f"proposal: {'available for review' if record.proposed_profile else 'unavailable'}")
+    for setting in volatile_settings():
+        print(f"volatile table: {setting} {describe(setting).behaviour}")
+    for line in _volatility_lines(record.analysis.get("reapply_history")):
+        print(f"volatility: {line}")
     return EXIT_OK
 
 
