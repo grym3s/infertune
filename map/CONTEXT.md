@@ -31,10 +31,10 @@ it exercises: mock and fake-sysfs proof never become physical-card proof.
   `_archive/legacy-worktrees/` shelf on 2026-09-23; the loose originals are
   recoverable from Trash.
 - Candidate behavior and commits from `radeontune-pmfix` and the candidate
-  worktrees were reconciled into the canonical branch in Tasks 1–3.  Their
-  retirement proof is still pending Task 5: it must resolve or record patch
-  identity/ancestry with `git cherry` before any removal.  Do not treat a
-  retained worktree as a live source while that gate remains open.
+  worktrees were reconciled into the canonical branch in Tasks 1–3. The old
+  candidate worktrees are no longer registered; current registered worktrees
+  are temporary release checkouts. The archived snapshots are historical
+  evidence, not live source.
 - Never implement directly from a ghost worktree.
 
 ## Process
