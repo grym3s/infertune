@@ -214,6 +214,65 @@ def test_restored_state_uses_live_readback_and_avoids_duplicate_apply():
     assert replacement_applier.requested == []
 
 
+def test_restore_keeps_recent_receipt_and_remaining_hysteresis(monkeypatch):
+    monkeypatch.setattr("client.mode_controller.monotonic", lambda: 11.0)
+    monkeypatch.setattr("client.mode_controller.wall_time", lambda: 10011.0)
+    original_applier = StubApplier(confirmed="AI")
+    original = ModeController(applier=original_applier, hysteresis_seconds=5.0)
+    original.observe(evidence(inference=True, at=10.0))
+    persisted = original.export_state()
+    replacement_applier = StubApplier(confirmed="Game")
+    replacement = ModeController(applier=replacement_applier, hysteresis_seconds=5.0)
+    monkeypatch.setattr("client.mode_controller.monotonic", lambda: 12.0)
+    monkeypatch.setattr("client.mode_controller.wall_time", lambda: 10012.0)
+
+    replacement.restore_state(persisted, confirmed_profile="AI")
+
+    assert replacement.snapshot.observed_at == 10.0
+    assert replacement.snapshot.hysteresis_deadline == 15.0
+    assert replacement.snapshot.last_receipt == ApplyReceipt("AI", "AI", None)
+    held = replacement.observe(evidence(gaming=True, at=13.0))
+    assert held.mode == "inference-active"
+    assert replacement_applier.requested == []
+    replacement.observe(evidence(gaming=True, at=15.0))
+    assert replacement_applier.requested == ["Game"]
+
+
+def test_restore_expires_monotonic_window_after_reboot(monkeypatch):
+    monkeypatch.setattr("client.mode_controller.monotonic", lambda: 1001.0)
+    monkeypatch.setattr("client.mode_controller.wall_time", lambda: 20001.0)
+    original = ModeController(applier=StubApplier(confirmed="AI"), hysteresis_seconds=5.0)
+    original.observe(evidence(inference=True, at=1000.0))
+    persisted = original.export_state()
+    replacement_applier = StubApplier(confirmed="Game")
+    replacement = ModeController(applier=replacement_applier, hysteresis_seconds=5.0)
+    monkeypatch.setattr("client.mode_controller.monotonic", lambda: 2.0)
+    monkeypatch.setattr("client.mode_controller.wall_time", lambda: 21000.0)
+
+    replacement.restore_state(persisted, confirmed_profile="AI")
+
+    assert replacement.snapshot.observed_at == 0.0
+    assert replacement.snapshot.hysteresis_deadline == 0.0
+    replacement.observe(evidence(gaming=True, at=3.0))
+    assert replacement.snapshot.mode == "gaming-active"
+    assert replacement_applier.requested == ["Game"]
+
+
+def test_restore_expires_overlapping_monotonic_window_from_new_boot(monkeypatch):
+    monkeypatch.setattr("client.mode_controller.monotonic", lambda: 11.0)
+    monkeypatch.setattr("client.mode_controller.wall_time", lambda: 10011.0)
+    original = ModeController(applier=StubApplier(confirmed="AI"), hysteresis_seconds=5.0)
+    original.observe(evidence(inference=True, at=10.0))
+    persisted = original.export_state()
+    replacement = ModeController(applier=StubApplier(confirmed="Game"), hysteresis_seconds=5.0)
+    monkeypatch.setattr("client.mode_controller.monotonic", lambda: 12.0)
+    monkeypatch.setattr("client.mode_controller.wall_time", lambda: 11012.0)
+
+    replacement.restore_state(persisted, confirmed_profile="AI")
+
+    assert replacement.snapshot.hysteresis_deadline == 0.0
+
+
 def test_restored_override_survives_with_unknown_live_profile():
     original = ModeController()
     original.select_mode("gaming-active", "Game")
@@ -224,9 +283,30 @@ def test_restored_override_survives_with_unknown_live_profile():
     replacement.restore_state(persisted, confirmed_profile=None)
     replacement.observe(evidence(inference=True, at=11.0))
 
-    assert replacement.snapshot.mode == "gaming-active"
+    assert replacement.snapshot.mode == "degraded"
+    assert replacement.snapshot.pending_choice is True
     assert replacement.snapshot.confirmed_profile is None
+    assert replacement.snapshot.last_receipt.reason
     assert replacement_applier.requested == []
+
+
+def test_daemon_reset_marks_restored_override_degraded_without_auto_apply():
+    original = ModeController()
+    original.select_mode("gaming-active", "Game")
+    persisted = original.export_state()
+    applier = StubApplier(confirmed="Game")
+    replacement = ModeController(applier=applier)
+
+    replacement.restore_state(persisted, confirmed_profile="Stock")
+    state = replacement.observe(evidence(gaming=True, at=12.0))
+
+    assert state.mode == "degraded"
+    assert state.pending_choice is True
+    assert state.confirmed_profile == "Stock"
+    assert state.last_receipt.requested_profile == "Game"
+    assert state.last_receipt.confirmed_profile == "Stock"
+    assert state.last_receipt.reason
+    assert applier.requested == []
 
 
 # ---------------------------------------------------------------------------

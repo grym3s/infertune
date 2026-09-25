@@ -17,7 +17,9 @@ Invariants:
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
+from time import monotonic, time as wall_time
 from typing import Any, Mapping, Protocol
 
 from client.controller_config import ControllerConfig
@@ -122,6 +124,13 @@ def decide_mode(evidence: WorkloadEvidence) -> str:
     return "idle"
 
 
+def _stored_time(value: object) -> float:
+    """Reject invalid or negative persisted monotonic timestamps."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return 0.0
+    return max(0.0, float(value))
+
+
 class ModeController:
     """The deterministic controller. Feed it evidence; read its snapshot."""
 
@@ -150,6 +159,7 @@ class ModeController:
     def export_state(self) -> dict[str, Any]:
         """Return JSON-ready state for the shared controller config file."""
         result = self._state.to_dict()
+        result["clock_origin"] = wall_time() - monotonic()
         result["override"] = (
             None if self._override is None
             else {"mode": self._override[0], "profile": self._override[1]}
@@ -171,37 +181,81 @@ class ModeController:
         if not isinstance(payload, Mapping):
             raise ValueError("controller state must be an object")
         mode = payload.get("mode", "idle")
-        if mode not in MODES:
+        if not isinstance(mode, str) or mode not in MODES:
             raise ValueError(f"unknown persisted mode: {mode!r}")
         override = payload.get("override")
+        restored_override = None
         if override is not None:
             if not isinstance(override, Mapping):
                 raise ValueError("persisted override must be an object")
             override_mode = override.get("mode")
             override_profile = override.get("profile")
-            if override_mode not in MODES or not isinstance(override_profile, str) or not override_profile:
+            if (not isinstance(override_mode, str) or override_mode not in MODES
+                    or not isinstance(override_profile, str) or not override_profile):
                 raise ValueError("persisted override needs a valid mode and profile")
-            self._override = (override_mode, override_profile)
+            restored_override = (override_mode, override_profile)
             mode = override_mode
-        else:
-            self._override = None
         if confirmed_profile is not None and (not isinstance(confirmed_profile, str) or not confirmed_profile):
             raise ValueError("live confirmed profile must be a non-empty string")
+        now = monotonic()
+        observed_at = _stored_time(payload.get("observed_at", 0.0))
+        deadline = _stored_time(payload.get("hysteresis_deadline", 0.0))
+        saved_origin = payload.get("clock_origin")
+        same_clock = (
+            isinstance(saved_origin, (int, float))
+            and not isinstance(saved_origin, bool)
+            and math.isfinite(saved_origin)
+            and abs(saved_origin - (wall_time() - now)) <= 2.0
+        )
+        if not same_clock or observed_at > now:
+            # A reboot or wall-clock adjustment invalidates the old window.
+            observed_at = 0.0
+            deadline = 0.0
+        elif not (deadline > now and 0 < deadline - observed_at <= self._hysteresis):
+            deadline = 0.0
+        receipt = None
+        stored_receipt = payload.get("last_receipt")
+        if isinstance(stored_receipt, Mapping):
+            requested = stored_receipt.get("requested_profile")
+            confirmed = stored_receipt.get("confirmed_profile")
+            reason = stored_receipt.get("reason")
+            if (isinstance(requested, str) and requested
+                    and (confirmed is None or isinstance(confirmed, str))
+                    and (reason is None or isinstance(reason, str) and bool(reason))):
+                receipt = ApplyReceipt(requested, confirmed, reason)
+                if receipt.ok and receipt.confirmed_profile != confirmed_profile:
+                    receipt = None
         evidence = payload.get("evidence")
         restored_evidence = None
         if isinstance(evidence, Mapping):
+            raw = evidence.get("raw", {})
+            if not isinstance(raw, Mapping):
+                raise ValueError("persisted evidence raw must be an object")
             restored_evidence = WorkloadEvidence(
                 inference_active=bool(evidence.get("inference_active", False)),
                 inference_loading=bool(evidence.get("inference_loading", False)),
                 gaming_active=bool(evidence.get("gaming_active", False)),
-                complete=bool(evidence.get("complete", False)),
-                observed_at=float(evidence.get("observed_at", 0.0)),
-                raw=dict(evidence.get("raw", {})),
+                complete=False,  # persisted evidence cannot authorize a new apply
+                observed_at=observed_at,
+                raw=dict(raw),
             )
+        pending_choice = bool(payload.get("pending_choice", False))
+        if restored_override is not None and confirmed_profile != restored_override[1]:
+            mode = "degraded"
+            pending_choice = True
+            receipt = ApplyReceipt(
+                requested_profile=restored_override[1],
+                confirmed_profile=confirmed_profile,
+                reason="manual override requires confirmation after daemon state changed",
+            )
+        self._override = restored_override
         self._state = ModeState(
             mode=mode,
             confirmed_profile=confirmed_profile,
-            pending_choice=bool(payload.get("pending_choice", False)),
+            pending_choice=pending_choice,
+            last_receipt=receipt,
+            hysteresis_deadline=deadline,
+            observed_at=observed_at,
             evidence=restored_evidence,
         )
 
