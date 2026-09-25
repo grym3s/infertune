@@ -33,7 +33,7 @@ import re
 from typing import Any, Mapping, Sequence
 
 from client.campaign import CampaignRecord, load_campaign
-from client.volatility import VOLATILITY, describe, parse_reapply_events
+from client.volatility import VOLATILITY, describe, parse_reapply_events, volatile_settings
 
 #: Literal text used everywhere a value was not measured.
 NOT_MEASURED = "not measured"
@@ -154,6 +154,19 @@ def _report_data(value: Any) -> dict:
 def _campaign_data(sweep: dict) -> dict:
     value = sweep.get("_campaign")
     return value if isinstance(value, dict) else {}
+
+
+def _volatility_table_lines() -> list[str]:
+    """The measured volatility table itself: every setting this hardware is
+    known to clear on a suspend or a cold boot, with its behaviour and the
+    measured explanation.  This stands alone — it is true whether or not the
+    daemon recorded any re-applies — so an operator learns what is volatile
+    before anything goes missing.
+    """
+    return [
+        f"{setting} ({describe(setting).behaviour}): {describe(setting).explanation}"
+        for setting in volatile_settings()
+    ]
 
 
 def _volatility_lines(reapply_history: Any) -> list[str]:
@@ -509,6 +522,8 @@ def render_markdown(sweep: dict | CampaignRecord) -> str:
     if campaign:
         lines.append("## Volatility and re-applies")
         lines.append("")
+        for line in _volatility_table_lines():
+            lines.append(f"- volatile: {_md_text(line)}")
         for line in _volatility_lines(campaign.get("reapply_history")):
             lines.append(f"- {_md_text(line)}")
         lines.append("")
@@ -614,6 +629,8 @@ def render_html(sweep: dict | CampaignRecord) -> str:
 
         body.append("<h2>Volatility and re-applies</h2>")
         body.append("<ul>")
+        for line in _volatility_table_lines():
+            body.append(f"<li>volatile: {esc(line)}</li>")
         for line in _volatility_lines(campaign.get("reapply_history")):
             body.append(f"<li>{esc(line)}</li>")
         body.append("</ul>")
