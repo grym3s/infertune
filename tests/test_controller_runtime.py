@@ -123,3 +123,53 @@ def test_snapshot_always_carries_application_evidence(runtime):
     rt, _ = runtime
     snapshot = rt.poll_once_sync(evidence=inference_evidence())
     assert isinstance(snapshot.application_evidence, ApplicationEvidence)
+
+
+# ---------------------------------------------------------------------------
+# Exactly-once auto-revert receipts (Task 4).
+# ---------------------------------------------------------------------------
+
+
+def _revert_runtime():
+    """A runtime wired with a real AutoRevertWatcher + DaemonApplier."""
+    from client.autorevert import AutoRevertWatcher
+
+    fake = FakeIpcClient()
+    applier = DaemonApplier(fake)
+    watcher = AutoRevertWatcher(last_known_good="Stock", trigger_count=1, cooldown_s=0)
+    rt = ControllerRuntime(applier=applier, watcher=watcher)
+    return rt, fake
+
+
+def test_same_reset_event_applies_stock_once():
+    from client.autorevert import InstabilityEvent
+
+    rt, _ = _revert_runtime()
+    event = InstabilityEvent(kind="watchdog", gpu="gpu-0", detail="unstable", at=1000.0)
+    rt.note_event(event, id="reset-7")
+    rt.note_event(event, id="reset-7")
+    assert rt.applier._ipc.calls.count(("apply_profile", {"profile": "Stock"})) == 1
+
+
+def test_revert_readback_failure_is_visible():
+    from client.autorevert import InstabilityEvent
+
+    rt, fake = _revert_runtime()
+    fake.apply_result = {"profile": "Stock", "confirmed": "Game"}
+    fake.current_profile = "Game"
+    event = InstabilityEvent(kind="watchdog", gpu="gpu-0", detail="unstable", at=1000.0)
+    receipt = rt.note_event(event, id="reset-8")
+    assert receipt.confirmed is False
+    assert receipt.reason
+
+
+def test_distinct_reset_events_apply_twice():
+    from client.autorevert import InstabilityEvent
+
+    rt, fake = _revert_runtime()
+    fake.apply_result = {"profile": "Stock", "confirmed": "Stock"}
+    e1 = InstabilityEvent(kind="watchdog", gpu="gpu-0", detail="a", at=1000.0)
+    e2 = InstabilityEvent(kind="watchdog", gpu="gpu-0", detail="b", at=1001.0)
+    rt.note_event(e1, id="reset-1")
+    rt.note_event(e2, id="reset-2")
+    assert rt.applier._ipc.calls.count(("apply_profile", {"profile": "Stock"})) == 2

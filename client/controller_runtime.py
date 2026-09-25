@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping
 
@@ -82,6 +83,39 @@ def _run_sync(coro):
         return asyncio.run(coro)
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
         return pool.submit(asyncio.run, coro).result()
+
+
+@dataclass(frozen=True)
+class RevertReceipt:
+    """The outcome of one auto-revert attempt, persisted with state."""
+
+    event_ids: tuple[str, ...]
+    requested_profile: str | None
+    confirmed_profile: str | None
+    attempted_at: float
+    confirmed: bool
+    reason: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "event_ids": list(self.event_ids),
+            "requested_profile": self.requested_profile,
+            "confirmed_profile": self.confirmed_profile,
+            "attempted_at": self.attempted_at,
+            "confirmed": self.confirmed,
+            "reason": self.reason,
+        }
+
+
+def _event_token(event_id: str | None, event: Any) -> str:
+    """A stable dedup token: the event ID when supplied, else the event's
+    kind/gpu/at signature."""
+    if event_id:
+        return f"id:{event_id}"
+    kind = getattr(event, "kind", None)
+    gpu = getattr(event, "gpu", None)
+    at = getattr(event, "at", None)
+    return f"sig:{kind}:{gpu}:{at}"
 
 
 # ---------------------------------------------------------------------------
@@ -185,13 +219,58 @@ class ControllerRuntime:
         provider_factory: Callable[[Mapping[str, str]], Any] | None = None,
         controller: ModeController | None = None,
         hysteresis_seconds: float = 5.0,
+        watcher: Any | None = None,
     ) -> None:
         self._applier = applier
+        self._watcher = watcher
+        self._seen_event_ids: set[str] = set()
         self._provider_factory = provider_factory or select_provider
         self._controller = controller or ModeController(
             applier=applier, hysteresis_seconds=hysteresis_seconds
         )
         self._last_application_evidence: ApplicationEvidence | None = None
+        self._last_requested: str | None = None
+        self._last_receipt: RevertReceipt | None = None
+        if watcher is not None and hasattr(watcher, "apply_callback"):
+            self._install_receipt_capture(watcher)
+
+    def _install_receipt_capture(self, watcher: Any) -> None:
+        """Take ownership of the watcher's apply action so the runtime
+        records exactly one receipt per revert. The runtime is the adapter
+        that owns daemon RPC, so it performs the apply itself and does not
+        also invoke a previously registered callback (which would apply a
+        second time)."""
+
+        def capturing(profile: str) -> None:
+            self._last_requested = profile
+            receipt = (
+                self._applier.apply(profile)
+                if self._applier is not None
+                else None
+            )
+            if receipt is not None:
+                self._last_receipt = RevertReceipt(
+                    event_ids=(),
+                    requested_profile=profile,
+                    confirmed_profile=receipt.confirmed_profile,
+                    attempted_at=time.time(),
+                    confirmed=receipt.ok,
+                    reason=receipt.reason,
+                )
+
+        watcher.apply_callback(capturing)
+
+    @property
+    def last_revert_receipt(self) -> RevertReceipt | None:
+        return self._last_receipt
+
+    @property
+    def applier(self) -> DaemonApplier | None:
+        return self._applier
+
+    @property
+    def watcher(self) -> Any | None:
+        return self._watcher
 
     @property
     def controller(self) -> ModeController:
@@ -227,8 +306,29 @@ class ControllerRuntime:
             pending_choice=state.pending_choice,
         )
 
-    def note_event(self, event) -> Any:
-        """Forward a watchdog/reset event to the auto-revert watcher."""
-        if self._controller is not None and hasattr(self._controller, "note_event"):
-            return self._controller.note_event(event)
-        return None
+    def note_event(self, event, *, id: str | None = None) -> RevertReceipt | None:
+        """Feed a watchdog/reset event to the auto-revert watcher.
+
+        A stable event ID (or the event's kind/gpu/at signature) deduplicates
+        the same event, so a repeated notification applies the revert exactly
+        once. Returns the :class:`RevertReceipt` when a revert was applied,
+        else None.
+        """
+        token = _event_token(id, event)
+        if token in self._seen_event_ids:
+            return self._last_receipt
+        self._seen_event_ids.add(token)
+        if self._watcher is None:
+            return None
+        at = getattr(event, "at", None)
+        self._watcher.note_event(event, now=at)
+        if self._last_receipt is not None:
+            self._last_receipt = RevertReceipt(
+                event_ids=(token,),
+                requested_profile=self._last_receipt.requested_profile,
+                confirmed_profile=self._last_receipt.confirmed_profile,
+                attempted_at=self._last_receipt.attempted_at,
+                confirmed=self._last_receipt.confirmed,
+                reason=self._last_receipt.reason,
+            )
+        return self._last_receipt
