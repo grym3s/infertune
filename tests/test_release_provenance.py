@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from tools.build_release import BuildError, DirtyCheckout, assemble_release, check_clean_checkout
+from tools.build_release import BuildError, DirtyCheckout, _wheel_metadata, assemble_release, check_clean_checkout
 from tools.verify_release import frozen_selftest, main as verify_main, verify_release
 
 
@@ -52,6 +52,14 @@ def test_release_builder_requires_git_root(clean_repo):
     subdirectory.mkdir()
     with pytest.raises(BuildError, match="Git root"):
         check_clean_checkout(subdirectory)
+
+
+def test_sbom_reads_distribution_metadata_without_vendored_metadata(tmp_path):
+    wheel = tmp_path / "example-1.2.3-py3-none-any.whl"
+    with zipfile.ZipFile(wheel, "w") as archive:
+        archive.writestr("example-1.2.3.dist-info/METADATA", "Name: example\nVersion: 1.2.3\nLicense: MIT\n")
+        archive.writestr("example/_vendor/other-9.0.dist-info/METADATA", "Name: other\nVersion: 9.0\n")
+    assert _wheel_metadata(wheel)["name"] == "example"
 
 
 def test_build_cli_refuses_dirty_checkout_without_publishing(clean_repo, tmp_path):

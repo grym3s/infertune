@@ -69,7 +69,8 @@ def _extract_archive(archive_path: Path, destination: Path) -> None:
 
 def _wheel_metadata(wheel: Path) -> dict[str, str]:
     with zipfile.ZipFile(wheel) as archive:
-        names = [name for name in archive.namelist() if name.endswith(".dist-info/METADATA")]
+        names = [name for name in archive.namelist()
+                 if name.count("/") == 1 and name.endswith(".dist-info/METADATA")]
         if len(names) != 1:
             raise BuildError(f"wheel has no unique METADATA: {wheel.name}")
         metadata = Parser().parsestr(archive.read(names[0]).decode("utf-8"))
