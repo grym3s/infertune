@@ -43,7 +43,7 @@
 - Consumes: QWidget controls and status primitives.
 - Produces: `name_control(widget, name, description)`, `set_tab_chain(*widgets)`, `assert_semantic_widget(widget)` test helper, and textual status labels for every `VerificationState`.
 
-- [ ] **Step 1: Write semantic helper tests**
+- [x] **Step 1: Write semantic helper tests**
 
 ```python
 def test_name_control_sets_name_description_and_tooltip(qtbot):
@@ -60,7 +60,7 @@ def test_status_state_has_non_colour_text(state):
     assert verification.label.strip()
 ```
 
-- [ ] **Step 2: Implement helpers without changing widget ownership**
+- [x] **Step 2: Implement helpers without changing widget ownership**
 
 ```python
 def name_control(widget: QWidget, name: str, description: str) -> QWidget:
@@ -77,7 +77,7 @@ def set_tab_chain(*widgets: QWidget) -> None:
         QWidget.setTabOrder(first, second)
 ```
 
-- [ ] **Step 3: Run and commit**
+- [x] **Step 3: Run and commit**
 
 ```bash
 QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/test_accessibility.py tests/test_ui_dense_panel.py
@@ -104,7 +104,7 @@ git commit -m "feat: define RadeonTune accessibility semantics"
 - Consumes: Task 1 helpers and the five-page shell.
 - Produces: accessible names/descriptions and explicit page-local tab chains.
 
-- [ ] **Step 1: Write page inventory tests**
+- [x] **Step 1: Write page inventory tests**
 
 ```python
 @pytest.mark.parametrize("page_name", ["Dashboard", "Tuning and Profiles", "Fan", "Workload", "Daemon and Runtime PM"])
@@ -125,15 +125,15 @@ def test_workload_tab_order_follows_discover_select_benchmark_adopt_export(windo
     ]
 ```
 
-- [ ] **Step 2: Apply semantic names and descriptions**
+- [x] **Step 2: Apply semantic names and descriptions**
 
 Name every button, slider, table, combobox, navigation item, status icon, and receipt label. Include the target GPU/profile/mode in descriptions where it changes dynamically. Decorative widgets use `NoFocus` and do not receive misleading names.
 
-- [ ] **Step 3: Set tab chains after each page is constructed**
+- [x] **Step 3: Set tab chains after each page is constructed**
 
 Use the page's actual task order, not visual creation order. Recompute when dynamic controls are enabled/hidden so disabled items do not trap focus.
 
-- [ ] **Step 4: Run and commit**
+- [x] **Step 4: Run and commit**
 
 ```bash
 QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/test_accessibility.py tests/test_gui_shell.py tests/test_workload_flow.py tests/test_fan_curve_editor.py tests/test_oc_sliders.py tests/test_profile_manager.py
@@ -155,7 +155,7 @@ git commit -m "feat: make critical UI controls assistive-technology legible"
 - Consumes: Qt focus events and existing button signals.
 - Produces: visible `:focus` styles, arrow-key fan-curve movement, Space/Enter activation, Escape cancellation, and keyboard-reachable receipts.
 
-- [ ] **Step 1: Write keyboard behavior tests**
+- [x] **Step 1: Write keyboard behavior tests**
 
 ```python
 def test_binner_can_start_and_abort_from_keyboard(qtbot, binner):
@@ -174,15 +174,15 @@ def test_fan_node_moves_by_keyboard_and_announces_value(qtbot, editor):
     assert str(editor.points[1][1]) in editor.accessibleDescription()
 ```
 
-- [ ] **Step 2: Add a visible focus token**
+- [x] **Step 2: Add a visible focus token**
 
 Add a high-contrast two-pixel outline/border for focused buttons, inputs, table rows, navigation items, sliders, and custom curve nodes. The rule must remain visible in both normal and error states.
 
-- [ ] **Step 3: Implement keyboard actions and announcements**
+- [x] **Step 3: Implement keyboard actions and announcements**
 
 Critical custom widgets translate arrow/Home/End/Enter/Escape keys into the same validated methods used by mouse actions. Update accessible descriptions after each value or verification change.
 
-- [ ] **Step 4: Run and commit**
+- [x] **Step 4: Run and commit**
 
 ```bash
 QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/test_accessibility.py tests/test_fan_curve_editor.py tests/test_binner.py tests/test_workload_flow.py
@@ -203,7 +203,7 @@ git commit -m "feat: add visible focus and keyboard-complete workflows"
 - Consumes: mock daemon fixtures and all UI hard states.
 - Produces: `python -m tests.ui_acceptance --scale {1.0,1.5,2.0} --out DIR`, PNGs, JSON widget geometry/semantic manifests, and reviewer checklist.
 
-- [ ] **Step 1: Write scale geometry tests**
+- [x] **Step 1: Write scale geometry tests**
 
 ```python
 @pytest.mark.parametrize("scale", [1.0, 1.5, 2.0])
@@ -215,15 +215,15 @@ def test_critical_actions_remain_reachable_at_supported_scales(scale, scaled_win
     assert can_reveal(nearest_scroll_area(control), control)
 ```
 
-- [ ] **Step 2: Implement the capture matrix**
+- [x] **Step 2: Implement the capture matrix**
 
 Capture connected, disconnected, stale, partial telemetry, unsupported capability, inference active, gaming active, conflict, degraded, failed apply, confirmed apply, campaign review, aborted restore, and regression states at all three scales. Each PNG has a matching JSON manifest containing scale, page, state, control names, geometry, text, and evidence class. Define `tab_sequence`, `nearest_scroll_area`, and `can_reveal` in `tests/ui_acceptance.py` so the tests use the same deterministic traversal rules as the manifest generator.
 
-- [ ] **Step 3: Reconcile the preserved UI design draft**
+- [x] **Step 3: Reconcile the preserved UI design draft**
 
 Mark `docs/UI-REDESIGN-SPEC-2026-09-09.md` as historical input, link the approved 1.0 design, remove claims contradicted by the implemented five-page flow, and commit it rather than leaving the user's draft loose or deleting it.
 
-- [ ] **Step 4: Run capture verification and full suite**
+- [x] **Step 4: Run capture verification and full suite**
 
 ```bash
 for scale in 1.0 1.5 2.0; do QT_QPA_PLATFORM=offscreen .venv/bin/python -m tests.ui_acceptance --scale "$scale" --out "build/ui-acceptance/$scale"; done
@@ -234,3 +234,17 @@ git commit -m "test: capture accessible UI hard states at supported scales"
 ```
 
 Expected: all automated checks pass and the manifest explicitly labels screenshots as offscreen evidence pending human visual and assistive-tool review.
+
+## Ledger closure — 2026-09-28 (agent: halo/Hermes)
+
+All four tasks implemented on `main` at `a273aab` (landed by the release-candidate
+session; `ec4a6fc` + `df251c6`/`3630ecd`/`dcd0ac6`). Every create/modify path in
+this plan verified present at HEAD. Fresh evidence (this closure, offscreen):
+`tests/test_accessibility.py test_ui_scale_acceptance.py test_ui_dense_panel.py
+test_gui_shell.py test_workload_flow.py test_fan_curve_editor.py
+test_oc_sliders.py test_profile_manager.py` → **122 passed, exit 0** (29.2 s).
+Deterministic capture matrix present at `build/ui-acceptance/1.0/` (14 hard-state
+PNGs + JSON manifests labelling them offscreen evidence class 4); manifest at
+`docs/acceptance/ui/README.md`. Full canonical suite green at `a273aab`.
+Human visual/screen-reader review of the offscreen captures remains a separate
+evidence class and is explicitly NOT claimed closed here.

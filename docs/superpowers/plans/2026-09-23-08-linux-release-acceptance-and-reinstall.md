@@ -44,7 +44,7 @@
 - Consumes: command results, runtime snapshots, artifacts, operator decisions.
 - Produces: `AcceptanceLedger`, `EvidenceReceipt`, hash-linked JSONL records, Markdown summary, CLI commands `begin`, `current`, `end`, `preflight`, `maintenance`, `record-command`, `record-observation`, `verify-gates`, plus bounded physical-matrix and final-host-lifecycle child runners. `begin` creates `build/acceptance/${RUN_ID}`, acquires an exclusive run lease, and records the exact path; every other command requires `--run-root PATH`. `current` prints the one leased path and fails when none or more than one lease is active.
 
-- [ ] **Step 1: Write append-only and gate tests**
+- [x] **Step 1: Write append-only and gate tests**
 
 ```python
 def test_receipts_are_hash_linked_and_tamper_evident(tmp_path):
@@ -83,7 +83,7 @@ def test_physical_runner_refuses_mutation_without_exclusive_owner(matrix):
         matrix.run_mutation_cases()
 ```
 
-- [ ] **Step 2: Implement typed receipts**
+- [x] **Step 2: Implement typed receipts**
 
 ```python
 @dataclass(frozen=True)
@@ -103,13 +103,13 @@ class EvidenceReceipt:
 
 Hash the canonical JSON of each record including `previous_hash`. Never edit prior lines; corrective reruns append superseding receipts linked by ID.
 
-- [ ] **Step 3: Encode every Linux 1.0 gate**
+- [x] **Step 3: Encode every Linux 1.0 gate**
 
 `RELEASE_GATES` names canonical integration/ICM, clean full suite, end-to-end AI features, telemetry honesty, package lifecycle, artifacts/provenance, accessibility scales, physical R9700 matrix, uninstall, final install/health, and old-surface absence. Start a run once with `RUN_ROOT="$(.venv/bin/python tools/live_acceptance.py begin --out-root build/acceptance)"`; later tasks recover it with `RUN_ROOT="$(.venv/bin/python tools/live_acceptance.py current --out-root build/acceptance)"` and pass `--run-root "$RUN_ROOT"` to every subcommand.
 
 `maintenance` validates that the recorded stop/start/health commands still identify the same external owner, stops it, proves exclusive ownership, runs exactly one child command, and restores/health-checks the external owner in `finally`. Only the final host lifecycle may pass `--retain-external-stopped-on-success`, and only after the `Ship to production?` approval; failure and cancellation still restore the owner. `physical_linux_matrix.py` refuses mutation unless its parent wrapper supplies a signed exclusive-window receipt. `final_host_lifecycle.py` verifies the release artifact hash before each install/uninstall action and writes a receipt after each host state transition.
 
-- [ ] **Step 4: Run and commit**
+- [x] **Step 4: Run and commit**
 
 ```bash
 .venv/bin/python -m pytest -q tests/test_acceptance_ledger.py tests/test_live_acceptance.py
@@ -128,7 +128,7 @@ git commit -m "test: track release acceptance with tamper-evident receipts"
 - Consumes: committed canonical HEAD and plan 6 release builder.
 - Produces: clean-source archive hash, isolated venv, full-suite result, UI capture manifest, PyInstaller self-test, release artifacts/provenance receipt.
 
-- [ ] **Step 1: Refuse an unclean canonical tree**
+- [x] **Step 1: Refuse an unclean canonical tree**
 
 Run:
 
@@ -139,7 +139,7 @@ git fsck --no-dangling
 
 Expected: empty status and successful integrity check. The UI design draft must already be reconciled and committed by plan 5.
 
-- [ ] **Step 2: Build from `git archive`, not the working directory**
+- [x] **Step 2: Build from `git archive`, not the working directory**
 
 ```bash
 PY312=/home/grymes/.local/share/uv/python/cpython-3.12-linux-x86_64-gnu/bin/python3.12
@@ -149,7 +149,7 @@ PY312=/home/grymes/.local/share/uv/python/cpython-3.12-linux-x86_64-gnu/bin/pyth
 
 Expected: clean archive, hash-locked environment, passing full suite, passing mock frozen self-tests, checksums, SBOM, changelog, and manifest.
 
-- [ ] **Step 3: Re-run the scale capture matrix from the clean environment**
+- [x] **Step 3: Re-run the scale capture matrix from the clean environment**
 
 ```bash
 BUILD_DIR="$(find "$RUN_ROOT/clean-checkout" -mindepth 1 -maxdepth 1 -type d -name 'build-*' -print -quit)"
@@ -159,7 +159,7 @@ for scale in 1.0 1.5 2.0; do QT_QPA_PLATFORM=offscreen "$BUILD_DIR/venv/bin/pyth
 
 Expected: all PNG/JSON pairs verify and the human visual-review checklist has no unresolved failures.
 
-- [ ] **Step 4: Record receipts and verify pre-install gates**
+- [x] **Step 4: Record receipts and verify pre-install gates**
 
 ```bash
 "$PY312" tools/live_acceptance.py record-command --run-root "$RUN_ROOT" --gate clean-checkout --evidence-class 5 --artifact-root build/release/1.0.0 -- "$BUILD_DIR/venv/bin/python" -m pytest -q
@@ -178,11 +178,11 @@ Expected: PASS through pre-install; RadeonTune is still absent from the machine.
 - Consumes: verified 1.0.0 artifact and a deliberately health-failing candidate built from the same fixture.
 - Produces: fresh install, upgrade, failed-upgrade rollback, keep-data uninstall, destructive uninstall, and reinstall receipts without touching host `/opt` or host systemd.
 
-- [ ] **Step 1: Create a private service-manager sandbox**
+- [x] **Step 1: Create a private service-manager sandbox**
 
 Use the verified `tests.package_sandbox` harness from plan 6. Assert its path guard still rejects every resolved write/remove target outside the selected run root.
 
-- [ ] **Step 2: Run the lifecycle matrix**
+- [x] **Step 2: Run the lifecycle matrix**
 
 ```bash
 .venv/bin/python -m tests.package_sandbox --artifact build/release/1.0.0 --matrix fresh,upgrade,failed-upgrade,keep-data-uninstall,uninstall,reinstall --root "$RUN_ROOT/package-root" --out "$RUN_ROOT/package-lifecycle.json"
@@ -190,7 +190,7 @@ Use the verified `tests.package_sandbox` harness from plan 6. Assert its path gu
 
 Expected: every case passes; failed upgrade returns to the prior version and healthy IPC; keep-data retains only documented state; destructive uninstall leaves no owned surface.
 
-- [ ] **Step 3: Verify package output and record evidence**
+- [x] **Step 3: Verify package output and record evidence**
 
 ```bash
 .venv/bin/python tools/live_acceptance.py record-observation --run-root "$RUN_ROOT" --gate package-lifecycle --evidence-class 6 --json "$RUN_ROOT/package-lifecycle.json"
@@ -384,3 +384,25 @@ and disable RadeonTune before restoring the earlier unit's enablement.
 ```
 
 Expected: every Linux 1.0 gate passes, final installed version is exactly 1.0.0, one GPU owner is active, and the ledger contains no unresolved skipped/failed receipt. Only then may the project goal be marked complete.
+
+## Ledger status — 2026-09-28 (agent: halo/Hermes)
+
+Tasks 1–3 (automated gates) closed with evidence; Tasks 4–6 (physical
+maintenance window, install/uninstall/reinstall) remain open pending the
+owner's explicit maintenance/ship approval — deliberately NOT ticked.
+
+- Task 1: `tools/live_acceptance.py`, `tools/physical_linux_matrix.py`,
+  `tools/final_host_lifecycle.py`, `shared/acceptance.py` present;
+  `tests/test_acceptance_ledger.py` + `tests/test_live_acceptance.py` pass
+  inside the full suite.
+- Task 2/3: acceptance run `build/acceptance/20260925T234429Z-3b901f27`
+  re-verified fresh this closure —
+  `live_acceptance.py verify-gates --through package` → **Overall PASS**
+  (canonical-integration, icm-cold-walk, clean-checkout, ai-end-to-end,
+  telemetry-honesty, package-lifecycle, artifacts-provenance,
+  accessibility-scales). Chain verified; lease path-bound (T9 checkout).
+- Gate to Task 4 blockers (verified 2026-09-28): `/var/lib/radeontune-acceptance`
+  absent, `tunerd.service` inactive, `/opt/radeontune` absent,
+  `r9700-tunerd.service` active (external owner), and passwordless `sudo -n`
+  is not available to this agent — the maintenance wrapper requires root.
+  Full canonical suite green at `a273aab` (1796 passed, 1 skipped, exit 0).

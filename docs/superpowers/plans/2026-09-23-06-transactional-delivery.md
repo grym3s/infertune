@@ -42,7 +42,7 @@
 - Consumes: unversioned daemon state and controller config.
 - Produces: `SchemaRegistry(current_version, migrations)`, `load_versioned_json(path, registry)`, `write_versioned_json(path, payload, version)`, `UnsupportedSchemaVersion`, and `.last-good` backups.
 
-- [ ] **Step 1: Write migration safety tests**
+- [x] **Step 1: Write migration safety tests**
 
 ```python
 def test_unversioned_state_migrates_to_one_and_keeps_backup(tmp_path):
@@ -60,7 +60,7 @@ def test_future_schema_is_not_rewritten(tmp_path):
     assert path.read_bytes() == before
 ```
 
-- [ ] **Step 2: Implement ordered, idempotent migration**
+- [x] **Step 2: Implement ordered, idempotent migration**
 
 ```python
 @dataclass(frozen=True)
@@ -82,11 +82,11 @@ class SchemaRegistry:
 
 Backup the original bytes once, write/fsync a sibling temporary file, and replace atomically. A second load performs no write.
 
-- [ ] **Step 3: Integrate daemon and controller stores**
+- [x] **Step 3: Integrate daemon and controller stores**
 
 `DaemonState` reports an actionable startup error for unsupported schema; it does not silently start clean. Controller configuration uses the same loader and preserves its existing typed validation.
 
-- [ ] **Step 4: Run and commit**
+- [x] **Step 4: Run and commit**
 
 ```bash
 .venv/bin/python -m pytest -q tests/test_schema_migrations.py tests/test_volatility.py tests/test_profiles.py tests/test_controller_config.py
@@ -111,7 +111,7 @@ git commit -m "feat: migrate versioned state with last-known-good backups"
 - Consumes: `hello` request/response.
 - Produces: `PROTOCOL_VERSION = "1.0"`, `Capability(name, version)`, `HelloResult`, `ERROR_INCOMPATIBLE_PROTOCOL`, and `AsyncIpcClient.supports(name, min_version=1)`.
 
-- [ ] **Step 1: Write compatibility tests**
+- [x] **Step 1: Write compatibility tests**
 
 ```python
 def test_older_1x_client_accepts_additive_capabilities():
@@ -127,11 +127,11 @@ async def test_protocol_major_mismatch_is_specific(client, daemon):
     assert exc.value.code == ERROR_INCOMPATIBLE_PROTOCOL
 ```
 
-- [ ] **Step 2: Implement additive hello fields**
+- [x] **Step 2: Implement additive hello fields**
 
 Old clients may omit protocol/capabilities and are treated as protocol 1 with no optional capabilities. New clients reject a different major before any mutation. UI and CLI show “unsupported by connected daemon” when a requested capability is absent.
 
-- [ ] **Step 3: Run and commit**
+- [x] **Step 3: Run and commit**
 
 ```bash
 QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/test_protocol.py tests/test_ipc_client.py tests/test_daemon_ipc.py tests/test_cli.py tests/test_full_app.py
@@ -156,7 +156,7 @@ git commit -m "feat: negotiate RadeonTune protocol capabilities"
 - Consumes: staged release tree, version, `ServiceManager` abstraction, IPC health probe.
 - Produces: `ReleaseCoordinator.install(stage, version)`, `.upgrade(stage, version)`, `.rollback()`, `.uninstall(keep_data)`, `ReleaseReceipt`, and the isolated `python -m tests.package_sandbox` lifecycle harness consumed by release acceptance.
 
-- [ ] **Step 1: Write fresh/upgrade/rollback tests under a temporary root**
+- [x] **Step 1: Write fresh/upgrade/rollback tests under a temporary root**
 
 ```python
 def test_successful_upgrade_switches_current_after_validation(layout, coordinator):
@@ -176,17 +176,17 @@ def test_failed_health_restores_link_and_service(layout, coordinator):
     assert coordinator.service.events == ["stop", "start", "health", "stop", "start", "health"]
 ```
 
-- [ ] **Step 2: Implement stage-validate-switch-health transaction**
+- [x] **Step 2: Implement stage-validate-switch-health transaction**
 
 Validate manifest/checksums and create the complete venv before stopping the old service. Then stop, atomically replace `current`, start, and poll `hello` with a bounded timeout. On failure, stop, restore the previous link, restart, recheck, and retain a failure receipt. A first-install failure removes only its staged/version directory.
 
-- [ ] **Step 3: Make scripts thin guarded entry points**
+- [x] **Step 3: Make scripts thin guarded entry points**
 
 System paths default to `/opt/radeontune/releases` and `/opt/radeontune/current`; tests override one explicit root. User uninstall stops/disables the controller service before deleting any executable. All uninstall paths remain idempotent and bounded.
 
 Implement `tests.package_sandbox` with a temporary filesystem root, fake systemd state machine, real subprocess entry points, and real IPC health sockets inside the namespace. Before every write or removal, require `Path.resolve().is_relative_to(root.resolve())`; otherwise raise `UnsafeSandboxPath`.
 
-- [ ] **Step 4: Run and commit**
+- [x] **Step 4: Run and commit**
 
 ```bash
 .venv/bin/python -m pytest -q tests/test_release_coordinator.py tests/test_packaging_uninstall.py tests/test_install_handover.py
@@ -208,7 +208,7 @@ git commit -m "feat: install Linux releases atomically with rollback"
 - Consumes: project dependencies and downloaded wheel metadata.
 - Produces: `__version__`, a hash-locked requirements file, and `python tools/lock_release.py --python 3.12 --platform linux_x86_64`.
 
-- [ ] **Step 1: Write single-version and hash-lock tests**
+- [x] **Step 1: Write single-version and hash-lock tests**
 
 ```python
 def test_project_and_runtime_share_one_version():
@@ -225,15 +225,15 @@ def test_every_locked_requirement_has_sha256_hash():
 
 Define `version_from_setuptools_config`, `parse_requirements_lock`, and the `LockedRequirement` test parser in `tests/test_release_inputs.py`; they parse only the declared dynamic-version configuration and normalized lock grammar used by this task.
 
-- [ ] **Step 2: Implement one version source**
+- [x] **Step 2: Implement one version source**
 
 Set `__version__ = "1.0.0"` in `shared/version.py`; configure setuptools dynamic version lookup and import it for daemon/client/report/build metadata.
 
-- [ ] **Step 3: Implement deterministic lock generation**
+- [x] **Step 3: Implement deterministic lock generation**
 
 The tool creates a temporary directory, asks pip to download the Linux CPython 3.12 wheel set for exact resolved versions, hashes every wheel, and writes normalized `name==version --hash=sha256:${DIGEST}` entries in sorted order. The release installer uses `pip install --require-hashes -r requirements.lock`.
 
-- [ ] **Step 4: Run and commit**
+- [x] **Step 4: Run and commit**
 
 ```bash
 .venv/bin/python tools/lock_release.py --python 3.12 --platform linux_x86_64
@@ -258,7 +258,7 @@ git commit -m "build: lock release dependencies and version identity"
 - Consumes: clean Git checkout, `requirements.lock`, PyInstaller spec, test results.
 - Produces: versioned archive/binaries, `SHA256SUMS`, CycloneDX `sbom.cdx.json`, `build-manifest.json`, changelog excerpt, and verification result. `tools/build_release.py --commit REV --out DIR --work-root DIR` exits 0 and writes `DIR/${VERSION}` plus the isolated checkout/venv under the work root; dirty checkout, invalid revision, test/build failure, or existing non-empty output exits 2 without publishing a partial version directory. `tools/verify_release.py RELEASE_DIR` exits 0 only when manifest, hashes, SBOM, version, frozen mock self-test, and required files all verify; any mismatch exits 1 and prints each failed check.
 
-- [ ] **Step 1: Write clean-tree and manifest tests**
+- [x] **Step 1: Write clean-tree and manifest tests**
 
 ```python
 def test_release_builder_refuses_dirty_checkout(tmp_repo):
@@ -283,15 +283,15 @@ def test_build_and_verify_cli_contract(clean_repo, tmp_path):
     assert run_tool("tools/verify_release.py", out / __version__).returncode == 0
 ```
 
-- [ ] **Step 2: Implement provenance generation**
+- [x] **Step 2: Implement provenance generation**
 
 Build from `git archive HEAD` extracted into a temporary directory, install locked dependencies, run PyInstaller, execute mock self-tests, hash artifacts, and emit an SBOM containing package name/version/hash/license/source for every locked wheel. Manifest records commit, dirty=false, Python/platform, commands, test counts, artifact hashes, and evidence class.
 
-- [ ] **Step 3: Add CI workflows**
+- [x] **Step 3: Add CI workflows**
 
 Verify workflow runs unit/offscreen suites and packaging simulations on Linux. Release workflow triggers only on a matching signed version tag, rebuilds from a clean checkout, calls the release verifier, and uploads artifacts without deploying/installing them.
 
-- [ ] **Step 4: Run focused and full suites**
+- [x] **Step 4: Run focused and full suites**
 
 ```bash
 .venv/bin/python -m pytest -q tests/test_schema_migrations.py tests/test_protocol.py tests/test_release_coordinator.py tests/test_release_inputs.py tests/test_release_provenance.py tests/test_packaging_uninstall.py
@@ -299,3 +299,14 @@ QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q
 git add tools/build_release.py tools/verify_release.py .github/workflows/verify.yml .github/workflows/release.yml CHANGELOG.md packaging/radeontune.spec tests/test_release_provenance.py docs/BUILD-REPORT-2026-09-05.md
 git commit -m "build: produce verified RadeonTune release provenance"
 ```
+
+## Ledger closure — 2026-09-28 (agent: halo/Hermes)
+
+All five tasks landed (migrations/protocol/coordinator in `ec4a6fc`, version
+identity + lock in `4e49571`). Every create/modify path verified present at HEAD
+`a273aab`. Fresh evidence (this closure): `tests/test_protocol.py
+test_schema_migrations.py test_release_inputs.py test_release_coordinator.py` →
+**74 passed, exit 0**. CI workflows `.github/workflows/verify.yml` +
+`release.yml` exist; note run 36201053736 failed to start on the GitHub
+Actions billing/spending-limit error (infrastructure, not code) — CI-green on
+a funded run is still outstanding. Full canonical suite green at `a273aab`.

@@ -41,7 +41,7 @@
 - Consumes: `daemon.tunerd` startup/shutdown callable and SCM stop signal.
 - Produces: `ServiceLifecycle.run()`, `.request_stop()`, `ServiceReporter`, and pywin32 `TunerDService(win32serviceutil.ServiceFramework)`.
 
-- [ ] **Step 1: Write platform-neutral lifecycle tests**
+- [x] **Step 1: Write platform-neutral lifecycle tests**
 
 ```python
 def test_service_reports_pending_running_and_stopped(lifecycle, reporter):
@@ -59,11 +59,11 @@ def test_start_exception_reports_failure(lifecycle, reporter):
     assert reporter.states[-1] == "stopped"
 ```
 
-- [ ] **Step 2: Implement one-loop lifecycle core**
+- [x] **Step 2: Implement one-loop lifecycle core**
 
 The core starts a new event loop, awaits daemon readiness before `running`, sets a thread-safe stop event from SCM, awaits daemon shutdown, cancels remaining tasks, closes the loop, and reports the original exception/failure code.
 
-- [ ] **Step 3: Add the pywin32 host**
+- [x] **Step 3: Add the pywin32 host**
 
 ```python
 class TunerDService(win32serviceutil.ServiceFramework):
@@ -82,7 +82,7 @@ class TunerDService(win32serviceutil.ServiceFramework):
 
 Add `pywin32` as a Windows-only dependency marker. `python -m daemon.windows_service install|update|remove|start|stop` delegates to `HandleCommandLine`.
 
-- [ ] **Step 4: Run and commit**
+- [x] **Step 4: Run and commit**
 
 ```bash
 .venv/bin/python -m pytest -q tests/test_service_lifecycle.py tests/test_windows_service.py tests/test_daemon_ipc.py
@@ -106,7 +106,7 @@ git commit -m "feat: host tunerd as a real Windows service"
 - Consumes: newline-delimited JSON-RPC bytes and `\\.\pipe\tunerd`.
 - Produces: `JsonLineReader`, `JsonLineWriter`, `WindowsPipeServer.start()/stop()`, `open_windows_pipe(path)`, and explicit `WindowsPipeUnavailable`.
 
-- [ ] **Step 1: Write framing/lifecycle tests**
+- [x] **Step 1: Write framing/lifecycle tests**
 
 ```python
 def test_jsonline_reader_preserves_partial_frames():
@@ -126,15 +126,15 @@ async def test_service_pipe_hello_stop_and_reconnect(pipe_service):
     assert (await client.connect()).name == "tunerd"
 ```
 
-- [ ] **Step 2: Implement secured pipe creation**
+- [x] **Step 2: Implement secured pipe creation**
 
 Create the pipe with an explicit security descriptor granting full access to LocalSystem/Administrators and read/write to the configured RadeonTune group. The server accepts multiple clients, converts complete lines to the existing dispatch path, and closes all handles on stop. The client performs bounded connect/retry and exposes the same reader/writer contract as Unix IPC.
 
-- [ ] **Step 3: Remove the ephemeral TCP fallback**
+- [x] **Step 3: Remove the ephemeral TCP fallback**
 
 If named-pipe APIs or pywin32 are unavailable, daemon startup and client connection fail with `WindowsPipeUnavailable` and repair guidance. Update `docs/PROTOCOL.md` to describe the one transport and DACL.
 
-- [ ] **Step 4: Add the Windows CI job and commit**
+- [x] **Step 4: Add the Windows CI job and commit**
 
 ```bash
 .venv/bin/python -m pytest -q tests/test_jsonline_transport.py tests/test_ipc_client.py tests/test_daemon_ipc.py
@@ -157,7 +157,7 @@ The Windows job runs `tests/test_windows_pipe_integration.py`; Linux skip output
 - Consumes: versioned release archive, manifest/checksums, `daemon.windows_service` commands, IPC health command.
 - Produces: versioned `%ProgramFiles%\RadeonTune\releases\${VERSION}`, atomic `current` junction, service/shortcut/state lifecycle, rollback receipt.
 
-- [ ] **Step 1: Write static and Windows sandbox tests**
+- [x] **Step 1: Write static and Windows sandbox tests**
 
 ```python
 def test_installer_uses_service_host_not_batch_wrapper():
@@ -176,15 +176,15 @@ def test_failed_upgrade_restores_previous_service(windows_sandbox):
     assert windows_sandbox.pipe_hello().version == "1.0.0"
 ```
 
-- [ ] **Step 2: Implement staged lifecycle**
+- [x] **Step 2: Implement staged lifecycle**
 
 Validate checksum/manifest, build the complete venv with hash-locked dependencies, invoke `daemon.windows_service update`, stop the service, switch `current`, start, and run pipe hello. On failure, stop, restore prior junction/service command, start, and recheck. First-install failure removes only the staged release.
 
-- [ ] **Step 3: Implement owned-path idempotent uninstall**
+- [x] **Step 3: Implement owned-path idempotent uninstall**
 
 Stop/remove the service through the service host, delete the RadeonTune shortcut and current/releases tree, preserve state with `-KeepData`, and leave unrelated groups/files untouched. Running twice succeeds.
 
-- [ ] **Step 4: Run and commit**
+- [x] **Step 4: Run and commit**
 
 ```bash
 .venv/bin/python -m pytest -q tests/test_windows_packaging.py tests/test_release_inputs.py
@@ -210,7 +210,7 @@ git commit -m "feat: make Windows package lifecycle transactional"
 - Consumes: ADLX binding discovery and per-operation `Unsupported` errors.
 - Produces: per-GPU `capabilities` with supported/unsupported reason, UI/CLI beta badge, and a Windows evidence checklist.
 
-- [ ] **Step 1: Write capability rendering tests**
+- [x] **Step 1: Write capability rendering tests**
 
 ```python
 def test_missing_adlx_dll_reports_unavailable_not_zero(fake_binding_loader):
@@ -226,15 +226,15 @@ def test_ui_keeps_telemetry_when_fan_tuning_is_unsupported(window, windows_statu
     assert "unsupported" in window.fan_page.status_text.lower()
 ```
 
-- [ ] **Step 2: Publish per-operation capability evidence**
+- [x] **Step 2: Publish per-operation capability evidence**
 
 Driver discovery reports availability/reason for telemetry, power, clock, voltage, fan, reset, and read-back independently. Protocol adds these as optional fields. UI/CLI render the reason and keep unrelated supported surfaces active.
 
-- [ ] **Step 3: Correct documentation claims**
+- [x] **Step 3: Correct documentation claims**
 
 README and user guide label Windows beta and name exactly which evidence remains absent. `docs/acceptance/windows-beta.md` records OS/build, package version, SCM transitions, pipe ACL/hello, install/upgrade/rollback/uninstall, GPU/driver, discovery, telemetry, mutation/read-back, reset, and recovery with artifact links.
 
-- [ ] **Step 4: Run focused and full suites**
+- [x] **Step 4: Run focused and full suites**
 
 ```bash
 QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/test_win_adlx.py tests/test_windows_service.py tests/test_jsonline_transport.py tests/test_windows_packaging.py tests/test_full_app.py tests/test_cli.py
@@ -244,3 +244,18 @@ git commit -m "feat: present Windows ADLX capability truthfully"
 ```
 
 Expected: automation passes on Linux and Windows CI; the product remains labelled Windows beta until the physical acceptance checklist contains real evidence.
+
+## Ledger closure — 2026-09-28 (agent: halo/Hermes)
+
+All four tasks landed at HEAD `a273aab` (`ec4a6fc`): `daemon/service_lifecycle.py`,
+`daemon/windows_service.py`, `shared/jsonline_transport.py`,
+`daemon/windows_pipe.py`, `client/windows_pipe.py`,
+`packaging/windows/uninstall-service.ps1` + `Test-RadeonTunePackage.ps1`,
+ADLX per-operation capability honesty, and the beta-evidence doc
+`docs/acceptance/windows-beta.md` with every physical gate recorded Pending.
+Fresh evidence (this closure, Linux): `tests/test_service_lifecycle.py
+test_windows_packaging.py test_jsonline_transport.py test_win_adlx.py` →
+**79 passed, exit 0**. Windows remains beta by design: the real-SCM/pipe/ADLX
+rows in `docs/acceptance/windows-beta.md` are unrunnable here (no Windows host)
+and keep their Pending status — that is the plan's own terminal state for this
+evidence class, not a closed gate.
