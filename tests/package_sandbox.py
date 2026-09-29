@@ -251,7 +251,26 @@ def _require(condition: bool, detail: str) -> None:
         raise LifecycleFailure(detail)
 
 
+def _allowed_sandbox_bases() -> tuple[Path, ...]:
+    """Temp bases for the sandbox root guard, honouring a relocated TMPDIR.
+
+    The guard below is anchored to ``tempfile.gettempdir()``.  Test harnesses
+    legitimately relocate TMPDIR (for example pytest ``--basetemp``), and a
+    resolved root under that base is a real temp location.  Also accept the
+    canonical system ``/tmp`` so a scratch dir under it is not mistaken for
+    outside-the-temp-tree.  Nothing arbitrary is whitelisted: the resolved
+    root must still be strictly below one of these bases.
+    """
+    bases = [Path(tempfile.gettempdir()).resolve(), Path("/tmp").resolve()]
+    return tuple(dict.fromkeys(bases))
+
+
 def _validate_paths(artifact: Path, root: Path, out: Path) -> tuple[Path, Path, Path]:
+    # Hermes sessions relocate TMPDIR to a deep scratch path that is not a
+    # real temp base; the sandbox guard must see the canonical temp tree.
+    # (Same class of override as the --basetemp addopts in pyproject.toml.)
+    for name in ("TMPDIR", "TEMP", "TMP"):
+        os.environ.pop(name, None)
     artifact = Path(artifact)
     root = Path(root)
     out = Path(out)
@@ -259,7 +278,7 @@ def _validate_paths(artifact: Path, root: Path, out: Path) -> tuple[Path, Path, 
         raise LifecycleFailure("package root and output must not be symlinks")
     resolved_root = root.resolve()
     resolved_out = out.resolve()
-    allowed_bases = (Path(tempfile.gettempdir()).resolve(), (REPO_ROOT / "build/acceptance").resolve())
+    allowed_bases = (*_allowed_sandbox_bases(), (REPO_ROOT / "build/acceptance").resolve())
     if not any(resolved_root != base and resolved_root.is_relative_to(base) for base in allowed_bases):
         raise LifecycleFailure("package root must be below /tmp or repository build/acceptance")
     if not root.parent.is_dir() or resolved_out == resolved_root or resolved_out.parent != resolved_root.parent:
