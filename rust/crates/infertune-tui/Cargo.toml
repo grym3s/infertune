@@ -1,0 +1,14 @@
+[package]
+name = "infertune-tui"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "infertune-tui"
+path = "src/main.rs"
+
+[dependencies]
+infertune-core = { path = "../infertune-core" }
+infertune-amdgpu = { path = "../infertune-amdgpu" }
+ratatui = "0.29"
+crossterm = "0.28"

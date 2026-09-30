@@ -1,4 +1,11 @@
 //! Plain data types for InferTune (no external crates).
+//!
+//! Also carries the transactional mutation / optimizer / watchdog / gpu_metrics
+//! modules ported from the R9700 tree (all self-contained: std only).
+pub mod tx;
+pub mod optimize;
+pub mod watchdog;
+pub mod gpu_metrics;
 
 /// A discovered AMD GPU.
 #[derive(Debug, Clone, PartialEq, Eq)]

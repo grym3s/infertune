@@ -11,11 +11,13 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use serde_json::{json, Value};
 
 use infertune_amdgpu::{find_drm_card, human_name, parse_dpm_current_mhz};
+use infertune_core::tx::HwCap;
 
 /// The daemon protocol version we speak.
 pub const PROTOCOL_VERSION: &str = "1.0";
@@ -282,6 +284,36 @@ pub fn is_awake(pci_dir: &std::path::Path) -> bool {
     read_trim(&pci_dir.join("power/runtime_status")).as_deref() == Some("active")
 }
 
+/// InferTune hard power ceiling (watts). Safety invariant: driver ranges are
+/// never permission to exceed this; `power_cap_tx` intersects them.
+pub const HARD_MAX_W: u64 = 400;
+
+/// ISO-8601 local timestamp (e.g. `2026-09-30T15:30:00+0800`) via libc FFI,
+/// so `verified_at` is timezone-aware without pulling in chrono.
+fn now_iso8601_local() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut t = libc::time_t::try_from(secs).unwrap_or(0);
+    let mut tm = unsafe { std::mem::zeroed::<libc::tm>() };
+    unsafe {
+        libc::localtime_r(&mut t, &mut tm);
+    }
+    let mut buf = [0u8; 64];
+    unsafe {
+        libc::strftime(
+            buf.as_mut_ptr().cast::<i8>(),
+            buf.len(),
+            b"%Y-%m-%dT%H:%M:%S%z\0".as_ptr().cast::<i8>(),
+            &tm,
+        );
+    }
+    String::from_utf8_lossy(&buf)
+        .trim_end_matches('\0')
+        .to_string()
+}
+
 /// Build the protocol `list_gpus` entry for one GPU.
 pub fn gpu_info_json(rec: &GpuRecord, supports: &Supports) -> Value {
     let subsystem = match (rec.subsystem_vendor, rec.subsystem_device) {
@@ -331,7 +363,7 @@ pub fn daemon_status_json(ctx: &DaemonCtx, gpu_ids: &[String]) -> Value {
 }
 
 /// Build the `get_state` result for one GPU (the amendment shape).
-pub fn get_state_json(rec: &GpuRecord) -> Value {
+pub fn get_state_json(rec: &GpuRecord, verified_at: Option<&str>) -> Value {
     let awake = is_awake(&rec.pci_dir);
     let power_cap_w = if awake {
         rec.hwmon_dir
@@ -361,7 +393,7 @@ pub fn get_state_json(rec: &GpuRecord) -> Value {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0),
-        "verified_at": null,
+        "verified_at": verified_at.map(Value::from).unwrap_or(Value::Null),
     })
 }
 
@@ -467,6 +499,9 @@ pub struct DaemonCtx {
     pub gpus: HashMap<String, GpuRecord>,
     /// Derived supports per GPU (pci_addr -> Supports).
     pub supports: HashMap<String, Supports>,
+    /// Last verified power-cap timestamp per GPU (pci_addr -> ISO-8601 local).
+    /// Set only after a successful write-path apply; otherwise stays null.
+    pub verified_at: Mutex<HashMap<String, String>>,
 }
 
 impl DaemonCtx {
@@ -477,6 +512,7 @@ impl DaemonCtx {
             connections: AtomicUsize::new(0),
             gpus: HashMap::new(),
             supports: HashMap::new(),
+            verified_at: Mutex::new(HashMap::new()),
         }
     }
 
@@ -591,7 +627,8 @@ pub fn dispatch(ctx: &DaemonCtx, method: &str, params: &Value) -> Result<Value, 
                 .get(&gpu)
                 .cloned()
                 .ok_or((ERR_GPU_NOT_FOUND, format!("unknown gpu {gpu}")))?;
-            Ok(get_state_json(&rec))
+            let va = ctx.verified_at.lock().unwrap().get(&gpu).cloned();
+            Ok(get_state_json(&rec, va.as_deref()))
         }
         "subscribe" => {
             let gpu = require_gpu_param(params)?;
@@ -608,6 +645,7 @@ pub fn dispatch(ctx: &DaemonCtx, method: &str, params: &Value) -> Result<Value, 
             Ok(json!({ "subscribed": false }))
         }
         "daemon_status" => Ok(daemon_status_json(ctx, &ctx.gpu_ids())),
+        "set_power_cap" => set_power_cap(ctx, params),
         m if MUTATION_METHODS.contains(&m) => Err((ERR_UNSUPPORTED, UNSUPPORTED_MSG.to_string())),
         _ => Err((
             ERR_METHOD_NOT_FOUND,
@@ -623,6 +661,71 @@ fn require_gpu_param(params: &Value) -> Result<String, (i64, String)> {
             ERR_INVALID_PARAMS,
             "'gpu' must be a non-empty string".to_string(),
         )),
+    }
+}
+
+/// Optional power-cap write path (Phase 2). Active only when
+/// `INFERUNTD_CAP_WRITER` is set (a command; the value in microwatts arrives on
+/// stdin — same contract as OLD SudoTeeCap). Writer unset -> `1003 Unsupported`,
+/// exactly as the read-only Phase 1. Never writes `/sys` directly: the only
+/// mutation route is the injected writer command. Applies only to
+/// `power1_cap`-capable cards (the R9700); the iGPU stays `1003`.
+fn set_power_cap(ctx: &DaemonCtx, params: &Value) -> Result<Value, (i64, String)> {
+    // Writer env first: unset -> 1003, regardless of params or gpu. This keeps
+    // the writer-off regression (mutation_methods_unsupported, verify_daemon.py)
+    // green, since they call set_power_cap with no env set.
+    let Some(writer) = std::env::var("INFERUNTD_CAP_WRITER").ok().filter(|s| !s.is_empty()) else {
+        return Err((ERR_UNSUPPORTED, UNSUPPORTED_MSG.to_string()));
+    };
+    let gpu = require_gpu_param(params)?;
+    let rec = ctx
+        .gpus
+        .get(&gpu)
+        .cloned()
+        .ok_or((ERR_GPU_NOT_FOUND, format!("unknown gpu {gpu}")))?;
+    // R9700-only: the write path applies only to power1_cap-capable cards.
+    if !ctx.supports.get(&gpu).map(|s| s.power_cap).unwrap_or(false) {
+        return Err((ERR_UNSUPPORTED, UNSUPPORTED_MSG.to_string()));
+    }
+    let power_w = params
+        .get("power_w")
+        .and_then(Value::as_u64)
+        .ok_or((
+            ERR_INVALID_PARAMS,
+            "'power_w' must be a non-negative integer".to_string(),
+        ))?;
+    // Fake-dir override for tests (mirrors OLD INFERUNTD_FAKE_DIR).
+    let dir: PathBuf = std::env::var("INFERUNTD_FAKE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| rec.hwmon_dir.clone().unwrap_or_default());
+    let hw = infertune_core::tx::SudoTeeCap { dir: &dir, write_cmd: &writer };
+    // Snapshot (previous) before the tx.
+    let previous_power_w = hw.read().map(|(c, _, _)| c / 1_000_000);
+    // Run the ported transaction: snapshot -> validate -> write -> readback ->
+    // commit/rollback.
+    match infertune_core::tx::power_cap_tx(&hw, power_w, HARD_MAX_W) {
+        Ok(w) => {
+            let readback_power_w = hw.read().map(|(c, _, _)| c / 1_000_000);
+            ctx.verified_at.lock().unwrap().entry(gpu.clone()).or_insert_with(now_iso8601_local);
+            Ok(json!({
+                "gpu": gpu,
+                "applied_power_w": w,
+                "previous_power_w": previous_power_w.map(Value::from).unwrap_or(Value::Null),
+                "readback_power_w": readback_power_w.map(Value::from).unwrap_or(Value::Null),
+                "rolled_back": false,
+            }))
+        }
+        Err(e) => {
+            let readback_power_w = hw.read().map(|(c, _, _)| c / 1_000_000);
+            Ok(json!({
+                "gpu": gpu,
+                "applied_power_w": Value::Null,
+                "previous_power_w": previous_power_w.map(Value::from).unwrap_or(Value::Null),
+                "readback_power_w": readback_power_w.map(Value::from).unwrap_or(Value::Null),
+                "rolled_back": true,
+                "error": e.to_string(),
+            }))
+        }
     }
 }
 
@@ -674,6 +777,10 @@ pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Serializes tests that mutate process env (INFERUNTD_CAP_WRITER /
+    /// INFERUNTD_FAKE_DIR), since Rust runs tests in parallel threads.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn ctx() -> DaemonCtx {
         let mut c = DaemonCtx::new("/tmp/test.sock".to_string());
@@ -730,6 +837,142 @@ mod tests {
         c.gpus.insert(rec1.pci_addr.clone(), rec1);
         c.gpus.insert(rec2.pci_addr.clone(), rec2);
         c
+    }
+
+    /// Build a fake hwmon dir (power1_cap/min/max in microwatts) plus a writer
+    /// script that tees stdin into power1_cap and appends to a marker file.
+    /// `corrupt` makes the writer write a wrong value so the read-back mismatches.
+    /// Returns (dir, writer_cmd, marker_path).
+    fn fake_hwmon(
+        t: &tempfile::TempDir,
+        cap_uw: u64,
+        min_uw: u64,
+        max_uw: u64,
+        corrupt: bool,
+    ) -> (PathBuf, String, PathBuf) {
+        let dir = t.path().join("hwmon");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("power1_cap"), format!("{cap_uw}")).unwrap();
+        std::fs::write(dir.join("power1_cap_min"), format!("{min_uw}")).unwrap();
+        std::fs::write(dir.join("power1_cap_max"), format!("{max_uw}")).unwrap();
+        let marker = t.path().join("writer_invoked");
+        let wscript = t.path().join("writer.sh");
+        let value = if corrupt { "999999999" } else { "$val" };
+        let body = format!(
+            "val=$(cat); echo \"{value}\" > {}/power1_cap; touch {}\n",
+            dir.display(),
+            marker.display()
+        );
+        std::fs::write(&wscript, body).unwrap();
+        let writer_cmd = format!("sh {}", wscript.display());
+        (dir, writer_cmd, marker)
+    }
+
+    /// Set the writer env for the duration of the test, restoring it after.
+    fn with_writer<F: FnOnce()>(writer: &str, dir: &PathBuf, f: F) {
+        let _g = ENV_LOCK.lock().unwrap();
+        std::env::set_var("INFERUNTD_CAP_WRITER", writer);
+        std::env::set_var("INFERUNTD_FAKE_DIR", dir.as_os_str());
+        f();
+        std::env::remove_var("INFERUNTD_CAP_WRITER");
+        std::env::remove_var("INFERUNTD_FAKE_DIR");
+    }
+
+    #[test]
+    fn set_power_cap_writer_unset_is_1003() {
+        let _g = ENV_LOCK.lock().unwrap();
+        std::env::remove_var("INFERUNTD_CAP_WRITER");
+        std::env::remove_var("INFERUNTD_FAKE_DIR");
+        let c = ctx();
+        let (code, msg) = dispatch(
+            &c,
+            "set_power_cap",
+            &json!({"gpu":"0000:c7:00.0","power_w":250}),
+        )
+        .unwrap_err();
+        assert_eq!(code, ERR_UNSUPPORTED);
+        assert_eq!(msg, UNSUPPORTED_MSG);
+    }
+
+    #[test]
+    fn set_power_cap_happy_path_applies_and_verifies() {
+        let t = tempfile::tempdir().unwrap();
+        let (dir, writer, marker) = fake_hwmon(&t, 300_000_000, 210_000_000, 330_000_000, false);
+        with_writer(&writer, &dir, || {
+            let c = ctx();
+            let r = dispatch(
+                &c,
+                "set_power_cap",
+                &json!({"gpu":"0000:c7:00.0","power_w":250}),
+            )
+            .unwrap();
+            assert_eq!(r["gpu"], "0000:c7:00.0");
+            assert_eq!(r["applied_power_w"], 250);
+            assert_eq!(r["previous_power_w"], 300);
+            assert_eq!(r["readback_power_w"], 250);
+            assert_eq!(r["rolled_back"], false);
+            assert!(marker.exists(), "writer must be invoked on success");
+            // verified_at becomes an ISO-8601 local string.
+            let va = c.verified_at.lock().unwrap().get("0000:c7:00.0").cloned();
+            assert!(va.is_some(), "verified_at must be set after success");
+            assert!(va.unwrap().contains("T"), "must be ISO-8601");
+        });
+    }
+
+    #[test]
+    fn set_power_cap_corrupt_readback_rolls_back() {
+        let t = tempfile::tempdir().unwrap();
+        let (dir, writer, _marker) = fake_hwmon(&t, 300_000_000, 210_000_000, 330_000_000, true);
+        with_writer(&writer, &dir, || {
+            let c = ctx();
+            let r = dispatch(
+                &c,
+                "set_power_cap",
+                &json!({"gpu":"0000:c7:00.0","power_w":250}),
+            )
+            .unwrap();
+            assert_eq!(r["rolled_back"], true);
+            assert!(r["error"].as_str().is_some(), "must carry an error");
+            // verified_at stays null on rollback.
+            assert!(c.verified_at.lock().unwrap().get("0000:c7:00.0").is_none());
+        });
+    }
+
+    #[test]
+    fn set_power_cap_out_of_range_refuses_without_writer() {
+        let t = tempfile::tempdir().unwrap();
+        let (dir, writer, marker) = fake_hwmon(&t, 300_000_000, 210_000_000, 330_000_000, false);
+        with_writer(&writer, &dir, || {
+            let c = ctx();
+            // 400 > hw max 330 -> refused before the writer is invoked.
+            let r = dispatch(
+                &c,
+                "set_power_cap",
+                &json!({"gpu":"0000:c7:00.0","power_w":400}),
+            )
+            .unwrap();
+            assert_eq!(r["rolled_back"], true);
+            assert!(r["error"].as_str().is_some());
+            assert!(!marker.exists(), "out-of-range must not invoke the writer");
+        });
+    }
+
+    #[test]
+    fn set_power_cap_igpu_stays_1003() {
+        let t = tempfile::tempdir().unwrap();
+        let (dir, writer, _marker) = fake_hwmon(&t, 300_000_000, 210_000_000, 330_000_000, false);
+        with_writer(&writer, &dir, || {
+            let c = ctx();
+            // The iGPU (0000:c9:00.0) has power_cap=false -> 1003 regardless.
+            let (code, msg) = dispatch(
+                &c,
+                "set_power_cap",
+                &json!({"gpu":"0000:c9:00.0","power_w":250}),
+            )
+            .unwrap_err();
+            assert_eq!(code, ERR_UNSUPPORTED);
+            assert_eq!(msg, UNSUPPORTED_MSG);
+        });
     }
 
     #[test]

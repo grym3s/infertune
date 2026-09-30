@@ -5,6 +5,7 @@ members = [
     "crates/infertune-amdgpu",
     "crates/infertune-cli",
     "crates/infertuned",
+    "crates/infertune-tui",
 ]
 
 [workspace.package]

@@ -1,0 +1,26 @@
+# infertuned — privileged single-writer GPU tuning daemon.
+# Install: sudo cp infertuned /usr/local/bin/ && sudo systemctl enable --now infertuned
+# On THIS box (no tee in sudoers) the write backend is the r9700-tunerd CLI:
+#   the daemon reads INFERUNTD_CAP_WRITER (a command; value in microwatts on
+#   stdin). It is pointed at the transitional r9700-cap-writer.sh below.
+# NOTE (reconcile): ExecStart + writer paths use %PREFIX placeholders; substitute
+#   the real install prefix at install time (e.g. /usr/local).
+[Unit]
+Description=InferTune privileged tuning daemon
+After=multi-user.target
+
+[Service]
+ExecStart=%PREFIX%/bin/infertuned
+Environment=XDG_RUNTIME_DIR=/run/infertuned
+# Clients: INFERUNTD_SOCKET=/run/infertuned/infertuned.sock
+# Transitional write backend on this box (see script for why):
+Environment=INFERUNTD_CAP_WRITER=%PREFIX%/libexec/infertuned/r9700-cap-writer.sh
+RuntimeDirectory=infertuned
+Restart=on-failure
+RestartSec=2
+# Daemon runs as root so direct sysfs writes also work once granted; the
+# injected-writer path stays available for the transitional box config.
+User=root
+
+[Install]
+WantedBy=multi-user.target
