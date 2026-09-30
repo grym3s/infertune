@@ -1,6 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["crates/infertune-core", "crates/infertune-amdgpu", "crates/infertune-cli"]
+members = [
+    "crates/infertune-core",
+    "crates/infertune-amdgpu",
+    "crates/infertune-cli",
+    "crates/infertuned",
+]
 
 [workspace.package]
 version = "0.1.0"

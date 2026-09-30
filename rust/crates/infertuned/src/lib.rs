@@ -1,0 +1,1004 @@
+//! infertuned: a read-only Rust daemon speaking the existing protocol v1.0.
+//!
+//! Serves `hello`, `list_gpus`, `get_telemetry`, `get_state`, `subscribe`,
+//! `unsubscribe` and `daemon_status` over a Unix socket using newline-delimited
+//! JSON-RPC. Every mutation method answers the canonical `1003 Unsupported`
+//! error; an unknown method answers `-32601`.
+//!
+//! Read-only: never writes `/sys`, never opens `/dev/dri/*`. Reuses
+//! `infertune-amdgpu` for discovery and the sysfs read helpers.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+use serde_json::{json, Value};
+
+use infertune_amdgpu::{find_drm_card, human_name, parse_dpm_current_mhz};
+
+/// The daemon protocol version we speak.
+pub const PROTOCOL_VERSION: &str = "1.0";
+/// The daemon version identity (mirrors shared/version.py).
+pub const DAEMON_VERSION: &str = "1.0.0";
+/// The driver name we report.
+pub const DRIVER_NAME: &str = "amdgpu";
+/// The daemon name we report in `hello`.
+pub const DAEMON_NAME: &str = "infertuned";
+
+/// Canonical error codes (shared/protocol.py).
+pub const ERR_METHOD_NOT_FOUND: i64 = -32601;
+pub const ERR_INVALID_PARAMS: i64 = -32602;
+pub const ERR_PARSE_ERROR: i64 = -32700;
+pub const ERR_GPU_NOT_FOUND: i64 = 1001;
+pub const ERR_UNSUPPORTED: i64 = 1003;
+pub const ERR_GPU_ASLEEP: i64 = 1005;
+pub const ERR_INCOMPATIBLE_PROTOCOL: i64 = 1008;
+
+/// The canonical message for every mutation method on this read-only core.
+pub const UNSUPPORTED_MSG: &str = "Unsupported: read-only Rust core (Phase 1)";
+
+/// Methods that mutate hardware and are therefore all `1003` on this core.
+pub const MUTATION_METHODS: &[&str] = &[
+    "set_power_cap",
+    "set_voltage_offset",
+    "set_clock_offset",
+    "set_fan_mode",
+    "set_fan_curve",
+    "apply_profile",
+    "reset_defaults",
+    "list_profiles",
+    "save_profile",
+    "delete_profile",
+    "set_auto_switch",
+    "shutdown",
+    "mock_load",
+    "get_limits",
+];
+
+/// One discovered GPU as the daemon sees it (raw sysfs, pre-mapping).
+#[derive(Debug, Clone)]
+pub struct GpuRecord {
+    /// PCI address, e.g. "0000:c7:00.0".
+    pub pci_addr: String,
+    /// The PCI device dir under /sys/bus/pci/devices.
+    pub pci_dir: PathBuf,
+    /// The card's device dir (…/drm/cardN/device).
+    pub card_dir: PathBuf,
+    /// The first hwmon dir under the card, if any.
+    pub hwmon_dir: Option<PathBuf>,
+    pub device_id: u16,
+    pub subsystem_vendor: Option<u16>,
+    pub subsystem_device: Option<u16>,
+    /// Product name (from the device-id map) or "AMD GPU 0x%04x".
+    pub name: String,
+    /// VRAM total in MB, if readable.
+    pub vram_mb: Option<i64>,
+}
+
+/// Per-GPU derived capabilities (the protocol `supports` block).
+#[derive(Debug, Clone, Default)]
+pub struct Supports {
+    pub power_cap: bool,
+    pub voltage_offset: bool,
+    pub clock_offset: bool,
+    pub fan_control: bool,
+    pub runtime_pm: bool,
+}
+
+impl Supports {
+    fn to_json(&self) -> Value {
+        json!({
+            "power_cap": self.power_cap,
+            "voltage_offset": self.voltage_offset,
+            "clock_offset": self.clock_offset,
+            "fan_control": self.fan_control,
+            "runtime_pm": self.runtime_pm,
+        })
+    }
+}
+
+/// The parsed `pp_od_clk_voltage` content, mirroring the Python
+/// `_parse_od_clk_voltage`. Only the presence flags matter for `supports`.
+#[derive(Debug, Clone, Default)]
+pub struct OdInfo {
+    /// A `VDDGFX_OFFSET: a mV b mV` range line was present.
+    pub vddgfx_offset_range: bool,
+    /// An `SCLK_OFFSET: a Mhz b Mhz` range line was present.
+    pub sclk_offset_range: bool,
+    /// A single `<n>Mhz` line under `OD_SCLK` (the RDNA3/4 offset form).
+    pub sclk_offset_present: bool,
+}
+
+fn read_trim(path: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(path).ok().map(|s| s.trim().to_string())
+}
+
+fn read_i64(path: &std::path::Path) -> Option<i64> {
+    read_trim(path).and_then(|s| s.parse().ok())
+}
+
+/// Parse `pp_od_clk_voltage` text. Mirrors `linux_sysfs._parse_od_clk_voltage`.
+pub fn parse_od_clk_voltage(text: &str) -> OdInfo {
+    let mut info = OdInfo::default();
+    let mut section: Option<String> = None;
+    let mut sclk_lines: Vec<String> = Vec::new();
+
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let upper = line.to_uppercase();
+        let key = upper.trim_end_matches(':');
+        if line.ends_with(':')
+            && matches!(
+                key,
+                "OD_SCLK" | "OD_VDDGFX_OFFSET" | "OD_RANGE"
+            )
+        {
+            section = Some(key.to_string());
+            continue;
+        }
+        match section.as_deref() {
+            Some("OD_SCLK") => sclk_lines.push(line.to_string()),
+            Some("OD_VDDGFX_OFFSET") => {
+                if od_number_unit(line, "mV") {
+                    // vddgfx offset value present (not a range); the range flag
+                    // is set separately below.
+                }
+            }
+            Some("OD_RANGE") => {
+                // "NAME: a Mhz b Mhz"
+                if let Some((name, a, b)) = od_range_line(line, "Mhz") {
+                    if name.eq_ignore_ascii_case("SCLK_OFFSET") {
+                        let _ = (a, b);
+                        info.sclk_offset_range = true;
+                        continue;
+                    }
+                }
+                // "NAME: a mV b mV"
+                if let Some((name, a, b)) = od_range_line(line, "mV") {
+                    if name.eq_ignore_ascii_case("VDDGFX_OFFSET") {
+                        let _ = (a, b);
+                        info.vddgfx_offset_range = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if sclk_lines.len() == 1 {
+        if od_number_unit(&sclk_lines[0], "Mhz") {
+            info.sclk_offset_present = true;
+        }
+    }
+    info
+}
+
+/// Does `line` match `^\s*(-?\d+)\s*<unit>\s*$` (case-insensitive unit)?
+fn od_number_unit(line: &str, unit: &str) -> bool {
+    let trimmed = line.trim();
+    let lower = trimmed.to_lowercase();
+    let unit_l = unit.to_lowercase();
+    let rest = match lower.strip_suffix(unit_l.as_str()) {
+        Some(r) => r,
+        None => return false,
+    };
+    // rest must be "<digits><space>..."; the last non-space token before the
+    // unit must be an (optional sign) integer.
+    let rest = rest.trim_end();
+    let last = rest.split_whitespace().last().unwrap_or("");
+    let last = last.trim_end_matches(' ');
+    let digits = last.strip_prefix('-').unwrap_or(last);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Does `line` match `^\s*([A-Z_]+):\s*(-?\d+)\s*<unit>\s+(-?\d+)\s*<unit>\s*$`?
+///
+/// The number and unit may be glued (`-200mv`) or separated (`-200 mV`); the
+/// real R9700 `pp_od_clk_voltage` uses the glued form, and Python's
+/// `_OD_RANGE_MV_LINE_RE` / `_OD_RANGE_LINE_RE` match both via `\s*`.
+fn od_range_line(line: &str, unit: &str) -> Option<(String, i64, i64)> {
+    let trimmed = line.trim();
+    let (name, rest) = trimmed.split_once(':')?;
+    let name = name.trim().to_string();
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_uppercase() || c == '_') {
+        return None;
+    }
+    let tokens = rest.split_whitespace().collect::<Vec<_>>();
+    let (a, b) = match tokens.len() {
+        // Separated form: "num unit num unit".
+        4 => {
+            let a = tokens[0].parse::<i64>().ok()?;
+            if !tokens[1].eq_ignore_ascii_case(unit) {
+                return None;
+            }
+            let b = tokens[2].parse::<i64>().ok()?;
+            if !tokens[3].eq_ignore_ascii_case(unit) {
+                return None;
+            }
+            (a, b)
+        }
+        // Glued form: "numunit numunit".
+        2 => {
+            let a = glued_number_unit(tokens[0], unit)?;
+            let b = glued_number_unit(tokens[1], unit)?;
+            (a, b)
+        }
+        _ => return None,
+    };
+    Some((name, a, b))
+}
+
+/// Parse a glued `<num><unit>` token (e.g. `-200mv`) into an i64, checking the
+/// unit suffix case-insensitively. Returns None unless the token is a signed
+/// integer immediately followed by exactly the expected unit.
+fn glued_number_unit(token: &str, unit: &str) -> Option<i64> {
+    let lower = token.to_lowercase();
+    let unit_l = unit.to_lowercase();
+    let num_part = lower.strip_suffix(unit_l.as_str())?;
+    let num_part = num_part.trim_end();
+    if num_part.is_empty() {
+        return None;
+    }
+    let digits = num_part.strip_prefix('-').unwrap_or(num_part);
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    num_part.parse::<i64>().ok()
+}
+
+/// Derive the protocol `supports` block for one GPU from the raw files.
+pub fn derive_supports(rec: &GpuRecord) -> Supports {
+    let mut s = Supports::default();
+    if let Some(hwmon) = &rec.hwmon_dir {
+        s.power_cap = hwmon.join("power1_cap_min").exists() && hwmon.join("power1_cap_max").exists();
+    }
+    // OD content-based voltage/clock support.
+    let od_path = rec.card_dir.join("pp_od_clk_voltage");
+    if let Some(text) = read_trim(&od_path) {
+        let od = parse_od_clk_voltage(&text);
+        s.voltage_offset = od.vddgfx_offset_range;
+        s.clock_offset = od.sclk_offset_range && od.sclk_offset_present;
+    }
+    // Fan control: the OD fan-curve interface, or the legacy pwm1+pwm1_enable.
+    let od_fan = rec.card_dir.join("gpu_od/fan_ctrl/fan_curve").exists();
+    let legacy = rec
+        .hwmon_dir
+        .as_ref()
+        .map(|h| h.join("pwm1").exists() && h.join("pwm1_enable").exists())
+        .unwrap_or(false);
+    s.fan_control = od_fan || legacy;
+    // Runtime PM: power/control reads "auto".
+    let control = read_trim(&rec.pci_dir.join("power/control"));
+    s.runtime_pm = control.as_deref() == Some("auto");
+    s
+}
+
+/// Is the card provably awake? `power/runtime_status` reads exactly "active".
+pub fn is_awake(pci_dir: &std::path::Path) -> bool {
+    read_trim(&pci_dir.join("power/runtime_status")).as_deref() == Some("active")
+}
+
+/// Build the protocol `list_gpus` entry for one GPU.
+pub fn gpu_info_json(rec: &GpuRecord, supports: &Supports) -> Value {
+    let subsystem = match (rec.subsystem_vendor, rec.subsystem_device) {
+        (Some(v), Some(d)) => Some(format!("{:04X}:{:04X}", v, d)),
+        _ => None,
+    };
+    json!({
+        "id": rec.pci_addr,
+        "name": rec.name,
+        "vendor_id": "0x1002",
+        "device_id": format!("0x{:04X}", rec.device_id),
+        "subsystem": subsystem,
+        "bus": rec.pci_addr,
+        "driver": DRIVER_NAME,
+        "vram_mb": rec.vram_mb,
+        "supports": supports.to_json(),
+        "capabilities": {},
+    })
+}
+
+/// Build a `hello` result.
+pub fn hello_json(ctx: &DaemonCtx) -> Value {
+    json!({
+        "name": DAEMON_NAME,
+        "version": DAEMON_VERSION,
+        "platform": "linux",
+        "mock": false,
+        "pid": std::process::id(),
+        "socket": ctx.socket_path,
+        "driver": DRIVER_NAME,
+        "protocol": PROTOCOL_VERSION,
+        "capabilities": {},
+    })
+}
+
+/// Build a `daemon_status` result.
+pub fn daemon_status_json(ctx: &DaemonCtx, gpu_ids: &[String]) -> Value {
+    json!({
+        "uptime_s": ctx.start.elapsed().as_secs_f64(),
+        "connections": ctx.connections.load(Ordering::Relaxed),
+        "driver": DRIVER_NAME,
+        "gpus": gpu_ids,
+        "watchdog": { "armed": false, "last_event": null },
+        "applied": {},
+        "runtime_evidence": {},
+    })
+}
+
+/// Build the `get_state` result for one GPU (the amendment shape).
+pub fn get_state_json(rec: &GpuRecord) -> Value {
+    let awake = is_awake(&rec.pci_dir);
+    let power_cap_w = if awake {
+        rec.hwmon_dir
+            .as_ref()
+            .and_then(|h| read_i64(&h.join("power1_cap")))
+            .map(|uw| uw as f64 / 1_000_000.0)
+    } else {
+        None
+    };
+    // runtime_pm.status: only "active"/"suspended" are surfaced verbatim.
+    let status_raw = read_trim(&rec.pci_dir.join("power/runtime_status"));
+    let status = match status_raw.as_deref() {
+        Some("active") => "active",
+        Some("suspended") => "suspended",
+        _ => "unknown",
+    };
+    json!({
+        "gpu": rec.pci_addr,
+        "power_cap_w": power_cap_w,
+        "voltage_offset_mv": null,
+        "clock_offset_mhz": null,
+        "fan": { "mode": "auto", "pwm_pct": null, "curve": null },
+        "profile": null,
+        "runtime_pm": { "status": status, "control": null },
+        "stock": true,
+        "ts": std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0),
+        "verified_at": null,
+    })
+}
+
+/// Build a `get_telemetry` sample for one GPU (the protocol TelemetrySample).
+pub fn get_telemetry_json(rec: &GpuRecord) -> Value {
+    let hwmon = rec.hwmon_dir.clone();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+
+    // temps: hwmon temp*_label -> temp*_input (millidegrees / 1000).
+    let mut junction = None;
+    let mut edge = None;
+    let mut memory = None;
+    if let Some(hwmon) = &hwmon {
+        for i in 1..=8 {
+            let input = hwmon.join(format!("temp{i}_input"));
+            let value = match read_i64(&input) {
+                Some(v) => v,
+                None => continue,
+            };
+            let label = read_trim(&hwmon.join(format!("temp{i}_label")))
+                .map(|l| l.to_lowercase())
+                .unwrap_or_default();
+            let c = value as f64 / 1000.0;
+            match label.as_str() {
+                "junction" => junction = Some(c),
+                "edge" => edge = Some(c),
+                "mem" | "memory" => memory = Some(c),
+                _ => {}
+            }
+        }
+    }
+
+    // power: power1_average else power1_input (µW -> W).
+    let power_w = hwmon.as_ref().and_then(|h| {
+        read_i64(&h.join("power1_average"))
+            .or_else(|| read_i64(&h.join("power1_input")))
+            .map(|uw| uw as f64 / 1_000_000.0)
+    });
+
+    // fan rpm + pwm.
+    let fan_rpm = hwmon.as_ref().and_then(|h| read_i64(&h.join("fan1_input")));
+    let fan_pwm_pct = hwmon
+        .as_ref()
+        .and_then(|h| read_i64(&h.join("pwm1")))
+        .map(|raw| (raw as f64 / 255.0 * 100.0).round() / 10.0);
+
+    // clocks: hwmon freq1/2_input (µHz -> MHz) else DPM current.
+    let gfx = hwmon
+        .as_ref()
+        .and_then(|h| read_i64(&h.join("freq1_input")))
+        .map(|uhz| uhz as f64 / 1_000_000.0)
+        .or_else(|| {
+            read_trim(&rec.card_dir.join("pp_dpm_sclk"))
+                .and_then(|c| parse_dpm_current_mhz(&c).map(|m| m as f64))
+        });
+    let mem = hwmon
+        .as_ref()
+        .and_then(|h| read_i64(&h.join("freq2_input")))
+        .map(|uhz| uhz as f64 / 1_000_000.0)
+        .or_else(|| {
+            read_trim(&rec.card_dir.join("pp_dpm_mclk"))
+                .and_then(|c| parse_dpm_current_mhz(&c).map(|m| m as f64))
+        });
+
+    // busy %.
+    let busy_pct = read_i64(&rec.pci_dir.join("gpu_busy_percent")).map(|v| v as f64);
+
+    // vram used MB.
+    let vram_used_mb = read_i64(&rec.pci_dir.join("mem_info_vram_used"))
+        .or_else(|| read_i64(&rec.card_dir.join("mem_info_vram_used")))
+        .map(|b| (b / (1024 * 1024)) as i64);
+
+    // voltage mV.
+    let voltage_mv = hwmon
+        .as_ref()
+        .and_then(|h| read_i64(&h.join("in0_input")))
+        .map(|v| v as f64);
+
+    json!({
+        "gpu": rec.pci_addr,
+        "ts": now,
+        "awake": true,
+        "temp_c": { "junction": junction, "edge": edge, "memory": memory },
+        "power_w": power_w,
+        "fan_rpm": fan_rpm,
+        "fan_pwm_pct": fan_pwm_pct,
+        "clock_mhz": { "gfx": gfx, "mem": mem },
+        "busy_pct": busy_pct,
+        "vram_used_mb": vram_used_mb,
+        "voltage_mv": voltage_mv,
+    })
+}
+
+/// Shared daemon context for request handlers.
+pub struct DaemonCtx {
+    pub socket_path: String,
+    pub start: Instant,
+    pub connections: AtomicUsize,
+    /// Discovered GPUs (pci_addr -> record).
+    pub gpus: HashMap<String, GpuRecord>,
+    /// Derived supports per GPU (pci_addr -> Supports).
+    pub supports: HashMap<String, Supports>,
+}
+
+impl DaemonCtx {
+    pub fn new(socket_path: String) -> Self {
+        Self {
+            socket_path,
+            start: Instant::now(),
+            connections: AtomicUsize::new(0),
+            gpus: HashMap::new(),
+            supports: HashMap::new(),
+        }
+    }
+
+    /// Discover GPUs from a sysfs root.
+    pub fn discover(&mut self, sysfs_root: &std::path::Path) {
+        for info in infertune_amdgpu::discover(sysfs_root) {
+            let pci_dir = sysfs_root.join(format!("bus/pci/devices/{}", info.pci_addr));
+            let (_, card_dir) = find_drm_card(&pci_dir);
+            let card_dir = match card_dir {
+                Some(d) => d,
+                None => continue,
+            };
+            let hwmon_dir = first_hwmon(&card_dir);
+            let name = info
+                .product_name
+                .clone()
+                .or_else(|| human_name(info.device_id).map(str::to_string))
+                .unwrap_or_else(|| format!("AMD GPU 0x{:04X}", info.device_id));
+            let vram_mb = [pci_dir.clone(), card_dir.clone()]
+                .iter()
+                .find_map(|base| read_i64(&base.join("mem_info_vram_total")))
+                .map(|b| (b / (1024 * 1024)) as i64);
+            let rec = GpuRecord {
+                pci_addr: info.pci_addr.clone(),
+                pci_dir,
+                card_dir,
+                hwmon_dir,
+                device_id: info.device_id,
+                subsystem_vendor: info.subsystem_vendor,
+                subsystem_device: info.subsystem_device,
+                name,
+                vram_mb,
+            };
+            let supports = derive_supports(&rec);
+            self.supports.insert(rec.pci_addr.clone(), supports);
+            self.gpus.insert(rec.pci_addr.clone(), rec);
+        }
+    }
+
+    fn gpu_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.gpus.keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+}
+
+fn first_hwmon(card_dir: &std::path::Path) -> Option<PathBuf> {
+    let hwmon = card_dir.join("hwmon");
+    let entries = std::fs::read_dir(&hwmon).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with("hwmon") {
+            return Some(entry.path());
+        }
+    }
+    None
+}
+
+/// Dispatch a JSON-RPC method. Returns either a `result` value or an
+/// `(code, message)` error. `params` is the (possibly empty) params object.
+pub fn dispatch(ctx: &DaemonCtx, method: &str, params: &Value) -> Result<Value, (i64, String)> {
+    match method {
+        "hello" => {
+            let client = params.get("client").and_then(Value::as_str);
+            let version = params.get("version").and_then(Value::as_str);
+            if client.is_none() || version.is_none() {
+                return Err((
+                    ERR_INVALID_PARAMS,
+                    "hello requires {client: str, version: str}".to_string(),
+                ));
+            }
+            let client_protocol = params
+                .get("protocol")
+                .and_then(Value::as_str)
+                .unwrap_or(PROTOCOL_VERSION);
+            if protocol_major(client_protocol) != protocol_major(PROTOCOL_VERSION) {
+                return Err((
+                    ERR_INCOMPATIBLE_PROTOCOL,
+                    format!(
+                        "client protocol {client_protocol} is incompatible with daemon protocol {PROTOCOL_VERSION}"
+                    ),
+                ));
+            }
+            Ok(hello_json(ctx))
+        }
+        "list_gpus" => {
+            let ids = ctx.gpu_ids();
+            let mut arr = Vec::new();
+            for id in &ids {
+                if let (Some(rec), Some(sup)) = (ctx.gpus.get(id), ctx.supports.get(id)) {
+                    arr.push(gpu_info_json(rec, sup));
+                }
+            }
+            Ok(Value::Array(arr))
+        }
+        "get_telemetry" => {
+            let gpu = require_gpu_param(params)?;
+            let rec = ctx
+                .gpus
+                .get(&gpu)
+                .cloned()
+                .ok_or((ERR_GPU_NOT_FOUND, format!("unknown gpu {gpu}")))?;
+            if !is_awake(&rec.pci_dir) {
+                return Err((ERR_GPU_ASLEEP, format!("gpu {gpu} is asleep")));
+            }
+            Ok(get_telemetry_json(&rec))
+        }
+        "get_state" => {
+            let gpu = require_gpu_param(params)?;
+            let rec = ctx
+                .gpus
+                .get(&gpu)
+                .cloned()
+                .ok_or((ERR_GPU_NOT_FOUND, format!("unknown gpu {gpu}")))?;
+            Ok(get_state_json(&rec))
+        }
+        "subscribe" => {
+            let gpu = require_gpu_param(params)?;
+            if !ctx.gpus.contains_key(&gpu) {
+                return Err((ERR_GPU_NOT_FOUND, format!("unknown gpu {gpu}")));
+            }
+            Ok(json!({ "subscribed": true }))
+        }
+        "unsubscribe" => {
+            let gpu = require_gpu_param(params)?;
+            if !ctx.gpus.contains_key(&gpu) {
+                return Err((ERR_GPU_NOT_FOUND, format!("unknown gpu {gpu}")));
+            }
+            Ok(json!({ "subscribed": false }))
+        }
+        "daemon_status" => Ok(daemon_status_json(ctx, &ctx.gpu_ids())),
+        m if MUTATION_METHODS.contains(&m) => Err((ERR_UNSUPPORTED, UNSUPPORTED_MSG.to_string())),
+        _ => Err((
+            ERR_METHOD_NOT_FOUND,
+            format!("method not found: {method}"),
+        )),
+    }
+}
+
+fn require_gpu_param(params: &Value) -> Result<String, (i64, String)> {
+    match params.get("gpu").and_then(Value::as_str) {
+        Some(g) if !g.is_empty() => Ok(g.to_string()),
+        _ => Err((
+            ERR_INVALID_PARAMS,
+            "'gpu' must be a non-empty string".to_string(),
+        )),
+    }
+}
+
+/// The major part of a "N.M" protocol string, or an error.
+pub fn protocol_major(v: &str) -> i64 {
+    v.split('.')
+        .next()
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0)
+}
+
+/// Build a JSON-RPC response line for a request id.
+pub fn response_line(id: &Value, result: Result<Value, (i64, String)>) -> Value {
+    match result {
+        Ok(r) => json!({ "jsonrpc": "2.0", "id": id, "result": r }),
+        Err((code, message)) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": code, "message": message }
+        }),
+    }
+}
+
+/// Build a telemetry notification (no id).
+pub fn telemetry_notification(rec: &GpuRecord) -> Value {
+    json!({ "jsonrpc": "2.0", "method": "telemetry", "params": get_telemetry_json(rec) })
+}
+
+/// Parse one request line into (id, method, params). A notification (no id)
+/// has id = Null.
+pub fn parse_request(line: &str) -> Result<(Value, String, Value), (i64, String)> {
+    let v: Value = serde_json::from_str(line)
+        .map_err(|e| (ERR_PARSE_ERROR, format!("invalid json: {e}")))?;
+    let method = v
+        .get("method")
+        .and_then(Value::as_str)
+        .ok_or((ERR_PARSE_ERROR, "missing method".to_string()))?
+        .to_string();
+    let id = v.get("id").cloned().unwrap_or(Value::Null);
+    let params = v.get("params").cloned().unwrap_or(Value::Object(
+        serde_json::Map::new(),
+    ));
+    Ok((id, method, params))
+}
+
+/// The max request line size (1 MiB), per the transport spec.
+pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx() -> DaemonCtx {
+        let mut c = DaemonCtx::new("/tmp/test.sock".to_string());
+        // Two fake GPUs so handlers can be exercised without /sys.
+        // Paths point at a non-existent base so is_awake() is false and
+        // runtime_status reads fail deterministically (no real /sys needed).
+        let base = "/nonexistent/infertuned-test";
+        let rec1 = GpuRecord {
+            pci_addr: "0000:c7:00.0".to_string(),
+            pci_dir: PathBuf::from(format!("{base}/0000:c7:00.0")),
+            card_dir: PathBuf::from(format!("{base}/0000:c7:00.0/drm/card1/device")),
+            hwmon_dir: Some(PathBuf::from(
+                format!("{base}/0000:c7:00.0/drm/card1/device/hwmon/hwmon3"),
+            )),
+            device_id: 0x7551,
+            subsystem_vendor: Some(0x1002),
+            subsystem_device: Some(0x0001),
+            name: "Radeon AI PRO R9700 (gfx1201)".to_string(),
+            vram_mb: Some(32624),
+        };
+        let rec2 = GpuRecord {
+            pci_addr: "0000:c9:00.0".to_string(),
+            pci_dir: PathBuf::from(format!("{base}/0000:c9:00.0")),
+            card_dir: PathBuf::from(format!("{base}/0000:c9:00.0/drm/card2/device")),
+            hwmon_dir: Some(PathBuf::from(
+                format!("{base}/0000:c9:00.0/drm/card2/device/hwmon/hwmon4"),
+            )),
+            device_id: 0x1586,
+            subsystem_vendor: None,
+            subsystem_device: None,
+            name: "AMD GPU 0x1586".to_string(),
+            vram_mb: Some(98304),
+        };
+        c.supports.insert(
+            rec1.pci_addr.clone(),
+            Supports {
+                power_cap: true,
+                voltage_offset: true,
+                clock_offset: false,
+                fan_control: true,
+                runtime_pm: false,
+            },
+        );
+        c.supports.insert(
+            rec2.pci_addr.clone(),
+            Supports {
+                power_cap: false,
+                voltage_offset: false,
+                clock_offset: false,
+                fan_control: false,
+                runtime_pm: false,
+            },
+        );
+        c.gpus.insert(rec1.pci_addr.clone(), rec1);
+        c.gpus.insert(rec2.pci_addr.clone(), rec2);
+        c
+    }
+
+    #[test]
+    fn parse_request_ok() {
+        let (id, method, params) =
+            parse_request(r#"{"jsonrpc":"2.0","id":1,"method":"get_telemetry","params":{"gpu":"0000:c7:00.0"}}"#)
+                .unwrap();
+        assert_eq!(id, json!(1));
+        assert_eq!(method, "get_telemetry");
+        assert_eq!(params["gpu"], "0000:c7:00.0");
+    }
+
+    #[test]
+    fn parse_request_notification_has_null_id() {
+        let (id, method, _) =
+            parse_request(r#"{"jsonrpc":"2.0","method":"subscribe","params":{"gpu":"x"}}"#)
+                .unwrap();
+        assert_eq!(id, Value::Null);
+        assert_eq!(method, "subscribe");
+    }
+
+    #[test]
+    fn parse_request_bad_json() {
+        let (code, _) = parse_request("not json").unwrap_err();
+        assert_eq!(code, ERR_PARSE_ERROR);
+    }
+
+    #[test]
+    fn od_parser_vddgfx_range() {
+        let text = "OD_VDDGFX_OFFSET:\n0 mV\nOD_RANGE:\nVDDGFX_OFFSET: -200 mV 200 mV\nSCLK_OFFSET: 0 Mhz 250 Mhz\n";
+        let od = parse_od_clk_voltage(text);
+        assert!(od.vddgfx_offset_range);
+        assert!(od.sclk_offset_range);
+        assert!(!od.sclk_offset_present);
+    }
+
+    #[test]
+    fn od_parser_sclk_offset_form() {
+        let text = "OD_SCLK:\n100 Mhz\nOD_RANGE:\nSCLK_OFFSET: 0 Mhz 250 Mhz\n";
+        let od = parse_od_clk_voltage(text);
+        assert!(od.sclk_offset_range);
+        assert!(od.sclk_offset_present);
+        assert!(!od.vddgfx_offset_range);
+    }
+
+    #[test]
+    fn od_parser_r9700_glued_real_content() {
+        // The real R9700 (0000:c7:00.0) pp_od_clk_voltage content. The number
+        // and unit are GLUED ("VDDGFX_OFFSET: -200mv 0mv", "SCLK_OFFSET:
+        // -500Mhz 1000Mhz") — the Python daemon matches both glued and
+        // separated forms via `\s*`, so voltage_offset must be true.
+        let text = "OD_SCLK_OFFSET:\n0Mhz\nOD_MCLK:\n0: 97Mhz\n1: 1259MHz\nOD_RANGE:\nSCLK_OFFSET:    -500Mhz       1000Mhz\nMCLK:      97Mhz       1500Mhz\nVDDGFX_OFFSET:    -200mv          0mv\nOD_VDDGFX_OFFSET:\n0mV\n";
+        let od = parse_od_clk_voltage(text);
+        assert!(od.vddgfx_offset_range, "R9700 glued VDDGFX_OFFSET range must parse");
+        assert!(od.sclk_offset_range);
+        assert!(!od.sclk_offset_present, "OD_SCLK_OFFSET header is not OD_SCLK; no single-line offset");
+    }
+
+    #[test]
+    fn od_parser_8060s_all_false() {
+        // The real 8060S (0000:c9:00.0) pp_od_clk_voltage content: OD_SCLK has
+        // two "N: freq" lines (legacy absolute-clock form, not an offset) and
+        // OD_RANGE has only "SCLK:" (not SCLK_OFFSET) with no VDDGFX range.
+        let text = "OD_SCLK:\n0:        600Mhz\n1:       2900Mhz\nOD_RANGE:\nSCLK:     600Mhz       2900Mhz\n";
+        let od = parse_od_clk_voltage(text);
+        assert!(!od.vddgfx_offset_range);
+        assert!(!od.sclk_offset_range);
+        assert!(!od.sclk_offset_present, "two-line OD_SCLK is the legacy absolute form, not an offset");
+    }
+
+    #[test]
+    fn derive_supports_r9700_glued() {
+        // End-to-end: a GpuRecord whose pp_od_clk_voltage holds the real R9700
+        // glued content must derive voltage_offset=true, clock_offset=false.
+        let dir = tempfile::tempdir().unwrap();
+        let pci = dir.path().join("0000:c7:00.0");
+        let card = pci.join("drm/card1/device");
+        std::fs::create_dir_all(&card).unwrap();
+        std::fs::write(
+            card.join("pp_od_clk_voltage"),
+            "OD_RANGE:\nVDDGFX_OFFSET:    -200mv          0mv\nSCLK_OFFSET:    -500Mhz       1000Mhz\n",
+        )
+        .unwrap();
+        let rec = GpuRecord {
+            pci_addr: "0000:c7:00.0".to_string(),
+            pci_dir: pci.clone(),
+            card_dir: card.clone(),
+            hwmon_dir: Some(card.join("hwmon/hwmon3")),
+            device_id: 0x7551,
+            subsystem_vendor: Some(0x1002),
+            subsystem_device: Some(0x0001),
+            name: "Radeon AI PRO R9700 (gfx1201)".to_string(),
+            vram_mb: Some(32624),
+        };
+        let s = derive_supports(&rec);
+        assert!(s.voltage_offset, "R9700 glued content -> voltage_offset=true");
+        assert!(!s.clock_offset, "no single-line OD_SCLK offset -> clock_offset=false");
+    }
+
+    #[test]
+    fn hello_shape() {
+        let c = ctx();
+        let r = dispatch(&c, "hello", &json!({"client":"t","version":"1.0"})).unwrap();
+        assert_eq!(r["name"], "infertuned");
+        assert_eq!(r["protocol"], "1.0");
+        assert_eq!(r["driver"], "amdgpu");
+        assert_eq!(r["platform"], "linux");
+        assert!(r["capabilities"].is_object());
+    }
+
+    #[test]
+    fn hello_missing_params() {
+        let c = ctx();
+        let (code, _) = dispatch(&c, "hello", &json!({})).unwrap_err();
+        assert_eq!(code, ERR_INVALID_PARAMS);
+    }
+
+    #[test]
+    fn hello_incompatible_protocol() {
+        let c = ctx();
+        let (code, _) = dispatch(
+            &c,
+            "hello",
+            &json!({"client":"t","version":"1.0","protocol":"2.0"}),
+        )
+        .unwrap_err();
+        assert_eq!(code, ERR_INCOMPATIBLE_PROTOCOL);
+    }
+
+    #[test]
+    fn list_gpus_shape() {
+        let c = ctx();
+        let r = dispatch(&c, "list_gpus", &json!({})).unwrap();
+        let arr = r.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        let ids: Vec<&str> = arr.iter().map(|g| g["id"].as_str().unwrap()).collect();
+        assert!(ids.contains(&"0000:c7:00.0"));
+        assert!(ids.contains(&"0000:c9:00.0"));
+        let r9700 = arr.iter().find(|g| g["id"] == "0000:c7:00.0").unwrap();
+        assert_eq!(r9700["vendor_id"], "0x1002");
+        assert_eq!(r9700["driver"], "amdgpu");
+        assert_eq!(r9700["vram_mb"], 32624);
+        assert_eq!(r9700["supports"]["power_cap"], true);
+        assert_eq!(r9700["supports"]["voltage_offset"], true);
+        assert_eq!(r9700["supports"]["clock_offset"], false);
+        assert_eq!(r9700["supports"]["fan_control"], true);
+        assert_eq!(r9700["supports"]["runtime_pm"], false);
+        assert_eq!(r9700["subsystem"], "1002:0001");
+        assert_eq!(r9700["bus"], "0000:c7:00.0");
+    }
+
+    #[test]
+    fn mutation_methods_unsupported() {
+        let c = ctx();
+        for m in MUTATION_METHODS {
+            let (code, msg) = dispatch(&c, m, &json!({})).unwrap_err();
+            assert_eq!(code, ERR_UNSUPPORTED);
+            assert_eq!(msg, UNSUPPORTED_MSG);
+        }
+    }
+
+    #[test]
+    fn unknown_method_not_found() {
+        let c = ctx();
+        let (code, _) = dispatch(&c, "nope", &json!({})).unwrap_err();
+        assert_eq!(code, ERR_METHOD_NOT_FOUND);
+    }
+
+    #[test]
+    fn get_state_shape() {
+        let c = ctx();
+        let r = dispatch(&c, "get_state", &json!({"gpu":"0000:c7:00.0"}))
+            .unwrap();
+        assert_eq!(r["gpu"], "0000:c7:00.0");
+        assert_eq!(r["voltage_offset_mv"], Value::Null);
+        assert_eq!(r["clock_offset_mhz"], Value::Null);
+        assert_eq!(r["fan"]["mode"], "auto");
+        assert_eq!(r["fan"]["pwm_pct"], Value::Null);
+        assert_eq!(r["fan"]["curve"], Value::Null);
+        assert_eq!(r["profile"], Value::Null);
+        assert_eq!(r["stock"], true);
+        assert_eq!(r["verified_at"], Value::Null);
+        assert!(r["ts"].as_f64().unwrap() > 0.0);
+        // power/control is "on" on this box, so status must be "unknown".
+        assert_eq!(r["runtime_pm"]["status"], "unknown");
+        assert_eq!(r["runtime_pm"]["control"], Value::Null);
+    }
+
+    #[test]
+    fn get_state_unknown_gpu() {
+        let c = ctx();
+        let (code, _) = dispatch(&c, "get_state", &json!({"gpu":"0000:zz:00.0"}))
+            .unwrap_err();
+        assert_eq!(code, ERR_GPU_NOT_FOUND);
+    }
+
+    #[test]
+    fn subscribe_unsubscribe() {
+        let c = ctx();
+        let r = dispatch(&c, "subscribe", &json!({"gpu":"0000:c7:00.0"}))
+            .unwrap();
+        assert_eq!(r["subscribed"], true);
+        let r = dispatch(&c, "unsubscribe", &json!({"gpu":"0000:c7:00.0"}))
+            .unwrap();
+        assert_eq!(r["subscribed"], false);
+        let (code, _) = dispatch(&c, "subscribe", &json!({"gpu":"0000:zz:00.0"}))
+            .unwrap_err();
+        assert_eq!(code, ERR_GPU_NOT_FOUND);
+    }
+
+    #[test]
+    fn daemon_status_shape() {
+        let c = ctx();
+        let r = dispatch(&c, "daemon_status", &json!({})).unwrap();
+        assert!(r["uptime_s"].as_f64().unwrap() >= 0.0);
+        assert!(r["connections"].as_u64().unwrap() >= 0);
+        assert_eq!(r["driver"], "amdgpu");
+        assert_eq!(r["watchdog"]["armed"], false);
+        assert_eq!(r["watchdog"]["last_event"], Value::Null);
+        assert!(r["applied"].is_object());
+        assert!(r["runtime_evidence"].is_object());
+        let gpus: Vec<&str> = r["gpus"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g.as_str().unwrap())
+            .collect();
+        assert_eq!(gpus.len(), 2);
+    }
+
+    #[test]
+    fn response_line_shapes() {
+        let ok = response_line(&json!(1), Ok(json!({"a":1})));
+        assert_eq!(ok["result"]["a"], 1);
+        assert_eq!(ok["id"], 1);
+        let err = response_line(&json!(2), Err((ERR_UNSUPPORTED, UNSUPPORTED_MSG.to_string())));
+        assert_eq!(err["error"]["code"], ERR_UNSUPPORTED);
+    }
+
+    #[test]
+    fn get_telemetry_asleep_when_not_active() {
+        // Use a fake GPU whose pci_dir runtime_status is not "active" (the
+        // fake /sys path does not exist, so is_awake is false).
+        let c = ctx();
+        let (code, _) = dispatch(&c, "get_telemetry", &json!({"gpu":"0000:c7:00.0"}))
+            .unwrap_err();
+        assert_eq!(code, ERR_GPU_ASLEEP);
+    }
+
+    #[test]
+    fn get_telemetry_shape_when_awake() {
+        // Point the fake GPU at a temp dir whose runtime_status reads "active".
+        let tmp = tempfile::tempdir().unwrap();
+        let pci_dir = tmp.path().join("0000:c7:00.0");
+        std::fs::create_dir_all(pci_dir.join("power")).unwrap();
+        std::fs::write(pci_dir.join("power/runtime_status"), "active\n").unwrap();
+        let mut c = ctx();
+        let rec = c.gpus.get_mut("0000:c7:00.0").unwrap();
+        rec.pci_dir = pci_dir.clone();
+        rec.card_dir = pci_dir.join("drm/card1/device");
+        rec.hwmon_dir = Some(pci_dir.join("drm/card1/device/hwmon/hwmon3"));
+        let r = dispatch(&c, "get_telemetry", &json!({"gpu":"0000:c7:00.0"}))
+            .unwrap();
+        assert_eq!(r["awake"], true);
+        assert_eq!(r["gpu"], "0000:c7:00.0");
+        assert!(r["temp_c"].is_object());
+        assert!(r["clock_mhz"].is_object());
+        // No sensor files exist in the temp dir, so all are null.
+        assert_eq!(r["power_w"], Value::Null);
+        assert_eq!(r["temp_c"]["junction"], Value::Null);
+    }
+}
