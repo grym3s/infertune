@@ -1,0 +1,12 @@
+[package]
+name = "infertune-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "infertune-cli"
+path = "src/main.rs"
+
+[dependencies]
+infertune-core = { path = "../infertune-core" }
+infertune-amdgpu = { path = "../infertune-amdgpu" }
