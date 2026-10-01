@@ -283,7 +283,10 @@ set to a command (a transitional shell-out; see below).
 once the junction temperature climbs into the high-30s °C — today that
 threshold is a `r9700-tunerd` config value (`set-fan-engage`; verify the
 box's current setting there, it is not necessarily this repo's own
-`shared.safety.FAN_ENGAGE_C` default of 35 °C). Against `infertuned`:
+`shared.safety.FAN_ENGAGE_C` default of 35 °C — the Strix-AI box runs
+`FAN_ENGAGE_C=38` as of 2026-10-01, so the GUI's static 35 °C label and the
+live policy are different numbers and must not be conflated). Against
+`infertuned`:
 
 - `get_limits`, `get_state`, and `get_telemetry` all answer for the fan
   (`fan_pwm_pct` range, `fan.mode`/`pwm_pct`/`curve`, and `fan_rpm`/
