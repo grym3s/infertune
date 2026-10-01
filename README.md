@@ -204,6 +204,87 @@ python run.py [--mock] [--no-daemon] [--socket PATH] [--gpu ID] [--keep-daemon]
 | `--gpu ID` | Initial GPU selection in the GUI. |
 | `--keep-daemon` | Don't terminate a daemon `run.py` spawned when the GUI exits. |
 
+If a `--socket` endpoint is already answering `hello` (e.g. you started
+`infertuned` yourself, see below), `run.py` connects the GUI to it and
+spawns nothing. If nothing answers yet and you did not pass `--mock`,
+`run.py` now prefers a built Rust `infertuned` binary over the legacy
+Python `tunerd` (see "Live GUI session against the Rust daemon
+(`infertuned`)" below) — Python `tunerd` is only used as a fallback when
+no `infertuned` binary can be found.
+
+## Live GUI session against the Rust daemon (`infertuned`)
+
+The ship path itself (Rust `infertuned` as the hardware writer, protocol
+v1.0) was decided and landed separately — see `AGENTS.md` and
+`docs/RUST-ARCHITECTURE.md`. This section is GUI/launcher follow-on wiring
+on top of that: it does not re-decide or re-implement the ship path, and
+it does not touch fan-engage policy, which stays owned by `r9700-tunerd`
+unchanged. It serves `hello`,
+`list_gpus`, `get_telemetry`, `get_state`, `get_limits`, `subscribe`,
+`unsubscribe` and `daemon_status` for real from sysfs/hwmon. Every other
+mutation (voltage offset, clock offset, fan mode/curve, profiles, ...)
+still answers the canonical `1003 Unsupported` — `infertuned` does not fake
+a write it cannot perform. The one exception is `set_power_cap`, which is
+available **only** when the daemon's environment has `INFERUNTD_CAP_WRITER`
+set to a command (a transitional shell-out; see below).
+
+1. Build the daemon:
+
+   ```sh
+   cd rust && cargo build --release
+   ```
+
+2. **exFAT repo caveat**: if this repository lives on an exFAT filesystem
+   (no POSIX exec bit), stage the transitional cap-writer script to a real
+   POSIX filesystem and mark it executable there, even though it is already
+   tracked `+x` in git:
+
+   ```sh
+   cp rust/packaging/r9700-cap-writer.sh /tmp/cap-writer.sh && chmod +x /tmp/cap-writer.sh
+   ```
+
+   `infertuned` runs the writer via `sh -c "$INFERUNTD_CAP_WRITER"`, so an
+   exec bit that didn't survive the exFAT copy shows up as "write command
+   exited 126" (not-executable), not a silent no-op.
+
+3. Start `infertuned` against a real R9700, pointed at a socket path you
+   control (not the privileged default, which is root-owned):
+
+   ```sh
+   # Read-only (get_limits/get_state/get_telemetry real; every mutation but
+   # set_power_cap stays 1003; set_power_cap also stays 1003 with no writer):
+   ./rust/target/release/infertuned --socket /tmp/rt-live.sock
+
+   # With the transitional power-cap write path enabled (shells out to the
+   # sudoers-granted r9700-tunerd CLI; see docs/SAFETY.md "Ship-path
+   # decision" before using this on a box where r9700-tunerd.service is the
+   # live hardware owner):
+   INFERUNTD_CAP_WRITER=/tmp/cap-writer.sh ./rust/target/release/infertuned --socket /tmp/rt-live.sock
+   ```
+
+4. Launch the GUI against that socket. Neither of these spawns Python
+   `daemon.tunerd`:
+
+   ```sh
+   # Directly:
+   python -m client.app --socket /tmp/rt-live.sock
+
+   # Or via run.py, explicitly not spawning any daemon:
+   python run.py --no-daemon --socket /tmp/rt-live.sock
+   ```
+
+   The OC/fan tuning page's sliders now populate from real `get_limits`
+   ranges (power cap min/max/default in W, voltage offset min/max in mV,
+   clock offset min/max in MHz when the card exposes an OD offset) instead
+   of staying disabled on a `1003` error.
+
+**Boundary (do not cross):** until the plan-8 handover is accepted,
+`r9700-tunerd.service` remains the *only* live hardware owner on the
+R9700 — never run a `CAP_WRITER`-enabled `infertuned` beside an active
+`r9700-tunerd` write path outside the supervised handover procedure
+(`docs/HANDOFF-2026-09-30-evening.md` "Procedure for the live test"). This
+is not a claim that the plan-8 handover itself is done.
+
 ## CLI reference
 
 `radeontune-cli` (installed as a console script, or `python -m client.cli`)
