@@ -1,12 +1,14 @@
 //! infertuned: a read-only Rust daemon speaking the existing protocol v1.0.
 //!
-//! Serves `hello`, `list_gpus`, `get_telemetry`, `get_state`, `subscribe`,
-//! `unsubscribe` and `daemon_status` over a Unix socket using newline-delimited
-//! JSON-RPC. Every mutation method answers the canonical `1003 Unsupported`
-//! error; an unknown method answers `-32601`.
+//! Serves `hello`, `list_gpus`, `get_telemetry`, `get_state`, `get_limits`,
+//! `subscribe`, `unsubscribe` and `daemon_status` over a Unix socket using
+//! newline-delimited JSON-RPC. Every mutation method except `set_power_cap`
+//! (gated behind `INFERUNTD_CAP_WRITER`; see `set_power_cap`) answers the
+//! canonical `1003 Unsupported` error; an unknown method answers `-32601`.
 //!
-//! Read-only: never writes `/sys`, never opens `/dev/dri/*`. Reuses
-//! `infertune-amdgpu` for discovery and the sysfs read helpers.
+//! Read-only otherwise: never writes `/sys` directly, never opens
+//! `/dev/dri/*`. Reuses `infertune-amdgpu` for discovery and the sysfs read
+//! helpers.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -55,7 +57,6 @@ pub const MUTATION_METHODS: &[&str] = &[
     "set_auto_switch",
     "shutdown",
     "mock_load",
-    "get_limits",
 ];
 
 /// One discovered GPU as the daemon sees it (raw sysfs, pre-mapping).
@@ -110,6 +111,13 @@ pub struct OdInfo {
     pub sclk_offset_range: bool,
     /// A single `<n>Mhz` line under `OD_SCLK` (the RDNA3/4 offset form).
     pub sclk_offset_present: bool,
+    /// The actual `(min, max)` mV pair from the `VDDGFX_OFFSET` range line,
+    /// when present — used by `get_limits` to report a real range instead
+    /// of just the presence flag above.
+    pub vddgfx_offset_range_mv: Option<(f64, f64)>,
+    /// The actual `(min, max)` MHz pair from the `SCLK_OFFSET` range line,
+    /// when present — used by `get_limits`.
+    pub sclk_offset_range_mhz: Option<(f64, f64)>,
 }
 
 fn read_trim(path: &std::path::Path) -> Option<String> {
@@ -154,16 +162,16 @@ pub fn parse_od_clk_voltage(text: &str) -> OdInfo {
                 // "NAME: a Mhz b Mhz"
                 if let Some((name, a, b)) = od_range_line(line, "Mhz") {
                     if name.eq_ignore_ascii_case("SCLK_OFFSET") {
-                        let _ = (a, b);
                         info.sclk_offset_range = true;
+                        info.sclk_offset_range_mhz = Some((a as f64, b as f64));
                         continue;
                     }
                 }
                 // "NAME: a mV b mV"
                 if let Some((name, a, b)) = od_range_line(line, "mV") {
                     if name.eq_ignore_ascii_case("VDDGFX_OFFSET") {
-                        let _ = (a, b);
                         info.vddgfx_offset_range = true;
+                        info.vddgfx_offset_range_mv = Some((a as f64, b as f64));
                     }
                 }
             }
@@ -287,6 +295,121 @@ pub fn is_awake(pci_dir: &std::path::Path) -> bool {
 /// InferTune hard power ceiling (watts). Safety invariant: driver ranges are
 /// never permission to exceed this; `power_cap_tx` intersects them.
 pub const HARD_MAX_W: u64 = 400;
+
+/// `Limits.source` values (shared/protocol.py `LIMITS_SOURCE_*`): the ranges
+/// were just read from awake hardware, or they are genuinely unknown because
+/// the card is asleep and this read-only core keeps no on-disk cache
+/// (docs/SAFETY.md S2: a sleeping card is never woken just to answer
+/// `get_limits`, and an unknown range is a null, never a guessed zero).
+pub const LIMITS_SOURCE_LIVE: &str = "live";
+pub const LIMITS_SOURCE_UNKNOWN: &str = "unknown";
+
+/// Read `power1_cap_min`/`power1_cap_max`/`power1_cap_default` (microwatts)
+/// from a hwmon dir, converting to watts. `None` if either bound is
+/// missing or unreadable; the default is independently optional.
+fn power_cap_range_w(hwmon: &std::path::Path) -> Option<(f64, f64, Option<f64>)> {
+    let lo = read_i64(&hwmon.join("power1_cap_min"))?;
+    let hi = read_i64(&hwmon.join("power1_cap_max"))?;
+    let dflt = read_i64(&hwmon.join("power1_cap_default")).map(|d| d as f64 / 1_000_000.0);
+    Some((lo as f64 / 1_000_000.0, hi as f64 / 1_000_000.0, dflt))
+}
+
+/// Build a `range` JSON object (shared/protocol.py `Range`); `default` is
+/// omitted entirely when `None`, matching `Range.to_dict()`.
+fn range_json(min: Option<f64>, max: Option<f64>, default: Option<f64>) -> Value {
+    let mut m = serde_json::Map::new();
+    m.insert("min".to_string(), min.map(Value::from).unwrap_or(Value::Null));
+    m.insert("max".to_string(), max.map(Value::from).unwrap_or(Value::Null));
+    if let Some(d) = default {
+        m.insert("default".to_string(), Value::from(d));
+    }
+    Value::Object(m)
+}
+
+/// Build the `get_limits` result for one GPU (shared/protocol.py `Limits`).
+///
+/// Read-only and PM-safe: while the GPU is asleep, S2 forbids reading
+/// hwmon/`pp_od_clk_voltage` at all (that read can itself be what wakes the
+/// card on some driver versions), so every range is an honest `unknown`
+/// with a reason rather than a value read while suspended or a fabricated
+/// zero. This read-only core carries no on-disk Limits cache (unlike the
+/// Python driver's per-identity cache), so "asleep" always answers
+/// `source: "unknown"`; it never guesses a stale cached range.
+pub fn get_limits_json(rec: &GpuRecord, supports: &Supports) -> Value {
+    let mut unknown_reasons = serde_json::Map::new();
+    let (power_cap_w, voltage_offset_mv, clock_offset_mhz, source);
+
+    if is_awake(&rec.pci_dir) {
+        source = LIMITS_SOURCE_LIVE;
+
+        power_cap_w = match rec.hwmon_dir.as_ref().and_then(|h| power_cap_range_w(h)) {
+            Some((lo, hi, dflt)) => range_json(Some(lo), Some(hi), dflt),
+            None => {
+                unknown_reasons.insert(
+                    "power_cap_w".to_string(),
+                    json!("power1_cap_min/power1_cap_max are missing or unreadable; the power cap range is unknown"),
+                );
+                range_json(None, None, None)
+            }
+        };
+
+        let od_info = read_trim(&rec.card_dir.join("pp_od_clk_voltage")).map(|t| parse_od_clk_voltage(&t));
+
+        voltage_offset_mv = match od_info.as_ref().and_then(|o| o.vddgfx_offset_range_mv) {
+            Some((lo, hi)) => range_json(Some(lo), Some(hi), None),
+            None => {
+                unknown_reasons.insert(
+                    "voltage_offset_mv".to_string(),
+                    json!("pp_od_clk_voltage has no VDDGFX_OFFSET range; the voltage offset range is unknown"),
+                );
+                range_json(None, None, None)
+            }
+        };
+
+        clock_offset_mhz = if supports.clock_offset {
+            match od_info.as_ref().and_then(|o| o.sclk_offset_range_mhz) {
+                Some((lo, hi)) => range_json(Some(lo), Some(hi), None),
+                None => {
+                    unknown_reasons.insert(
+                        "clock_offset_mhz".to_string(),
+                        json!("pp_od_clk_voltage has no SCLK_OFFSET range; the clock offset range is unknown"),
+                    );
+                    range_json(None, None, None)
+                }
+            }
+        } else {
+            Value::Null
+        };
+    } else {
+        source = LIMITS_SOURCE_UNKNOWN;
+        let asleep_reason = "gpu is asleep (runtime-suspended); the range cannot be read without waking it";
+        power_cap_w = range_json(None, None, None);
+        unknown_reasons.insert("power_cap_w".to_string(), json!(asleep_reason));
+        voltage_offset_mv = range_json(None, None, None);
+        unknown_reasons.insert("voltage_offset_mv".to_string(), json!(asleep_reason));
+        clock_offset_mhz = if supports.clock_offset {
+            unknown_reasons.insert("clock_offset_mhz".to_string(), json!(asleep_reason));
+            range_json(None, None, None)
+        } else {
+            Value::Null
+        };
+    }
+
+    let mut out = serde_json::Map::new();
+    out.insert("gpu".to_string(), json!(rec.pci_addr));
+    out.insert("power_cap_w".to_string(), power_cap_w);
+    out.insert("voltage_offset_mv".to_string(), voltage_offset_mv);
+    out.insert("clock_offset_mhz".to_string(), clock_offset_mhz);
+    out.insert("fan_pwm_pct".to_string(), range_json(Some(0.0), Some(100.0), None));
+    out.insert("temp_c".to_string(), json!({ "max_safe": 90.0, "emergency": 95.0 }));
+    if source != LIMITS_SOURCE_LIVE {
+        out.insert("source".to_string(), json!(source));
+    }
+    if !unknown_reasons.is_empty() {
+        out.insert("unknown_reasons".to_string(), Value::Object(unknown_reasons));
+    }
+    Value::Object(out)
+}
 
 /// ISO-8601 local timestamp (e.g. `2026-09-30T15:30:00+0800`) via libc FFI,
 /// so `verified_at` is timezone-aware without pulling in chrono.
@@ -645,6 +768,16 @@ pub fn dispatch(ctx: &DaemonCtx, method: &str, params: &Value) -> Result<Value, 
             Ok(json!({ "subscribed": false }))
         }
         "daemon_status" => Ok(daemon_status_json(ctx, &ctx.gpu_ids())),
+        "get_limits" => {
+            let gpu = require_gpu_param(params)?;
+            let rec = ctx
+                .gpus
+                .get(&gpu)
+                .cloned()
+                .ok_or((ERR_GPU_NOT_FOUND, format!("unknown gpu {gpu}")))?;
+            let supports = ctx.supports.get(&gpu).cloned().unwrap_or_default();
+            Ok(get_limits_json(&rec, &supports))
+        }
         "set_power_cap" => set_power_cap(ctx, params),
         m if MUTATION_METHODS.contains(&m) => Err((ERR_UNSUPPORTED, UNSUPPORTED_MSG.to_string())),
         _ => Err((
@@ -1165,6 +1298,122 @@ mod tests {
     fn get_state_unknown_gpu() {
         let c = ctx();
         let (code, _) = dispatch(&c, "get_state", &json!({"gpu":"0000:zz:00.0"}))
+            .unwrap_err();
+        assert_eq!(code, ERR_GPU_NOT_FOUND);
+    }
+
+    #[test]
+    fn get_limits_is_not_a_mutation_method() {
+        // The whole point of this feature: get_limits must answer for real,
+        // never the canonical 1003 every other write-side method gets.
+        assert!(!MUTATION_METHODS.contains(&"get_limits"));
+    }
+
+    #[test]
+    fn get_limits_asleep_is_unknown_with_nulls_not_zeros() {
+        // The fake ctx()'s GPUs point at a nonexistent /sys base, so
+        // is_awake() is false here, matching an asleep (or never-probed)
+        // card: S2 forbids reading hwmon/pp_od_clk_voltage in that state,
+        // so every range must be null with a reason, never a fabricated 0.
+        let c = ctx();
+        let r = dispatch(&c, "get_limits", &json!({"gpu":"0000:c7:00.0"})).unwrap();
+        assert_eq!(r["gpu"], "0000:c7:00.0");
+        assert_eq!(r["source"], "unknown");
+        assert_eq!(r["power_cap_w"]["min"], Value::Null);
+        assert_eq!(r["power_cap_w"]["max"], Value::Null);
+        assert_eq!(r["voltage_offset_mv"]["min"], Value::Null);
+        assert_eq!(r["voltage_offset_mv"]["max"], Value::Null);
+        // 0000:c7:00.0's fake Supports has clock_offset=false, so the field
+        // itself is absent (null), not merely an unknown range.
+        assert_eq!(r["clock_offset_mhz"], Value::Null);
+        assert_eq!(r["fan_pwm_pct"]["min"], 0.0);
+        assert_eq!(r["fan_pwm_pct"]["max"], 100.0);
+        assert_eq!(r["temp_c"]["max_safe"], 90.0);
+        assert_eq!(r["temp_c"]["emergency"], 95.0);
+        let reasons = r["unknown_reasons"].as_object().unwrap();
+        assert!(reasons.contains_key("power_cap_w"));
+        assert!(reasons.contains_key("voltage_offset_mv"));
+        assert!(!reasons.contains_key("clock_offset_mhz"), "unsupported field has no reason, same as Python");
+    }
+
+    #[test]
+    fn get_limits_awake_reads_real_ranges() {
+        // Point the fake R9700 GPU at a temp dir that is "active" and has
+        // real power1_cap_min/max/default + pp_od_clk_voltage content, and
+        // assert get_limits reads the actual ranges (watts, mV, MHz).
+        let tmp = tempfile::tempdir().unwrap();
+        let pci_dir = tmp.path().join("0000:c7:00.0");
+        let card_dir = pci_dir.join("drm/card1/device");
+        let hwmon_dir = card_dir.join("hwmon/hwmon3");
+        std::fs::create_dir_all(pci_dir.join("power")).unwrap();
+        std::fs::create_dir_all(&hwmon_dir).unwrap();
+        std::fs::write(pci_dir.join("power/runtime_status"), "active\n").unwrap();
+        std::fs::write(hwmon_dir.join("power1_cap_min"), "210000000").unwrap();
+        std::fs::write(hwmon_dir.join("power1_cap_max"), "330000000").unwrap();
+        std::fs::write(hwmon_dir.join("power1_cap_default"), "300000000").unwrap();
+        std::fs::write(
+            card_dir.join("pp_od_clk_voltage"),
+            "OD_RANGE:\nVDDGFX_OFFSET:    -200mv          0mv\nSCLK_OFFSET:    -500Mhz       1000Mhz\n",
+        )
+        .unwrap();
+
+        let mut c = ctx();
+        let rec = c.gpus.get_mut("0000:c7:00.0").unwrap();
+        rec.pci_dir = pci_dir;
+        rec.card_dir = card_dir;
+        rec.hwmon_dir = Some(hwmon_dir);
+        // The fixture's OD content has a real SCLK_OFFSET range, so flip
+        // this GPU's fake Supports to clock_offset=true to exercise that
+        // branch too (0000:c9:00.0 already covers "field absent").
+        c.supports.get_mut("0000:c7:00.0").unwrap().clock_offset = true;
+
+        let r = dispatch(&c, "get_limits", &json!({"gpu":"0000:c7:00.0"})).unwrap();
+        assert_eq!(r["gpu"], "0000:c7:00.0");
+        // "live" is the default and is never serialized, matching
+        // shared/protocol.py Limits.to_dict().
+        assert_eq!(r.get("source"), None);
+        assert_eq!(r["power_cap_w"]["min"], 210.0);
+        assert_eq!(r["power_cap_w"]["max"], 330.0);
+        assert_eq!(r["power_cap_w"]["default"], 300.0);
+        assert_eq!(r["voltage_offset_mv"]["min"], -200.0);
+        assert_eq!(r["voltage_offset_mv"]["max"], 0.0);
+        assert_eq!(r["clock_offset_mhz"]["min"], -500.0);
+        assert_eq!(r["clock_offset_mhz"]["max"], 1000.0);
+        assert_eq!(r["fan_pwm_pct"]["min"], 0.0);
+        assert_eq!(r["fan_pwm_pct"]["max"], 100.0);
+        assert!(r.get("unknown_reasons").is_none(), "every field was read; nothing to explain");
+    }
+
+    #[test]
+    fn get_limits_awake_missing_power_cap_files_is_unknown() {
+        // Awake, but no power1_cap_min/max in hwmon (e.g. the iGPU): the
+        // power cap range is unknown with a reason, never a guessed 0-0.
+        let tmp = tempfile::tempdir().unwrap();
+        let pci_dir = tmp.path().join("0000:c9:00.0");
+        std::fs::create_dir_all(pci_dir.join("power")).unwrap();
+        std::fs::write(pci_dir.join("power/runtime_status"), "active\n").unwrap();
+
+        let mut c = ctx();
+        let rec = c.gpus.get_mut("0000:c9:00.0").unwrap();
+        rec.pci_dir = pci_dir.clone();
+        rec.card_dir = pci_dir.join("drm/card2/device");
+        rec.hwmon_dir = None;
+
+        let r = dispatch(&c, "get_limits", &json!({"gpu":"0000:c9:00.0"})).unwrap();
+        assert_eq!(r.get("source"), None, "awake is the live default, not serialized");
+        assert_eq!(r["power_cap_w"]["min"], Value::Null);
+        assert_eq!(r["power_cap_w"]["max"], Value::Null);
+        assert_eq!(r["voltage_offset_mv"]["min"], Value::Null);
+        assert_eq!(r["clock_offset_mhz"], Value::Null, "0000:c9:00.0's fake Supports has clock_offset=false");
+        let reasons = r["unknown_reasons"].as_object().unwrap();
+        assert!(reasons.contains_key("power_cap_w"));
+        assert!(reasons.contains_key("voltage_offset_mv"));
+    }
+
+    #[test]
+    fn get_limits_unknown_gpu() {
+        let c = ctx();
+        let (code, _) = dispatch(&c, "get_limits", &json!({"gpu":"0000:zz:00.0"}))
             .unwrap_err();
         assert_eq!(code, ERR_GPU_NOT_FOUND);
     }
