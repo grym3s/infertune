@@ -173,6 +173,32 @@ def _tunerd_argv(*, mock: bool, socket: str | None) -> list[str]:
     return argv
 
 
+def _infertuned_binary() -> str | None:
+    """Locate a built Rust `infertuned` binary (AGENTS.md: the ship hardware
+    writer; the Python `tunerd` above is legacy reference only).
+
+    Checked in order: `RADEONTUNE_INFERTUNED_BIN` env override, the
+    repo-relative release build (`rust/target/release/infertuned`), then
+    `$PATH`. Returns None if nothing executable is found, so the caller
+    falls back to the legacy Python path below unchanged — this is purely
+    a preference for the ship daemon when it happens to be present, never
+    a hard requirement.
+    """
+    candidates = []
+    override = os.environ.get("RADEONTUNE_INFERTUNED_BIN")
+    if override:
+        candidates.append(override)
+    repo_root = os.path.dirname(os.path.abspath(__file__))
+    candidates.append(os.path.join(repo_root, "rust", "target", "release", "infertuned"))
+    found_on_path = shutil.which("infertuned")
+    if found_on_path:
+        candidates.append(found_on_path)
+    for candidate in candidates:
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
 def _privileged_argv(privesc: list[str], *, socket: str | None) -> list[str]:
     """Build the elevated tunerd command line.
 
@@ -187,6 +213,21 @@ def _privileged_argv(privesc: list[str], *, socket: str | None) -> list[str]:
 
 def _spawn_linux(*, mock: bool, socket: str | None) -> tuple[subprocess.Popen | None, bool, str]:
     """Returns (process_or_None, mock_fallback, message)."""
+    if not mock and socket:
+        # Prefer the Rust ship daemon when it is present and the caller
+        # gave an explicit --socket to run it against (AGENTS.md: infertuned
+        # is the ship hardware writer; Python tunerd above is legacy
+        # reference only). infertuned is read-only unless the operator has
+        # exported INFERUNTD_CAP_WRITER themselves -- run.py never sets it,
+        # so this never silently grants a write path. Falls through to the
+        # existing Python tunerd flow below if no binary is found.
+        infertuned = _infertuned_binary()
+        if infertuned is not None:
+            try:
+                proc = subprocess.Popen([infertuned, "--socket", socket])
+                return proc, False, f"starting Rust infertuned ({infertuned})..."
+            except OSError as exc:
+                print(f"run.py: failed to launch infertuned at {infertuned}: {exc}", file=sys.stderr)
     if not mock:
         pkexec = shutil.which("pkexec")
         sudo = shutil.which("sudo")
