@@ -1091,6 +1091,24 @@ mod tests {
     }
 
     #[test]
+    fn fan_methods_stay_unsupported_even_with_cap_writer_active() {
+        // Owner correction 2026-10-01: INFERUNTD_CAP_WRITER is a transitional
+        // power-cap-only path. Fan engage/curve policy stays on r9700-tunerd
+        // until plan-8, so infertuned must never grow a second fan writer --
+        // not even once a power-cap writer is configured.
+        let t = tempfile::tempdir().unwrap();
+        let (dir, writer, _marker) = fake_hwmon(&t, 300_000_000, 210_000_000, 330_000_000, false);
+        with_writer(&writer, &dir, || {
+            let c = ctx();
+            for m in ["set_fan_mode", "set_fan_curve"] {
+                let (code, msg) = dispatch(&c, m, &json!({"gpu":"0000:c7:00.0"})).unwrap_err();
+                assert_eq!(code, ERR_UNSUPPORTED, "{m} must stay 1003 even with a power-cap writer configured");
+                assert_eq!(msg, UNSUPPORTED_MSG);
+            }
+        });
+    }
+
+    #[test]
     fn set_power_cap_igpu_stays_1003() {
         let t = tempfile::tempdir().unwrap();
         let (dir, writer, _marker) = fake_hwmon(&t, 300_000_000, 210_000_000, 330_000_000, false);
