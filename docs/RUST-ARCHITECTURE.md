@@ -1,8 +1,8 @@
 # InferTune Rust target architecture
 
-**Status:** Proposed target architecture  
+**Status:** Accepted ship architecture (owner decision 2026-10-01)  
 **Scope:** InferTune / Radeon GPU tuning engine  
-**Current implementation:** Python daemon + PySide6 client described in [ARCHITECTURE.md](ARCHITECTURE.md)  
+**Ship daemon:** Rust `infertuned` + `infertune-cli` (this workspace, `rust/`) speaking protocol v1.0; the PySide6 client connects to it. The Python daemon in `daemon/tunerd` is **deprecated for hardware writes** — legacy reference only; no new features, never a handover writer.  
 **Goal:** Move the hardware-control, safety, telemetry and optimization core to Rust without weakening the existing privilege separation or safety contract.
 
 ## Decision

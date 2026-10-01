@@ -93,6 +93,11 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         --handover-legacy)
+            # Ship-path decision 2026-10-01: the Python tunerd is deprecated
+            # as a hardware writer; handover against a live box requires an
+            # explicit opt-in. See docs/SAFETY.md (Ship-path decision).
+            [[ "${LEGACY_PYTHON_TUNERD:-}" == "1" ]] || {
+                echo "--handover-legacy requires LEGACY_PYTHON_TUNERD=1 (the Python tunerd is deprecated for hardware writes; the ship daemon is Rust infertuned)" >&2; exit 1; }
             HANDOVER_LEGACY=1
             shift
             ;;

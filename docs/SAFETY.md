@@ -426,3 +426,15 @@ The locations the script touches (`SYSTEMCTL`, `SYSTEMD_UNIT_DIR`,
 `tests/test_install_handover.py` drives the whole transaction against a fake
 systemd and a synthetic sysfs tree: no test or default command ever writes
 the host's real `power/control`.
+
+### Ship-path decision (owner, 2026-10-01)
+The handover target is the **Rust daemon `infertuned`** (`rust/`, protocol
+v1.0). The Python `tunerd` is deprecated for hardware writes: it must not be
+used as the handover replacement, receives no new features, and remains in
+the tree only as legacy reference. `--handover-legacy` therefore names the
+retired *r9700-tunerd* service, not the Python daemon — and until the plan-8
+handover is accepted, `r9700-tunerd.service` is the ONLY live writer; never
+run `infertuned` writer-on beside it. The transitional cap-writer shell-out
+(`rust/packaging/r9700-cap-writer.sh` → r9700-tunerd CLI) is a stopgap:
+tracked for replacement by infertuned's own sanctioned writer path
+(DRM-free, same validation/snapshot/rollback bounds).

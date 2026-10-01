@@ -257,6 +257,7 @@ def _make_tree(
     env = {
         "PATH": f"{bin_dir}:/usr/bin:/bin",
         "HOME": str(tmp_path / "home"),
+        "LEGACY_PYTHON_TUNERD": "1",  # explicit opt-in required by install-linux.sh (ship-path decision 2026-10-01)
         "SYSTEMCTL": str(bin_dir / "systemctl"),
         "SYSTEMD_UNIT_DIR": str(unit_dir),
         "RUN_SYSTEMD_DIR": str(runtime_dir),

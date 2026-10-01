@@ -16,7 +16,13 @@ the release handover; a shared product identity does not imply shared code.
 
 ## Boundaries
 
-- Only `tunerd` writes GPU hardware.
+- The ship hardware writer is the Rust daemon `infertuned` (`rust/`,
+  protocol v1.0) — owner decision 2026-10-01. The Python `tunerd` is
+  deprecated for hardware writes: legacy reference only, no new features,
+  never a handover writer.
+- Until the plan-8 handover is accepted, `r9700-tunerd.service` remains the
+  ONLY live hardware owner on the R9700; never run `infertuned` writer-on
+  beside it.
 - Missing telemetry is unavailable, never zero.
 - Mock, fake-sysfs, offscreen, installed-runtime, and physical-hardware proof
   are separate evidence classes.
