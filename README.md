@@ -278,6 +278,31 @@ set to a command (a transitional shell-out; see below).
    clock offset min/max in MHz when the card exposes an OD offset) instead
    of staying disabled on a `1003` error.
 
+**Fan engage policy stays on `r9700-tunerd`.** The R9700 fan is firmware-owned
+(true 0 RPM) below an engage threshold and only joins the configured curve
+once the junction temperature climbs into the high-30s °C — today that
+threshold is a `r9700-tunerd` config value (`set-fan-engage`; verify the
+box's current setting there, it is not necessarily this repo's own
+`shared.safety.FAN_ENGAGE_C` default of 35 °C). Against `infertuned`:
+
+- `get_limits`, `get_state`, and `get_telemetry` all answer for the fan
+  (`fan_pwm_pct` range, `fan.mode`/`pwm_pct`/`curve`, and `fan_rpm`/
+  `fan_pwm_pct` respectively) — none of them block the Fan page or leave it
+  stuck "loading" against `infertuned`. `get_state.fan` and the telemetry
+  `fan_control` field are not yet wired to live hwmon/OD state (they answer
+  fixed/absent values), so the page's live mode/curve read-back is less
+  rich than against the Python daemon, but it is never an error and never a
+  fabricated non-zero number. The static "below N °C the firmware owns the
+  fan" note on the Fan page is a client-side label, not a value read from
+  either daemon — it reflects this repo's own default, not whatever
+  `r9700-tunerd` is actually configured with on the box.
+- `set_fan_mode` and `set_fan_curve` stay `1003 Unsupported` on
+  `infertuned` unconditionally, including with `INFERUNTD_CAP_WRITER` set
+  — that env var is a power-cap-only path (see step 3). `infertuned` never
+  grows a second fan writer; a fan engage/curve change must go through
+  `r9700-tunerd`'s own CLI until the plan-8 handover gives `infertuned` a
+  sanctioned fan write path of its own.
+
 **Boundary (do not cross):** until the plan-8 handover is accepted,
 `r9700-tunerd.service` remains the *only* live hardware owner on the
 R9700 — never run a `CAP_WRITER`-enabled `infertuned` beside an active
