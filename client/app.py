@@ -149,10 +149,38 @@ def _privileged_launch_argv(mock: bool) -> list[str] | None:
     return None
 
 
-def launch_tunerd(*, mock: bool) -> tuple[bool, str]:
-    """Attempt to spawn tunerd. Tries pkexec/`sudo -n` for a privileged
-    (real-hardware) daemon first; if neither is available, falls back to
-    an unprivileged `--mock` launch and says so.
+def _infertuned_binary() -> str | None:
+    """Locate a built Rust `infertuned` binary — the ship hardware writer
+    (AGENTS.md); mirrors run.py's lookup: `RADEONTUNE_INFERTUNED_BIN`
+    override, repo-relative release build, then `$PATH`. Returns None when
+    nothing executable exists (frozen bundles included), in which case the
+    caller keeps the legacy behavior below.
+    """
+    candidates = []
+    override = os.environ.get("RADEONTUNE_INFERTUNED_BIN")
+    if override:
+        candidates.append(override)
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    candidates.append(os.path.join(repo_root, "rust", "target", "release", "infertuned"))
+    found_on_path = shutil.which("infertuned")
+    if found_on_path:
+        candidates.append(found_on_path)
+    for candidate in candidates:
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def launch_tunerd(*, mock: bool, socket: str | None = None) -> tuple[bool, str]:
+    """Attempt to spawn a daemon.
+
+    For a real-hardware (non-mock) launch, when a built Rust `infertuned`
+    binary is present, spawn *that* unprivileged against `socket` (default
+    the production endpoint) instead of pkexec'ing the legacy Python
+    `daemon.tunerd` — infertuned is the ship writer and stays read-only
+    unless the operator exported INFERUNTD_CAP_WRITER themselves; this
+    never sets it. Only when no infertuned binary is found does the old
+    pkexec/`sudo -n` → `--mock` fallback chain below run unchanged.
 
     Returns (spawned, message) — `spawned` is True if a subprocess was
     started (not a guarantee it stayed up; the GUI banner reconnect logic
@@ -163,6 +191,14 @@ def launch_tunerd(*, mock: bool) -> tuple[bool, str]:
     except FileNotFoundError as exc:
         return False, f"could not launch tunerd: {exc}"
     if not mock:
+        infertuned = _infertuned_binary()
+        if infertuned is not None:
+            argv = [infertuned, "--socket", socket or resolve_endpoint(mock=False)]
+            try:
+                subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                return True, f"launching Rust infertuned ({infertuned})..."
+            except OSError as exc:
+                log.warning("failed to launch infertuned via %s: %s", infertuned, exc)
         argv = _privileged_launch_argv(mock=False)
         if argv is not None:
             try:

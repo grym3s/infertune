@@ -102,6 +102,20 @@ def main():
               "fan", "profile", "runtime_pm", "stock", "ts"}
     check("get_state shape", stneed.issubset(st.keys()) and st.get("fan", {}).get("mode") in ("auto", "manual", "curve"), str(st)[:140])
 
+    lim = r.call("get_limits", {"gpu": "0000:c7:00.0"})
+    check("get_limits is not 1003 Unsupported", "error" not in lim, str(lim)[:160])
+    limres = lim.get("result", {})
+    limneed = {"gpu", "power_cap_w", "voltage_offset_mv", "clock_offset_mhz", "fan_pwm_pct", "temp_c"}
+    check("get_limits shape", limneed.issubset(limres.keys()), str(limres)[:200])
+    pcw = limres.get("power_cap_w", {})
+    check(
+        "R9700 power_cap_w range is real (awake card), not null",
+        isinstance(pcw.get("min"), (int, float)) and isinstance(pcw.get("max"), (int, float)),
+        str(pcw),
+    )
+    lim_err = r.call("get_limits", {"gpu": "nope"})
+    check("get_limits bad gpu -> 1001", lim_err.get("error", {}).get("code") == 1001, str(lim_err)[:120])
+
     sub = r.call("subscribe", {"gpu": "0000:c7:00.0", "hz": 1.0})
     check("subscribe ok", "result" in sub, str(sub)[:100])
     frames = r.notify_frames(4.5)

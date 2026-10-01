@@ -204,6 +204,115 @@ python run.py [--mock] [--no-daemon] [--socket PATH] [--gpu ID] [--keep-daemon]
 | `--gpu ID` | Initial GPU selection in the GUI. |
 | `--keep-daemon` | Don't terminate a daemon `run.py` spawned when the GUI exits. |
 
+If a `--socket` endpoint is already answering `hello` (e.g. you started
+`infertuned` yourself, see below), `run.py` connects the GUI to it and
+spawns nothing. If nothing answers yet and you did not pass `--mock`,
+`run.py` now prefers a built Rust `infertuned` binary over the legacy
+Python `tunerd` (see "Live GUI session against the Rust daemon
+(`infertuned`)" below) — Python `tunerd` is only used as a fallback when
+no `infertuned` binary can be found.
+
+## Live GUI session against the Rust daemon (`infertuned`)
+
+The ship path itself (Rust `infertuned` as the hardware writer, protocol
+v1.0) was decided and landed separately — see `AGENTS.md` and
+`docs/RUST-ARCHITECTURE.md`. This section is GUI/launcher follow-on wiring
+on top of that: it does not re-decide or re-implement the ship path, and
+it does not touch fan-engage policy, which stays owned by `r9700-tunerd`
+unchanged. It serves `hello`,
+`list_gpus`, `get_telemetry`, `get_state`, `get_limits`, `subscribe`,
+`unsubscribe` and `daemon_status` for real from sysfs/hwmon. Every other
+mutation (voltage offset, clock offset, fan mode/curve, profiles, ...)
+still answers the canonical `1003 Unsupported` — `infertuned` does not fake
+a write it cannot perform. The one exception is `set_power_cap`, which is
+available **only** when the daemon's environment has `INFERUNTD_CAP_WRITER`
+set to a command (a transitional shell-out; see below).
+
+1. Build the daemon:
+
+   ```sh
+   cd rust && cargo build --release
+   ```
+
+2. **exFAT repo caveat**: if this repository lives on an exFAT filesystem
+   (no POSIX exec bit), stage the transitional cap-writer script to a real
+   POSIX filesystem and mark it executable there, even though it is already
+   tracked `+x` in git:
+
+   ```sh
+   cp rust/packaging/r9700-cap-writer.sh /tmp/cap-writer.sh && chmod +x /tmp/cap-writer.sh
+   ```
+
+   `infertuned` runs the writer via `sh -c "$INFERUNTD_CAP_WRITER"`, so an
+   exec bit that didn't survive the exFAT copy shows up as "write command
+   exited 126" (not-executable), not a silent no-op.
+
+3. Start `infertuned` against a real R9700, pointed at a socket path you
+   control (not the privileged default, which is root-owned):
+
+   ```sh
+   # Read-only (get_limits/get_state/get_telemetry real; every mutation but
+   # set_power_cap stays 1003; set_power_cap also stays 1003 with no writer):
+   ./rust/target/release/infertuned --socket /tmp/rt-live.sock
+
+   # With the transitional power-cap write path enabled (shells out to the
+   # sudoers-granted r9700-tunerd CLI; see docs/SAFETY.md "Ship-path
+   # decision" before using this on a box where r9700-tunerd.service is the
+   # live hardware owner):
+   INFERUNTD_CAP_WRITER=/tmp/cap-writer.sh ./rust/target/release/infertuned --socket /tmp/rt-live.sock
+   ```
+
+4. Launch the GUI against that socket. Neither of these spawns Python
+   `daemon.tunerd`:
+
+   ```sh
+   # Directly:
+   python -m client.app --socket /tmp/rt-live.sock
+
+   # Or via run.py, explicitly not spawning any daemon:
+   python run.py --no-daemon --socket /tmp/rt-live.sock
+   ```
+
+   The OC/fan tuning page's sliders now populate from real `get_limits`
+   ranges (power cap min/max/default in W, voltage offset min/max in mV,
+   clock offset min/max in MHz when the card exposes an OD offset) instead
+   of staying disabled on a `1003` error.
+
+**Fan engage policy stays on `r9700-tunerd`.** The R9700 fan is firmware-owned
+(true 0 RPM) below an engage threshold and only joins the configured curve
+once the junction temperature climbs into the high-30s °C — today that
+threshold is a `r9700-tunerd` config value (`set-fan-engage`; verify the
+box's current setting there, it is not necessarily this repo's own
+`shared.safety.FAN_ENGAGE_C` default of 35 °C — the Strix-AI box runs
+`FAN_ENGAGE_C=38` as of 2026-10-01, so the GUI's static 35 °C label and the
+live policy are different numbers and must not be conflated). Against
+`infertuned`:
+
+- `get_limits`, `get_state`, and `get_telemetry` all answer for the fan
+  (`fan_pwm_pct` range, `fan.mode`/`pwm_pct`/`curve`, and `fan_rpm`/
+  `fan_pwm_pct` respectively) — none of them block the Fan page or leave it
+  stuck "loading" against `infertuned`. `get_state.fan` and the telemetry
+  `fan_control` field are not yet wired to live hwmon/OD state (they answer
+  fixed/absent values), so the page's live mode/curve read-back is less
+  rich than against the Python daemon, but it is never an error and never a
+  fabricated non-zero number. The static "below N °C the firmware owns the
+  fan" note on the Fan page is a client-side label, not a value read from
+  either daemon — it reflects this repo's own default, not whatever
+  `r9700-tunerd` is actually configured with on the box.
+- `set_fan_mode` and `set_fan_curve` stay `1003 Unsupported` on
+  `infertuned` unconditionally, including with `INFERUNTD_CAP_WRITER` set
+  — that env var is a power-cap-only path (see step 3). `infertuned` never
+  grows a second fan writer; a fan engage/curve change must go through
+  `r9700-tunerd`'s own CLI until the plan-8 handover gives `infertuned` a
+  sanctioned fan write path of its own.
+
+**Boundary (do not cross):** until the plan-8 handover is accepted,
+`r9700-tunerd.service` remains the *only* live hardware owner on the
+R9700 — never run a `CAP_WRITER`-enabled `infertuned` beside an active
+`r9700-tunerd` write path outside the supervised handover procedure
+(`docs/HANDOFF-2026-09-30-evening.md` "Procedure for the live test"). This
+is not a claim that the plan-8 handover itself is done.
+
 ## CLI reference
 
 `radeontune-cli` (installed as a console script, or `python -m client.cli`)
