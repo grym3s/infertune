@@ -1,0 +1,57 @@
+namespace infertune_amdgpu
+
+// Shared helper functions for infertune_amdgpu (flat namespace, no duplicates).
+
+// Read trimmed text from path, returning None on any IO/parse error.
+pub fn read_trimmed(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?.trim())
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+// Parse u64 from string, returning None on failure.
+pub fn parse_u64(s: str) -> Option<u64> {
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let val: u64 = 0
+    for i in 0..trimmed.len() {
+        let c = trimmed.byte(i)
+        if c < b"0"[0] || c > b"9"[0] {
+            return .None
+        }
+        val = val * 10 + (c - b"0"[0]).to_u64()
+    }
+    .Some(val)
+}
+
+// Parse i64 from string, returning None on failure.
+pub fn parse_i64(s: str) -> Option<i64> {
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_i64(trimmed)?)
+    } catch {
+        std.Overflow { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+// Parse f64 from string, returning None on failure.
+pub fn parse_f64(s: str) -> Option<f64> {
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_f64(trimmed)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}

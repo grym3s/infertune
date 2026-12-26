@@ -1,0 +1,255 @@
+// Hard safety limits and validation for RadeonTune / tunerd.
+// Exact port of shared/safety.py constants and validators.
+namespace infertune_core
+
+pub const VOLTAGE_OFFSET_HARD_MIN_MV: i64 = -300
+pub const VOLTAGE_OFFSET_HARD_MAX_MV: i64 = 0
+pub const FAN_PWM_MIN_PCT: i64 = 0
+pub const FAN_PWM_MAX_PCT: i64 = 100
+pub const FAN_FLOOR_JUNCTION_TEMP_C: f64 = 60.0
+pub const FAN_FLOOR_PWM_PCT: i64 = 20
+pub const FAN_CURVE_MIN_POINTS: u64 = 2
+pub const FAN_CURVE_TEMP_MIN_C: f64 = 0.0
+pub const FAN_CURVE_TEMP_MAX_C: f64 = 110.0
+pub const FAN_CURVE_HIGH_TEMP_C: f64 = 90.0
+pub const FAN_CURVE_HIGH_TEMP_MIN_PWM_PCT: i64 = 80
+pub const FAN_CURVE_TABLE_PWM_MIN_PCT: i64 = 30
+pub const THERMAL_EMERGENCY_JUNCTION_C: f64 = 95.0
+pub const THERMAL_EMERGENCY_EDGE_FALLBACK_C: f64 = 90.0
+pub const THERMAL_WARNING_C: f64 = 90.0
+pub const THERMAL_CAUTION_C: f64 = 80.0
+pub const THERMAL_RECOVERY_HOLD_S: u64 = 30
+pub const FAN_ENGAGE_C: f64 = 35.0
+pub const FAN_HYSTERESIS_C: f64 = 3.0
+pub const FAN_ENGAGE_C_MAX: f64 = 95.0
+pub const EVICT_GUARD_MARGIN_DEFAULT: f64 = 0.90
+pub const EVICT_GUARD_RELEASE_FRACTION: f64 = 0.80
+pub const EVICT_GUARD_MARGIN_MAX: f64 = 1.0
+
+pub const PM_HOLD_ADOPT: str = "adopt"
+pub const PM_HOLD_LEAVE: str = "leave"
+pub const PM_HOLD_NONE: str = "none"
+
+pub enum ValidationError {
+    OutOfRange { field: str, value: str, min: str, max: str },
+}
+
+@derive(std.Eq)
+pub enum FanEngageAction {
+    Commit,
+    Release,
+    Hold,
+}
+
+@derive(std.Eq)
+pub struct FanEngageDecision {
+    pub action: FanEngageAction,
+    pub engaged: bool,
+    pub reason: str,
+}
+
+@derive(std.Eq)
+pub struct EvictGuardDecision {
+    pub hold: bool,
+    pub engaged: bool,
+    pub released: bool,
+    pub vram_used_bytes: Option<u64>,
+    pub gtt_total_bytes: Option<u64>,
+    pub threshold_bytes: Option<u64>,
+    pub reason: str,
+}
+
+@derive(std.Eq)
+pub struct PmHoldStartupDecision {
+    pub action: str,
+    pub ours: bool,
+    pub control: Option<str>,
+    pub reason: str,
+}
+
+pub fn validate_power_cap_w(value: f64, driver_min: Option<f64>, driver_max: Option<f64>) -> Result<f64, ValidationError> {
+    if driver_min.is_none() || driver_max.is_none() {
+        return .Err(.OutOfRange { field: "power_cap_w", value: std.text.show(value), min: std.text.show(driver_min), max: std.text.show(driver_max) })
+    }
+    let lo = driver_min.unwrap_or(0.0)
+    let hi = driver_max.unwrap_or(0.0)
+    if value < lo || value > hi {
+        return .Err(.OutOfRange { field: "power_cap_w", value: std.text.show(value), min: std.text.show(lo), max: std.text.show(hi) })
+    }
+    .Ok(value)
+}
+
+pub fn validate_voltage_offset_mv(value: i64, driver_min: Option<f64>, driver_max: Option<f64>) -> Result<i64, ValidationError> {
+    let lo = VOLTAGE_OFFSET_HARD_MIN_MV
+    let hi = VOLTAGE_OFFSET_HARD_MAX_MV
+    if driver_min is .Some(dmin) {
+        if dmin > lo.to_f64() { lo = dmin.to_i64() }
+    }
+    if driver_max is .Some(dmax) {
+        if dmax < hi.to_f64() { hi = dmax.to_i64() }
+    }
+    if value < lo || value > hi {
+        return .Err(.OutOfRange { field: "voltage_offset_mv", value: std.text.show(value), min: std.text.show(lo), max: std.text.show(hi) })
+    }
+    .Ok(value)
+}
+
+pub fn validate_clock_offset_mhz(value: i64, driver_min: Option<f64>, driver_max: Option<f64>) -> Result<i64, ValidationError> {
+    if driver_min.is_none() || driver_max.is_none() {
+        return .Err(.OutOfRange { field: "clock_offset_mhz", value: std.text.show(value), min: std.text.show(driver_min), max: std.text.show(driver_max) })
+    }
+    let lo = driver_min.unwrap_or(0.0)
+    let hi = driver_max.unwrap_or(0.0)
+    if value.to_f64() < lo || value.to_f64() > hi {
+        return .Err(.OutOfRange { field: "clock_offset_mhz", value: std.text.show(value), min: std.text.show(lo), max: std.text.show(hi) })
+    }
+    .Ok(value)
+}
+
+pub fn validate_fan_pwm_pct(value: i64, junction_temp_c: Option<f64>) -> Result<i64, ValidationError> {
+    let lo = FAN_PWM_MIN_PCT
+    if junction_temp_c is .Some(t) {
+        if t > FAN_FLOOR_JUNCTION_TEMP_C && FAN_FLOOR_PWM_PCT > lo {
+            lo = FAN_FLOOR_PWM_PCT
+        }
+    }
+    let hi = FAN_PWM_MAX_PCT
+    if value < lo || value > hi {
+        return .Err(.OutOfRange { field: "fan_pwm_pct", value: std.text.show(value), min: std.text.show(lo), max: std.text.show(hi) })
+    }
+    .Ok(value)
+}
+
+pub fn validate_fan_curve(points: Vec<Vec<f64>>) -> Result<Vec<Vec<f64>>, ValidationError> {
+    if points.len() < FAN_CURVE_MIN_POINTS {
+        return .Err(.OutOfRange { field: "fan_curve.points", value: std.text.show(points.len()), min: ">= 2 points", max: "" })
+    }
+    let validated = Vec.new<Vec<f64>>()
+    let prev_temp: Option<f64> = .None
+    let prev_pwm: Option<f64> = .None
+    for i in 0..points.len() {
+        let point = points[i]
+        if point.len() != 2 {
+            return .Err(.OutOfRange { field: "fan_curve.points[${std.text.show(i)}]", value: "", min: "[temp_c, pwm_pct]", max: "" })
+        }
+        let temp = point[0]
+        let pwm = point[1]
+        if temp < FAN_CURVE_TEMP_MIN_C || temp > FAN_CURVE_TEMP_MAX_C {
+            return .Err(.OutOfRange { field: "fan_curve.points[${std.text.show(i)}].temp_c", value: std.text.show(temp), min: std.text.show(FAN_CURVE_TEMP_MIN_C), max: std.text.show(FAN_CURVE_TEMP_MAX_C) })
+        }
+        if pwm.to_i64() < FAN_PWM_MIN_PCT || pwm.to_i64() > FAN_PWM_MAX_PCT {
+            return .Err(.OutOfRange { field: "fan_curve.points[${std.text.show(i)}].pwm_pct", value: std.text.show(pwm), min: std.text.show(FAN_PWM_MIN_PCT), max: std.text.show(FAN_PWM_MAX_PCT) })
+        }
+        if prev_temp is .Some(pt) {
+            if temp <= pt {
+                return .Err(.OutOfRange { field: "fan_curve.points[${std.text.show(i)}].temp_c", value: std.text.show(temp), min: "> ${std.text.show(pt)}", max: std.text.show(FAN_CURVE_TEMP_MAX_C) })
+            }
+        }
+        if prev_pwm is .Some(pp) {
+            if pwm < pp {
+                return .Err(.OutOfRange { field: "fan_curve.points[${std.text.show(i)}].pwm_pct", value: std.text.show(pwm), min: std.text.show(pp), max: std.text.show(FAN_PWM_MAX_PCT) })
+            }
+        }
+        prev_temp = .Some(temp)
+        prev_pwm = .Some(pwm)
+        validated.push(point.clone())
+    }
+    for i in 0..validated.len() {
+        let point = validated[i]
+        let temp = point[0]
+        let pwm = point[1]
+        if temp >= FAN_CURVE_HIGH_TEMP_C && pwm.to_i64() < FAN_CURVE_HIGH_TEMP_MIN_PWM_PCT {
+            return .Err(.OutOfRange { field: "fan_curve.points[>=90C].pwm_pct", value: std.text.show(pwm), min: std.text.show(FAN_CURVE_HIGH_TEMP_MIN_PWM_PCT), max: std.text.show(FAN_PWM_MAX_PCT) })
+        }
+    }
+    .Ok(validated)
+}
+
+pub fn evaluate_fan_engage(
+    junction_c: Option<f64>,
+    curve_configured: bool,
+    currently_engaged: bool,
+    engage_c: f64,
+    hysteresis_c: f64,
+) -> FanEngageDecision {
+    let hyster = if hysteresis_c < 0.0 { 0.0 } else { hysteresis_c }
+    let engage = engage_c
+
+    if !curve_configured {
+        return FanEngageDecision { action: .Hold, engaged: false, reason: "no fan curve is configured; the firmware keeps the fan" }
+    }
+    if junction_c.is_none() {
+        return FanEngageDecision { action: .Hold, engaged: currently_engaged, reason: "junction temperature unavailable; holding the current fan control state" }
+    }
+    if engage <= 0.0 {
+        if currently_engaged {
+            return FanEngageDecision { action: .Hold, engaged: true, reason: "engage threshold is 0 C (gate disabled) and the curve is already committed" }
+        }
+        return FanEngageDecision { action: .Commit, engaged: true, reason: "engage threshold is 0 C (gate disabled): committing the curve unconditionally" }
+    }
+    let t = junction_c.unwrap_or(0.0)
+    if currently_engaged && t <= engage - hyster {
+        return FanEngageDecision { action: .Release, engaged: false, reason: "released to firmware: junction at or below release threshold" }
+    }
+    if t >= engage {
+        if currently_engaged {
+            return FanEngageDecision { action: .Hold, engaged: true, reason: "holding the committed curve: junction at or above engage threshold" }
+        }
+        return FanEngageDecision { action: .Commit, engaged: true, reason: "engaging above threshold: committing the configured curve" }
+    }
+    if currently_engaged {
+        return FanEngageDecision { action: .Hold, engaged: true, reason: "holding the committed curve: junction inside hysteresis band" }
+    }
+    FanEngageDecision { action: .Hold, engaged: false, reason: "below engage threshold: firmware keeps the fan" }
+}
+
+pub fn evaluate_evict_guard(
+    vram_used_bytes: Option<u64>,
+    gtt_total_bytes: Option<u64>,
+    currently_held: bool,
+    margin: f64,
+    enabled: bool,
+) -> EvictGuardDecision {
+    if !enabled {
+        return EvictGuardDecision { hold: false, engaged: false, released: false, vram_used_bytes, gtt_total_bytes, threshold_bytes: .None, reason: "eviction guard disabled by configuration" }
+    }
+    if margin <= 0.0 || margin > EVICT_GUARD_MARGIN_MAX {
+        return EvictGuardDecision { hold: currently_held, engaged: false, released: false, vram_used_bytes, gtt_total_bytes, threshold_bytes: .None, reason: "invalid margin" }
+    }
+    if vram_used_bytes.is_none() || gtt_total_bytes.is_none() || gtt_total_bytes.unwrap_or(0) == 0 {
+        let reason = if currently_held { "cannot evaluate; keeping existing hold" } else { "cannot evaluate; not holding" }
+        return EvictGuardDecision { hold: currently_held, engaged: false, released: false, vram_used_bytes, gtt_total_bytes, threshold_bytes: .None, reason }
+    }
+    let gtt = gtt_total_bytes.unwrap_or(0)
+    let used = vram_used_bytes.unwrap_or(0)
+    let engage_threshold = (gtt.to_f64() * margin).to_u64()
+    let release_threshold = (gtt.to_f64() * margin * EVICT_GUARD_RELEASE_FRACTION).to_u64()
+
+    if currently_held {
+        if used <= release_threshold {
+            return EvictGuardDecision { hold: false, engaged: false, released: true, vram_used_bytes, gtt_total_bytes, threshold_bytes: .Some(engage_threshold), reason: "released hold: VRAM at or below release threshold" }
+        }
+        return EvictGuardDecision { hold: true, engaged: false, released: false, vram_used_bytes, gtt_total_bytes, threshold_bytes: .Some(engage_threshold), reason: "holding: VRAM still above release threshold" }
+    }
+    if used >= engage_threshold {
+        return EvictGuardDecision { hold: true, engaged: true, released: false, vram_used_bytes, gtt_total_bytes, threshold_bytes: .Some(engage_threshold), reason: "engaged hold: VRAM at or above engage threshold" }
+    }
+    EvictGuardDecision { hold: false, engaged: false, released: false, vram_used_bytes, gtt_total_bytes, threshold_bytes: .Some(engage_threshold), reason: "not holding: VRAM below engage threshold" }
+}
+
+pub fn evaluate_pm_hold_startup(move control: Option<str>, ours_recorded: bool) -> PmHoldStartupDecision {
+    let value = if control is .Some(c) { c.trim().lower() } else { "" }
+    if value.is_empty() {
+        return PmHoldStartupDecision { action: PM_HOLD_NONE, ours: false, control: .None, reason: "power/control unreadable at startup" }
+    }
+    if value == "on" {
+        if ours_recorded {
+            return PmHoldStartupDecision { action: PM_HOLD_ADOPT, ours: true, control: .Some("on"), reason: "adopting runtime-PM hold from previous life" }
+        }
+        return PmHoldStartupDecision { action: PM_HOLD_LEAVE, ours: false, control: .Some("on"), reason: "power/control reads on but state file records no hold of ours" }
+    }
+    if ours_recorded {
+        return PmHoldStartupDecision { action: PM_HOLD_NONE, ours: false, control: .None, reason: "state file records hold but power/control reads differently" }
+    }
+    PmHoldStartupDecision { action: PM_HOLD_NONE, ours: false, control: .None, reason: "card on own runtime PM at startup" }
+}

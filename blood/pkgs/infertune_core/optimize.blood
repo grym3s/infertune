@@ -1,0 +1,89 @@
+// Power-cap optimizer: sweep caps, measure a workload metric, pick the best
+// value per the energy-efficiency objective (score/watt) with a perf floor.
+// Exact port of rust/crates/infertune-core/src/optimize.rs.
+namespace infertune_core
+
+pub trait Bench {
+    /// Runs a representative workload at the settled cap and returns a
+    /// performance score (higher = better).
+    pub fn measure(mut bench: Bench) -> Result<f64, str>
+    /// Let clocks/power settle after a cap change before measuring.
+    pub fn settle_secs(bench: Bench) -> u64
+}
+
+@derive(std.Eq)
+pub struct SweepPoint {
+    pub watts: u64,
+    pub score: f64,
+    pub err: Option<str>,
+}
+
+@derive(std.Eq)
+pub struct SweepPlan {
+    pub points: Vec<SweepPoint>,
+    pub best_watts: Option<u64>,
+}
+
+// Monotone-decreasing candidate caps from `max_w` down to `min_w` in `step_w`.
+pub fn sweep_schedule(max_w: u64, min_w: u64, step_w: u64) -> Vec<u64> {
+    let v = Vec.new<u64>()
+    if max_w < min_w {
+        return v
+    }
+    let w = max_w
+    while w >= min_w {
+        v.push(w)
+        if w - min_w < step_w {
+            break
+        }
+        w -= step_w
+    }
+    if v.len() == 0 || v[v.len() - 1] != min_w {
+        if min_w < max_w {
+            v.push(min_w)
+        }
+    }
+    v
+}
+
+// Run the sweep: for each candidate, commit the cap transactionally, settle,
+// measure. Failed commits/measures are recorded and skipped, never fatal.
+pub fn run_sweep<T: HwCap, B: Bench>(cap: T, mut bench: B, max_w: u64, min_w: u64,
+                 step_w: u64, max_safe_w: u64, floor_ratio: f64) -> SweepPlan {
+    let points = Vec.new<SweepPoint>()
+    for w in sweep_schedule(max_w, min_w, step_w) {
+        match power_cap_tx(cap, w, max_safe_w) {
+            .Ok(_) => {}
+            .Err(e) => {
+                points.push(SweepPoint { watts: w, score: 0.0, err: .Some(std.text.show(e)) })
+                continue
+            }
+        }
+        match bench.measure() {
+            .Ok(s) => points.push(SweepPoint { watts: w, score: s, err: .None }),
+            .Err(e) => points.push(SweepPoint { watts: w, score: 0.0, err: .Some(e) }),
+        }
+    }
+    // restore the highest candidate (safest default end state = max tested)
+    let _ = power_cap_tx(cap, max_w, max_safe_w)
+
+    let best_score = 0.0
+    for i in 0..points.len() {
+        let p = points[i]
+        if p.err.is_none() && p.score > best_score {
+            best_score = p.score
+        }
+    }
+    let floor = best_score * floor_ratio
+    let best_w: Option<u64> = .None
+    for i in 0..points.len() {
+        let p = points[i]
+        if p.err.is_none() && p.score >= floor && p.score > 0.0 {
+            let eff = p.score / p.watts.to_f64()
+            if best_w.is_none() || eff > best_score / (best_w ?? 0).to_f64() {
+                best_w = .Some(p.watts)
+            }
+        }
+    }
+    SweepPlan { points, best_watts: best_w }
+}

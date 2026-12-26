@@ -1,0 +1,144 @@
+namespace infertune_tui
+
+test "parse_args accepts valid flags" {
+    let a = Vec.new<str>()
+    a.push("--sysfs-root")
+    a.push("/tmp/fake")
+    assert parse_args(a) == .Valid { sysfs_root: "/tmp/fake", socket_path: .None, once: false }
+
+    let b = Vec.new<str>()
+    b.push("--socket")
+    b.push("/tmp/rpc.sock")
+    b.push("--once")
+    assert parse_args(b) == .Valid { sysfs_root: "/sys", socket_path: .Some("/tmp/rpc.sock"), once: true }
+
+    let c = Vec.new<str>()
+    c.push("--bogus")
+    assert parse_args(c) == .None
+}
+
+test "build_frame_text renders GPU header and telemetry fields" {
+    let gpus = Vec.new<infertune_core.GpuInfo>()
+    gpus.push(infertune_core.GpuInfo {
+        pci_addr: "0000:c7:00.0",
+        vendor_id: 0x1002u16,
+        device_id: 0x7551u16,
+        subsystem_vendor: .None,
+        subsystem_device: .None,
+        card_name: "card0",
+        product_name: .Some("AMD Radeon AI PRO R9700"),
+        is_igpu: false,
+    })
+
+    let state = TuiState {
+        selected_gpu: 0,
+        gpu_count: 1,
+        gpus: gpus,
+        telemetry: .Some(infertune_core.Telemetry {
+            card_name: "card0",
+            runtime_suspended: false,
+            temps: Vec.new<infertune_core.TempReading>(),
+            gfx_clock_mhz: .Some(2400),
+            mclk_mhz: .Some(1200),
+            power_w: .Some(150.5),
+            vram_used: .Some(8192u64 * 1_048_576u64),
+            vram_total: .Some(32768u64 * 1_048_576u64),
+            fan_rpm: .Some(1200),
+        }),
+        caps: .Some(infertune_core.GpuCapabilities {
+            card_name: "card0",
+            od_clk_voltage: true,
+            power_cap: true,
+            power_cap_range: .None,
+            fan_speed_curve: true,
+            fan_auto: true,
+            fan_input: true,
+            gpu_metrics: true,
+            gpu_metrics_version: .Some(1),
+            dpm_states: true,
+        }),
+        runtime_pm: .Some("auto"),
+        error_msg: .None,
+    }
+
+    let frame = build_frame_text(state)
+    assert frame.contains("AMD Radeon AI PRO R9700")
+    assert frame.contains("DRM: card0")
+    assert frame.contains("c7:00.0")
+    assert frame.contains("2400MHz")
+    assert frame.contains("150.5W")
+    assert frame.contains("8192MiB/32768MiB")
+    assert frame.contains("1200rpm")
+    assert frame.contains("caps: power,od,fan")
+}
+
+test "build_frame_text handles suspended GPU" {
+    let gpus = Vec.new<infertune_core.GpuInfo>()
+    gpus.push(infertune_core.GpuInfo {
+        pci_addr: "0000:c9:00.0",
+        vendor_id: 0x1002u16,
+        device_id: 0x1586u16,
+        subsystem_vendor: .None,
+        subsystem_device: .None,
+        card_name: "AMD Radeon 8060S Graphics",
+        product_name: .None,
+        is_igpu: true,
+    })
+
+    let state = TuiState {
+        selected_gpu: 0,
+        gpu_count: 1,
+        gpus: gpus,
+        telemetry: .Some(infertune_core.Telemetry {
+            card_name: "AMD Radeon 8060S Graphics",
+            runtime_suspended: true,
+            temps: Vec.new<infertune_core.TempReading>(),
+            gfx_clock_mhz: .None,
+            mclk_mhz: .None,
+            power_w: .None,
+            vram_used: .None,
+            vram_total: .None,
+            fan_rpm: .None,
+        }),
+        caps: .None,
+        runtime_pm: .Some("suspended"),
+        error_msg: .None,
+    }
+
+    let frame = build_frame_text(state)
+    assert frame.contains("GPU suspended")
+    assert frame.contains("Runtime-PM: suspended")
+    assert !frame.contains("0C")
+    assert !frame.contains("0W")
+}
+
+test "handle_cycle_gpu wraps around" {
+    let gpus = Vec.new<infertune_core.GpuInfo>()
+    gpus.push(infertune_core.GpuInfo { pci_addr: "a", vendor_id: 1u16, device_id: 2u16, subsystem_vendor: .None, subsystem_device: .None, card_name: "g0", product_name: .None, is_igpu: false })
+    gpus.push(infertune_core.GpuInfo { pci_addr: "b", vendor_id: 1u16, device_id: 2u16, subsystem_vendor: .None, subsystem_device: .None, card_name: "g1", product_name: .None, is_igpu: false })
+
+    let state = TuiState { selected_gpu: 0, gpu_count: 2, gpus: gpus, telemetry: .Some(infertune_core.Telemetry { card_name: "x", runtime_suspended: false, temps: Vec.new<infertune_core.TempReading>(), gfx_clock_mhz: .None, mclk_mhz: .None, power_w: .None, vram_used: .None, vram_total: .None, fan_rpm: .None }), caps: .None, runtime_pm: .None, error_msg: .None }
+
+    handle_cycle_gpu(mut state)
+    assert state.selected_gpu == 1
+    assert state.telemetry is .None
+
+    handle_cycle_gpu(mut state)
+    assert state.selected_gpu == 0
+}
+
+test "init_state discovers GPUs from MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/fake/bus/pci/devices/0000:c7:00.0")?
+        std.sys.Fs.write("/fake/bus/pci/devices/0000:c7:00.0/vendor", b"0x1002\n")?
+        std.sys.Fs.write("/fake/bus/pci/devices/0000:c7:00.0/device", b"0x7551\n")?
+        std.sys.Fs.write("/fake/bus/pci/devices/0000:c7:00.0/class", b"0x030000\n")?
+
+        std.sys.Fs.make_dir_all("/fake/class/drm/card0/device")?
+        std.sys.Fs.write("/fake/class/drm/card0/device/vendor", b"0x1002\n")?
+
+        let state = init_state("/fake")
+        assert state.gpu_count == 1
+        assert state.gpus[0].pci_addr == "0000:c7:00.0"
+    }
+}

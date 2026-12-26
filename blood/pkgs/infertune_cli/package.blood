@@ -3,9 +3,10 @@ Package {
     version: "0.1.0"
     entry: "infertune_cli.main"
     caps: [.Fs, .Net, .Env, .Stdio, .Clock]
+    ffi: Ffi {}
     deps: [
         Dep { name: "infertune_core", source: .Path { path: "../infertune_core" }, caps: [] }
-        Dep { name: "infertune_amdgpu", source: .Path { path: "../infertune_amdgpu" }, caps: [.Fs, .Clock] }
-        Dep { name: "jsonrpc", source: .Blood }
+        Dep { name: "infertune_amdgpu", source: .Path { path: "../infertune_amdgpu" }, caps: [.Fs, .Clock], allow_ffi: true }
+        Dep { name: "jsonrpc", source: .Blood, allow_ffi: true }
     ]
 }

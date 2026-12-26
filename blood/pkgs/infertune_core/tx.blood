@@ -1,0 +1,49 @@
+// Transactional mutation: snapshot -> validate -> write -> read-back -> commit/rollback.
+// Exact port of rust/crates/infertune-core/src/tx.rs over a Blood service trait.
+namespace infertune_core
+
+pub trait HwCap {
+    /// Current power1_cap in microwatts, plus hw min/max.
+    pub fn read(hw: HwCap) -> Option<(u64, u64, u64)>
+    /// Write new cap in microwatts.
+    pub fn write_cap(hw: HwCap, uw: u64) -> Result<(), str>
+}
+
+@derive(std.Show)
+pub enum TxError {
+    OutOfRange { want: u64, min: u64, max: u64 },
+    NoSnapshot,
+    Write(str),
+    ReadBack { expected: u64, got: u64 },
+    RestoreFailed(str),
+}
+
+// Allowed ceiling = hw min/max intersected with InferTune hard limit.
+pub fn allowed_range(min: u64, max: u64, hard_max: u64) -> (u64, u64) {
+    (min, if max < hard_max { max } else { hard_max })
+}
+
+// One power-cap transaction. Returns Ok(committed watts), or rolls back.
+pub fn power_cap_tx<T: HwCap>(hw: T, desired_w: u64, hard_max_w: u64) -> Result<u64, TxError> {
+    let snapshot = hw.read().ok_or(TxError.NoSnapshot)?
+    let cap_uw = snapshot.0
+    let min_uw = snapshot.1
+    let max_uw = snapshot.2
+    let range = allowed_range(min_uw / 1_000_000, max_uw / 1_000_000, hard_max_w)
+    let lo = range.0
+    let hi = range.1
+    if desired_w < lo || desired_w > hi {
+        return .Err(TxError.OutOfRange { want: desired_w, min: lo, max: hi })
+    }
+
+    let target_uw = desired_w * 1_000_000
+    hw.write_cap(target_uw).map_err(TxError.Write)?
+
+    let got_uw = hw.read().map({ move c => c.0 })
+    if got_uw != .Some(target_uw) {
+        let got = got_uw.unwrap_or(0) / 1_000_000
+        hw.write_cap(cap_uw).map_err({ move e => TxError.RestoreFailed("got ${std.text.show(got)}W, restore failed: ${e}") })?
+        return .Err(TxError.ReadBack { expected: desired_w, got })
+    }
+    .Ok(desired_w)
+}

@@ -1,0 +1,42 @@
+namespace infertune_amdgpu
+
+// PM-safe /proc/<pid>/fdinfo/* reader summing drm-memory-vram per PCI BDF.
+// Port of daemon/drivers/procfs_vram.py (never opens /dev/dri).
+
+@derive(std.Eq)
+pub struct VramUsage {
+    pub total_bytes: u64,
+    pub process_count: u64,
+}
+
+// Sum drm-memory-vram bytes for a specific PCI BDF across all fdinfo files.
+pub fn sum_vram_for_bdf(proc_root: str, bdf: str) -> VramUsage needs { std.sys.Fs } {
+    let fdinfo_dir = "${proc_root}/fdinfo"
+    let entries = std.sys.Fs.list(fdinfo_dir) ?? Vec.new<std.sys.DirEntry>()
+    let total: u64 = 0
+    let count: u64 = 0
+    
+    for entry in entries {
+        if entry.kind == .File {
+            let fdinfo_path = "${fdinfo_dir}/${entry.name}"
+            let content = read_trimmed(fdinfo_path)
+            if content is .Some(text) {
+                for line in text.lines() {
+                    let t = line.trim()
+                    if t.starts_with("drm-memory-vram:") {
+                        // Format: drm-memory-vram: <bdf> <bytes>
+                        let parts = t.split(" ")
+                        if parts.len() >= 3 && parts[1] == bdf {
+                            if parse_u64(parts[2]) is .Some(bytes) {
+                                total += bytes
+                                count += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    
+    VramUsage { total_bytes: total, process_count: count }
+}

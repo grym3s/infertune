@@ -1,0 +1,30 @@
+// gpu_metrics blob header parser (READ-ONLY; never opens /dev/dri).
+// Exact port of rust/crates/infertune-core/src/gpu_metrics.rs.
+namespace infertune_core
+
+@derive(std.Eq)
+pub struct GpuMetricsHeader {
+    pub structure_major: u8,
+    pub structure_minor: u8,
+    pub size: u8,
+    pub asic_id: u8,
+    pub current_time_s: u32,
+}
+
+pub enum GpuMetricsError {
+    TooShort { got: u64 },
+}
+
+pub fn parse(buf: [u8]) -> Result<GpuMetricsHeader, GpuMetricsError> {
+    if buf.len() < 8 {
+        return .Err(.TooShort { got: buf.len() })
+    }
+    let current_time_s = (buf[4] .to_u32()) | ((buf[5] .to_u32()) << 8) | ((buf[6] .to_u32()) << 16) | ((buf[7] .to_u32()) << 24)
+    .Ok(GpuMetricsHeader {
+        structure_major: buf[0],
+        structure_minor: buf[1],
+        size: buf[2],
+        asic_id: buf[3],
+        current_time_s,
+    })
+}

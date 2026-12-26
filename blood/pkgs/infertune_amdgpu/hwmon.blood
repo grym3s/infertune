@@ -1,0 +1,156 @@
+namespace infertune_amdgpu
+
+// PM-safe hwmon telemetry reader (READ-ONLY; never opens /dev/dri).
+// Port of rust/crates/infertune-amdgpu/src/lib.rs hwmon logic.
+
+@derive(std.Eq)
+pub struct HwmonTelemetry {
+    pub runtime_suspended: bool,
+    pub power_w: Option<f64>,
+    pub junction_c: Option<f64>,
+    pub edge_c: Option<f64>,
+    pub fan_rpm: Option<u64>,
+    pub fan_pwm_pct: Option<i64>,
+    pub busy_pct: Option<f64>,
+    pub vram_used_mb: Option<u64>,
+    pub vram_total_mb: Option<u64>,
+    pub gfx_clock_mhz: Option<u64>,
+    pub mem_clock_mhz: Option<u64>,
+}
+
+// Discover the first hwmonN directory under a PCI/DRM device path (read-only).
+pub fn find_hwmon_dir(device_path: str) -> Option<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list("${device_path}/hwmon") catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+    for e in entries {
+        if e.name.starts_with("hwmon") {
+            return .Some("${device_path}/hwmon/${e.name}")
+        }
+    }
+    .None
+}
+
+// Check if GPU is runtime-suspended by reading power/runtime_status and power/control.
+pub fn check_pm_state(device_or_hwmon_path: str) -> (Option<bool>, Option<str>) needs { std.sys.Fs } {
+    let status_path = "${device_or_hwmon_path}/power/runtime_status"
+    let control_path = "${device_or_hwmon_path}/power/control"
+    
+    let status = read_trimmed(status_path)
+    let control = read_trimmed(control_path)
+    
+    if status is .Some(s) && s == "suspended" {
+        return (.Some(true), control)
+    }
+    (.Some(false), control)
+}
+
+// Read live device + hwmon telemetry with exact Linux sysfs path split (PM-safe).
+pub fn read_device_telemetry(device_path: str, hwmon_path: str) -> HwmonTelemetry needs { std.sys.Fs } {
+    let (is_suspended, _) = check_pm_state(device_path)
+    if is_suspended == .Some(true) {
+        return HwmonTelemetry {
+            runtime_suspended: true,
+            power_w: .None,
+            junction_c: .None,
+            edge_c: .None,
+            fan_rpm: .None,
+            fan_pwm_pct: .None,
+            busy_pct: .None,
+            vram_used_mb: .None,
+            vram_total_mb: .None,
+            gfx_clock_mhz: .None,
+            mem_clock_mhz: .None,
+        }
+    }
+
+    let power_uw = read_trimmed("${hwmon_path}/power1_average") ?? (read_trimmed("${hwmon_path}/power1_input") ?? "")
+    let power_w: Option<f64> = if !power_uw.is_empty() {
+        parse_u64(power_uw).map({ move v => v.to_f64() / 1_000_000.0 })
+    } else { .None }
+
+    let edge_c: Option<f64> = .None
+    let junction_c: Option<f64> = .None
+    for idx in 1u64..4u64 {
+        let lbl = read_trimmed("${hwmon_path}/temp${std.text.show(idx)}_label") ?? ""
+        let raw = read_trimmed("${hwmon_path}/temp${std.text.show(idx)}_input")
+        if raw is .Some(t) && parse_u64(t) is .Some(mv) {
+            let deg = mv.to_f64() / 1000.0
+            if lbl == "edge" || (lbl.is_empty() && idx == 1) {
+                edge_c = .Some(deg)
+            } else if lbl == "junction" || (lbl.is_empty() && idx == 2) {
+                junction_c = .Some(deg)
+            }
+        }
+    }
+    if junction_c is .None {
+        junction_c = edge_c
+    }
+
+    let fan_input = read_trimmed("${hwmon_path}/fan1_input")
+    let pwm = read_trimmed("${hwmon_path}/pwm1")
+    let busy = read_trimmed("${device_path}/gpu_busy_percent")
+    let vram_used = read_trimmed("${device_path}/mem_info_vram_used")
+    let vram_total = read_trimmed("${device_path}/mem_info_vram_total")
+    let sclk = read_trimmed("${device_path}/pp_dpm_sclk")
+    let mclk = read_trimmed("${device_path}/pp_dpm_mclk")
+
+    HwmonTelemetry {
+        runtime_suspended: false,
+        power_w: power_w,
+        junction_c: junction_c,
+        edge_c: edge_c,
+        fan_rpm: fan_input.and_then({ move f => parse_u64(f) }),
+        fan_pwm_pct: pwm.and_then({ move p => parse_i64(p).map({ move v => (v * 100) / 255 }) }),
+        busy_pct: busy.and_then({ move b => parse_u64(b).map({ move v => v.to_f64() }) }),
+        vram_used_mb: vram_used.and_then({ move u => parse_u64(u).map({ move v => v / 1_048_576 }) }),
+        vram_total_mb: vram_total.and_then({ move t => parse_u64(t).map({ move v => v / 1_048_576 }) }),
+        gfx_clock_mhz: sclk.and_then({ move s => parse_current_clock(s) }),
+        mem_clock_mhz: mclk.and_then({ move m => parse_current_clock(m) }),
+    }
+}
+
+// Read hwmon telemetry for a given GPU, respecting PM state.
+pub fn read_hwmon(hwmon_path: str) -> HwmonTelemetry needs { std.sys.Fs } {
+    let (is_suspended, _) = check_pm_state(hwmon_path)
+    
+    if is_suspended == .Some(true) {
+        return HwmonTelemetry {
+            runtime_suspended: true,
+            power_w: .None,
+            junction_c: .None,
+            edge_c: .None,
+            fan_rpm: .None,
+            fan_pwm_pct: .None,
+            busy_pct: .None,
+            vram_used_mb: .None,
+            vram_total_mb: .None,
+            gfx_clock_mhz: .None,
+            mem_clock_mhz: .None,
+        }
+    }
+    
+    // Awake: read all sensors with explicit error handling
+    let power_uw = read_trimmed("${hwmon_path}/power1_average")
+    let temp_input = read_trimmed("${hwmon_path}/temp1_input")
+    let temp_label = read_trimmed("${hwmon_path}/temp1_label")
+    let fan_input = read_trimmed("${hwmon_path}/fan1_input")
+    let pwm = read_trimmed("${hwmon_path}/pwm1")
+    let busy = read_trimmed("${hwmon_path}/gpu_busy_percent")
+    let vram_used = read_trimmed("${hwmon_path}/mem_info_vram_used")
+    let vram_total = read_trimmed("${hwmon_path}/mem_info_vram_total")
+    let sclk = read_trimmed("${hwmon_path}/pp_dpm_sclk")
+    let mclk = read_trimmed("${hwmon_path}/pp_dpm_mclk")
+    
+    HwmonTelemetry {
+        runtime_suspended: false,
+        power_w: power_uw.map({ move u => parse_u64(u).map({ move v => v.to_f64() / 1_000_000.0 }).unwrap_or(0.0) }),
+        junction_c: temp_input.map({ move t => parse_u64(t).map({ move v => v.to_f64() / 1000.0 }) }).unwrap_or(.None),
+        edge_c: .None,
+        fan_rpm: fan_input.and_then({ move f => parse_u64(f) }),
+        fan_pwm_pct: pwm.and_then({ move p => parse_i64(p) }),
+        busy_pct: busy.and_then({ move b => parse_u64(b).map({ move v => v.to_f64() }) }),
+        vram_used_mb: vram_used.and_then({ move u => parse_u64(u).map({ move v => v / 1_048_576 }) }),
+        vram_total_mb: vram_total.and_then({ move t => parse_u64(t).map({ move v => v / 1_048_576 }) }),
+        gfx_clock_mhz: sclk.and_then({ move s => parse_current_clock(s) }),
+        mem_clock_mhz: mclk.and_then({ move m => parse_current_clock(m) }),
+    }
+}

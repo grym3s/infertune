@@ -1,0 +1,224 @@
+namespace infertune_amdgpu
+
+// PCI device discovery and BDF <-> drm/cardN mapping (READ-ONLY; never opens /dev/dri).
+// Port of rust/crates/infertune-amdgpu/src/lib.rs discovery logic.
+
+@derive(std.Eq)
+pub struct PciDevice {
+    pub bdf: str,
+    pub vendor: u16,
+    pub device: u16,
+    pub class: u32,
+}
+
+@derive(std.Eq)
+pub struct DrmCard {
+    pub name: str,
+    pub bdf: str,
+    pub is_igpu: bool,
+}
+
+pub const AMD_VENDOR: u16 = 0x1002
+pub const R9700_DEVICE: u16 = 0x7551
+pub const R9700_NAME: str = "AMD Radeon AI PRO R9700"
+pub const IGPU_DEVICE: u16 = 0x1586
+pub const IGPU_NAME: str = "AMD Radeon 8060S Graphics"
+
+// Parse hex string to u16, returning None on failure.
+priv fn parse_hex_u16(s: str) -> Option<u16> {
+    if s.len() < 2 || !s.starts_with("0x") {
+        return .None
+    }
+    let digits = s[2..]
+    let val: u64 = 0
+    for i in 0..digits.len() {
+        let c = digits.byte(i)
+        let digit: u64 = 0
+        if c >= b"0"[0] && c <= b"9"[0] {
+            digit = (c - b"0"[0]).to_u64()
+        } else if c >= b"a"[0] && c <= b"f"[0] {
+            digit = (c - b"a"[0]).to_u64() + 10
+        } else if c >= b"A"[0] && c <= b"F"[0] {
+            digit = (c - b"A"[0]).to_u64() + 10
+        } else {
+            return .None
+        }
+        val = (val << 4) | digit
+    }
+    if val > 0xFFFF {
+        return .None
+    }
+    .Some(val.to_u16())
+}
+
+// Parse hex string to u32, returning None on failure.
+priv fn parse_hex_u32(s: str) -> Option<u32> {
+    if s.len() < 2 || !s.starts_with("0x") {
+        return .None
+    }
+    let digits = s[2..]
+    let val: u64 = 0
+    for i in 0..digits.len() {
+        let c = digits.byte(i)
+        let digit: u64 = 0
+        if c >= b"0"[0] && c <= b"9"[0] {
+            digit = (c - b"0"[0]).to_u64()
+        } else if c >= b"a"[0] && c <= b"f"[0] {
+            digit = (c - b"a"[0]).to_u64() + 10
+        } else if c >= b"A"[0] && c <= b"F"[0] {
+            digit = (c - b"A"[0]).to_u64() + 10
+        } else {
+            return .None
+        }
+        val = (val << 4) | digit
+    }
+    if val > 0xFFFFFFFF {
+        return .None
+    }
+    .Some(val.to_u32())
+}
+
+// Check if class code matches GPU (0x03*) but excludes bridges (0x060400) and audio (0x040300).
+priv fn is_gpu_class(class: u32) -> bool {
+    let base_class = (class >> 16) & 0xFF
+    if base_class != 0x03 {
+        return false
+    }
+    let subclass = (class >> 8) & 0xFF
+    if subclass == 0x04 || subclass == 0x05 {
+        return false
+    }
+    true
+}
+
+// Discover all AMD GPU PCI devices under sysfs_root/bus/pci/devices.
+pub fn discover_pci_gpus(sysfs_root: str) -> Vec<PciDevice> needs { std.sys.Fs } {
+    let pci_dir = "${sysfs_root}/bus/pci/devices"
+    let entries = std.sys.Fs.list(pci_dir) ?? Vec.new<std.sys.DirEntry>()
+    let gpus = Vec.new<PciDevice>()
+    for entry in entries {
+        if (entry.kind == .Dir || entry.kind == .Symlink) && entry.name != "." && entry.name != ".." {
+            let bdf = entry.name
+            let vendor_path = "${pci_dir}/${bdf}/vendor"
+            let device_path = "${pci_dir}/${bdf}/device"
+            let class_path = "${pci_dir}/${bdf}/class"
+            
+            let vendor_opt = read_trimmed(vendor_path)
+            let device_opt = read_trimmed(device_path)
+            let class_opt = read_trimmed(class_path)
+            
+            if vendor_opt is .Some(vstr) && device_opt is .Some(dstr) && class_opt is .Some(cstr) {
+                if parse_hex_u16(vstr) == .Some(AMD_VENDOR) {
+                    let dev = parse_hex_u16(dstr).unwrap_or(0)
+                    let cls = parse_hex_u32(cstr).unwrap_or(0)
+                    if is_gpu_class(cls) {
+                        gpus.push(PciDevice { bdf: bdf.clone(), vendor: AMD_VENDOR, device: dev, class: cls })
+                    }
+                }
+            }
+        }
+    }
+    gpus
+}
+
+// Map PCI BDF to drm/cardN name without opening /dev/dri.
+pub fn map_bdf_to_drm(sysfs_root: str, bdf: str) -> Option<str> needs { std.sys.Fs } {
+    // 1) Direct Linux sysfs path: /sys/bus/pci/devices/<bdf>/drm/cardN (skip connectors containing '-').
+    let pci_drm_dir = "${sysfs_root}/bus/pci/devices/${bdf}/drm"
+    let pci_entries = std.sys.Fs.list(pci_drm_dir) ?? Vec.new<std.sys.DirEntry>()
+    for entry in pci_entries {
+        if entry.name.starts_with("card") && !entry.name.contains("-") {
+            return .Some(entry.name)
+        }
+    }
+    // 2) Scan /sys/class/drm/cardN/device symlink target matching bdf.
+    let drm_dir = "${sysfs_root}/class/drm"
+    let entries = std.sys.Fs.list(drm_dir) ?? Vec.new<std.sys.DirEntry>()
+    let fallback: Option<str> = .None
+    for entry in entries {
+        if (entry.kind == .Dir || entry.kind == .Symlink) && entry.name.starts_with("card") && !entry.name.contains("-") {
+            let device_link = "${drm_dir}/${entry.name}/device"
+            let target: Option<str> = try { .Some(std.sys.Fs.read_link(device_link)?) } catch { std.sys.IoError { .. } => .None }
+            if target is .Some(t) && t.ends_with(bdf) {
+                return .Some(entry.name)
+            }
+            if fallback is .None && (std.sys.Fs.exists(device_link) catch { std.sys.IoError { .. } => false }) {
+                fallback = .Some(entry.name)
+            }
+        }
+    }
+    fallback
+}
+
+// Determine if a GPU is an iGPU based on device ID.
+pub fn is_igpu_device(device_id: u16) -> bool {
+    device_id == IGPU_DEVICE
+}
+
+// Get human-readable product name for a device ID.
+pub fn card_name_for_device(device_id: u16) -> str {
+    if device_id == R9700_DEVICE {
+        return R9700_NAME
+    }
+    if device_id == IGPU_DEVICE {
+        return IGPU_NAME
+    }
+    "Unknown AMD GPU"
+}
+
+// Discover all drm cards and map them to PCI BDFs.
+pub fn discover_drm_cards(sysfs_root: str) -> Vec<DrmCard> needs { std.sys.Fs } {
+    let gpus = discover_pci_gpus(sysfs_root)
+    let cards = Vec.new<DrmCard>()
+    for gpu in gpus {
+        let card_name = map_bdf_to_drm(sysfs_root, gpu.bdf)
+        if card_name is .Some(name) {
+            cards.push(DrmCard {
+                name: name,
+                bdf: gpu.bdf.clone(),
+                is_igpu: is_igpu_device(gpu.device),
+            })
+        }
+    }
+    cards
+}
+
+// Build GpuInfo from a PciDevice and resolved DRM card name.
+pub fn to_gpu_info_with_card(dev: PciDevice, card_name: str) -> infertune_core.GpuInfo {
+    infertune_core.GpuInfo {
+        pci_addr: dev.bdf.clone(),
+        vendor_id: dev.vendor,
+        device_id: dev.device,
+        subsystem_vendor: .None,
+        subsystem_device: .None,
+        card_name: card_name.clone(),
+        product_name: .Some(card_name_for_device(dev.device)),
+        is_igpu: is_igpu_device(dev.device),
+    }
+}
+
+// Discover all AMD GPUs with resolved DRM card names and product names.
+pub fn discover_gpu_infos(sysfs_root: str) -> Vec<infertune_core.GpuInfo> needs { std.sys.Fs } {
+    let gpus = discover_pci_gpus(sysfs_root)
+    let out = Vec.new<infertune_core.GpuInfo>()
+    for dev in gpus {
+        if map_bdf_to_drm(sysfs_root, dev.bdf) is .Some(card_name) {
+            out.push(to_gpu_info_with_card(dev, card_name))
+        }
+    }
+    out
+}
+
+// Build GpuInfo from a PciDevice using infertune_core types.
+pub fn to_gpu_info(dev: PciDevice) -> infertune_core.GpuInfo {
+    infertune_core.GpuInfo {
+        pci_addr: dev.bdf.clone(),
+        vendor_id: dev.vendor,
+        device_id: dev.device,
+        subsystem_vendor: .None,
+        subsystem_device: .None,
+        card_name: card_name_for_device(dev.device),
+        product_name: .Some(card_name_for_device(dev.device)),
+        is_igpu: is_igpu_device(dev.device),
+    }
+}

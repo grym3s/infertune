@@ -1,0 +1,218 @@
+namespace infertune_amdgpu
+
+// Parse pp_od_clk_voltage, pp_dpm_sclk, pp_dpm_mclk (READ-ONLY).
+// Port of rust/crates/infertune-amdgpu/src/lib.rs OD parsing.
+
+@derive(std.Eq)
+pub struct OdRanges {
+    pub voltage_min_mv: i64,
+    pub voltage_max_mv: i64,
+    pub clock_min_mhz: i64,
+    pub clock_max_mhz: i64,
+}
+
+@derive(std.Eq)
+pub struct ClockLine {
+    pub mhz: u64,
+    pub is_current: bool,
+}
+
+// Extract voltage offset range from pp_od_clk_voltage content.
+pub fn parse_od_ranges(content: str) -> OdRanges {
+    let vmin: i64 = 0
+    let vmax: i64 = 0
+    let cmin: i64 = 0
+    let cmax: i64 = 0
+    
+    for line in content.lines() {
+        let t = line.trim()
+        if t.starts_with("VOLTAGE_RANGE") || t.starts_with("Voltage Range") {
+            // Format: VOLTAGE_RANGE -300 0
+            let parts = t.split(" ")
+            if parts.len() >= 3 {
+                vmin = parse_i64(parts[1]).unwrap_or(0)
+                vmax = parse_i64(parts[2]).unwrap_or(0)
+            }
+        } else if t.starts_with("SCLK_RANGE") || t.starts_with("Clock Range") {
+            // Format: SCLK_RANGE -500 500
+            let parts = t.split(" ")
+            if parts.len() >= 3 {
+                cmin = parse_i64(parts[1]).unwrap_or(0)
+                cmax = parse_i64(parts[2]).unwrap_or(0)
+            }
+        }
+    }
+    
+    OdRanges {
+        voltage_min_mv: vmin,
+        voltage_max_mv: vmax,
+        clock_min_mhz: cmin,
+        clock_max_mhz: cmax,
+    }
+}
+
+// Parse pp_dpm_sclk or pp_dpm_mclk to find the current clock level (case-insensitive MHz/Mhz).
+pub fn parse_current_clock(content: str) -> Option<u64> {
+    for line in content.lines() {
+        let t = line.trim()
+        if t.contains("*") {
+            // Format: "0: 96Mhz *" or "S: 0Mhz *" or "1: 1200MHz*current"
+            let parts = t.split(" ")
+            for part in parts {
+                let lower = part.lower().replace("*", "").trim()
+                if lower.ends_with("mhz") {
+                    let num_str = lower.replace("mhz", "").trim()
+                    if parse_u64(num_str) is .Some(mhz) {
+                        return .Some(mhz)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+// Parsed RDNA3/4 pp_od_clk_voltage capabilities and live bounds (matches rust/crates/infertuned).
+@derive(Copy, std.Eq)
+pub struct OdClkVoltageInfo {
+    pub vddgfx_offset_range: bool,
+    pub sclk_offset_range: bool,
+    pub sclk_offset_present: bool,
+    pub vddgfx_min_mv: Option<i64>,
+    pub vddgfx_max_mv: Option<i64>,
+    pub sclk_min_mhz: Option<i64>,
+    pub sclk_max_mhz: Option<i64>,
+    pub current_vddgfx_mv: Option<i64>,
+    pub current_sclk_mhz: Option<i64>,
+}
+
+priv fn parse_num_with_unit(token: str, unit_lower: str) -> Option<i64> {
+    let l = token.trim().lower()
+    if !l.ends_with(unit_lower) { return .None }
+    let num = l.replace(unit_lower, "").trim()
+    parse_i64(num)
+}
+
+priv fn parse_range_pair(rest: str, unit_lower: str) -> Option<(i64, i64)> {
+    let raw_parts = rest.trim().split(" ")
+    let toks = Vec.new<str>()
+    for p in raw_parts {
+        let t = p.trim()
+        if !t.is_empty() { toks.push(t) }
+    }
+    if toks.len() == 2 {
+        if parse_num_with_unit(toks[0], unit_lower) is .Some(a) && parse_num_with_unit(toks[1], unit_lower) is .Some(b) {
+            return .Some((a, b))
+        }
+    } else if toks.len() == 4 {
+        if toks[1].lower() == unit_lower && toks[3].lower() == unit_lower {
+            if parse_i64(toks[0]) is .Some(a) && parse_i64(toks[2]) is .Some(b) {
+                return .Some((a, b))
+            }
+        }
+    }
+    .None
+}
+
+// Parse full pp_od_clk_voltage text (OD_SCLK, OD_VDDGFX_OFFSET, OD_RANGE).
+pub fn parse_od_clk_voltage(content: str) -> OdClkVoltageInfo {
+    let vddgfx_range = false
+    let sclk_range = false
+    let sclk_present = false
+    let vdd_min: Option<i64> = .None
+    let vdd_max: Option<i64> = .None
+    let sclk_min: Option<i64> = .None
+    let sclk_max: Option<i64> = .None
+    let cur_vdd: Option<i64> = .None
+    let cur_sclk: Option<i64> = .None
+    let section = ""
+    let sclk_count: u64 = 0
+    let first_sclk_val: Option<i64> = .None
+
+    for raw in content.lines() {
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        let upper = line.upper()
+        if upper == "OD_SCLK:" || upper == "OD_SCLK_OFFSET:" {
+            section = "OD_SCLK"
+            continue
+        }
+        if upper == "OD_VDDGFX_OFFSET:" {
+            section = "OD_VDDGFX_OFFSET"
+            continue
+        }
+        if upper == "OD_RANGE:" {
+            section = "OD_RANGE"
+            continue
+        }
+        if line.ends_with(":") {
+            section = ""
+            continue
+        }
+        if section == "OD_SCLK" {
+            sclk_count += 1
+            if sclk_count == 1 {
+                first_sclk_val = parse_num_with_unit(line, "mhz")
+            }
+        } else if section == "OD_VDDGFX_OFFSET" {
+            if parse_num_with_unit(line, "mv") is .Some(v) {
+                cur_vdd = .Some(v)
+            }
+        } else if section == "OD_RANGE" {
+            if upper.starts_with("SCLK_OFFSET:") {
+                let rest = line.replace("SCLK_OFFSET:", "").replace("sclk_offset:", "")
+                if parse_range_pair(rest, "mhz") is .Some((a, b)) {
+                    sclk_range = true
+                    sclk_min = .Some(a)
+                    sclk_max = .Some(b)
+                }
+            } else if upper.starts_with("VDDGFX_OFFSET:") {
+                let rest = line.replace("VDDGFX_OFFSET:", "").replace("vddgfx_offset:", "")
+                if parse_range_pair(rest, "mv") is .Some((a, b)) {
+                    vddgfx_range = true
+                    vdd_min = .Some(a)
+                    vdd_max = .Some(b)
+                }
+            }
+        }
+    }
+
+    if sclk_count == 1 && first_sclk_val is .Some(v) {
+        sclk_present = true
+        cur_sclk = .Some(v)
+    }
+
+    OdClkVoltageInfo {
+        vddgfx_offset_range: vddgfx_range,
+        sclk_offset_range: sclk_range,
+        sclk_offset_present: sclk_present,
+        vddgfx_min_mv: vdd_min,
+        vddgfx_max_mv: vdd_max,
+        sclk_min_mhz: sclk_min,
+        sclk_max_mhz: sclk_max,
+        current_vddgfx_mv: cur_vdd,
+        current_sclk_mhz: cur_sclk,
+    }
+}
+
+// Derive GpuSupports from device ID and parsed capabilities.
+pub fn derive_supports(device_id: u16, has_od: bool, has_power: bool, has_fan: bool) -> infertune_core.GpuSupports {
+    if device_id == IGPU_DEVICE {
+        // 8060S iGPU: all false (no manual tuning supported)
+        return infertune_core.GpuSupports {
+            power_cap: false,
+            voltage_offset: false,
+            clock_offset: false,
+            fan_control: false,
+            runtime_pm: true,
+        }
+    }
+    // R9700 dGPU: report actual capabilities
+    infertune_core.GpuSupports {
+        power_cap: has_power,
+        voltage_offset: has_od,
+        clock_offset: has_od,
+        fan_control: has_fan,
+        runtime_pm: true,
+    }
+}

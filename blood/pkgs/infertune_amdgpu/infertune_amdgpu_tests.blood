@@ -1,0 +1,195 @@
+namespace infertune_amdgpu
+
+// Comprehensive tests for infertune_amdgpu using MemFs.
+// Tests: swapped card0/card1, sleeping card, OD parsing, procfs_vram, mock_driver, fake-sysfs write+rollback.
+
+test "discovers PCI GPUs with swapped card ordering" {
+    provide { std.sys.MemFs } {
+        // Set up fake sysfs with R9700 as card1 and iGPU as card0 (swapped)
+        std.sys.Fs.make_dir_all("/sys/bus/pci/devices/0000:c7:00.0")?
+        std.sys.Fs.write("/sys/bus/pci/devices/0000:c7:00.0/vendor", b"0x1002\n")?
+        std.sys.Fs.write("/sys/bus/pci/devices/0000:c7:00.0/device", b"0x7551\n")?
+        std.sys.Fs.write("/sys/bus/pci/devices/0000:c7:00.0/class", b"0x030200\n")?
+        
+        std.sys.Fs.make_dir_all("/sys/bus/pci/devices/0000:c9:00.0")?
+        std.sys.Fs.write("/sys/bus/pci/devices/0000:c9:00.0/vendor", b"0x1002\n")?
+        std.sys.Fs.write("/sys/bus/pci/devices/0000:c9:00.0/device", b"0x1586\n")?
+        std.sys.Fs.write("/sys/bus/pci/devices/0000:c9:00.0/class", b"0x030000\n")?
+        
+        let gpus = discover_pci_gpus("/sys")
+        assert gpus.len() == 2
+        // Verify both are found regardless of card ordering
+        let has_r9700 = gpus.contains(PciDevice { bdf: "0000:c7:00.0".clone(), vendor: 0x1002, device: 0x7551, class: 0x030200 })
+        let has_igpu = gpus.contains(PciDevice { bdf: "0000:c9:00.0".clone(), vendor: 0x1002, device: 0x1586, class: 0x030000 })
+        assert has_r9700 && has_igpu
+    }
+}
+
+test "detects runtime-suspended GPU" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sys/class/drm/card0/device/hwmon/hwmon0/power")?
+        std.sys.Fs.write("/sys/class/drm/card0/device/hwmon/hwmon0/power/runtime_status", b"suspended\n")?
+        std.sys.Fs.write("/sys/class/drm/card0/device/hwmon/hwmon0/power/control", b"auto\n")?
+        
+        let (is_suspended, _) = check_pm_state("/sys/class/drm/card0/device/hwmon/hwmon0")
+        assert is_suspended == .Some(true)
+    }
+}
+
+test "reads hwmon telemetry when awake" {
+    provide { std.sys.MemFs } {
+        let hwmon = "/sys/class/drm/card1/device/hwmon/hwmon1"
+        std.sys.Fs.make_dir_all("${hwmon}/power")?
+        std.sys.Fs.write("${hwmon}/power/runtime_status", b"active\n")?
+        std.sys.Fs.write("${hwmon}/power/control", b"on\n")?
+        std.sys.Fs.write("${hwmon}/power1_average", b"250000000\n")?
+        std.sys.Fs.write("${hwmon}/temp1_input", b"52000\n")?
+        std.sys.Fs.write("${hwmon}/fan1_input", b"1200\n")?
+        std.sys.Fs.write("${hwmon}/pwm1", b"45\n")?
+        std.sys.Fs.write("${hwmon}/gpu_busy_percent", b"35\n")?
+        std.sys.Fs.write("${hwmon}/mem_info_vram_used", b"10737418240\n")?
+        std.sys.Fs.write("${hwmon}/mem_info_vram_total", b"34359738368\n")?
+        std.sys.Fs.write("${hwmon}/pp_dpm_sclk", b"2400MHz *\n")?
+        std.sys.Fs.write("${hwmon}/pp_dpm_mclk", b"2500MHz *\n")?
+        
+        let telemetry = read_hwmon(hwmon)
+        assert !telemetry.runtime_suspended
+        assert telemetry.power_w == .Some(250.0)
+        assert telemetry.junction_c == .Some(52.0)
+        assert telemetry.fan_rpm == .Some(1200)
+        assert telemetry.fan_pwm_pct == .Some(45)
+        assert telemetry.busy_pct == .Some(35.0)
+        assert telemetry.gfx_clock_mhz == .Some(2400)
+        assert telemetry.mem_clock_mhz == .Some(2500)
+    }
+}
+
+test "parses pp_od_clk_voltage ranges" {
+    let content = """
+SCLK_RANGE -500 500
+VOLTAGE_RANGE -300 0
+"""
+    let ranges = parse_od_ranges(content)
+    assert ranges.voltage_min_mv == -300
+    assert ranges.voltage_max_mv == 0
+    assert ranges.clock_min_mhz == -500
+    assert ranges.clock_max_mhz == 500
+}
+
+test "parses current clock from dpm lines" {
+    let sclk = "2400MHz *\n2300MHz\n2200MHz\n"
+    let mclk = "2500MHz *\n2400MHz\n"
+    assert parse_current_clock(sclk) == .Some(2400)
+    assert parse_current_clock(mclk) == .Some(2500)
+}
+
+test "derives correct supports for R9700 vs iGPU" {
+    let r9700_supports = derive_supports(0x7551, true, true, true)
+    assert r9700_supports.power_cap
+    assert r9700_supports.voltage_offset
+    assert r9700_supports.clock_offset
+    assert r9700_supports.fan_control
+    
+    let igpu_supports = derive_supports(0x1586, false, false, false)
+    assert !igpu_supports.power_cap
+    assert !igpu_supports.voltage_offset
+    assert !igpu_supports.clock_offset
+    assert !igpu_supports.fan_control
+}
+
+test "sums procfs VRAM for specific BDF" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proc/1234/fdinfo")?
+        std.sys.Fs.write("/proc/1234/fdinfo/5", b"drm-memory-vram: 0000:c7:00.0 1073741824\ndrm-memory-vram: 0000:c9:00.0 536870912\n")?
+        std.sys.Fs.write("/proc/1234/fdinfo/7", b"drm-memory-vram: 0000:c7:00.0 2147483648\n")?
+        
+        let usage = sum_vram_for_bdf("/proc/1234", "0000:c7:00.0")
+        assert usage.total_bytes == 3221225472 // 1GiB + 2GiB
+        assert usage.process_count == 2
+    }
+}
+
+test "mock driver initializes with 2 GPUs" {
+    let state = new_mock_state()
+    assert state.gpus.len() == 2
+    assert state.gpus[0].card_name == "AMD Radeon AI PRO R9700"
+    assert !state.gpus[0].is_igpu
+    assert state.gpus[1].card_name == "AMD Radeon 8060S Graphics"
+    assert state.gpus[1].is_igpu
+}
+
+test "mock driver sets and validates power cap" {
+    let state = new_mock_state()
+    let result = set_power_cap(mut state, 0, 350.0)
+    assert result.is_ok()
+    assert state.gpus[0].power_cap_w == 350.0
+    
+    let bad = set_power_cap(mut state, 0, 500.0)
+    assert bad.is_err()
+}
+
+test "mock driver refuses writes to /sys without mock mode" {
+    provide { std.sys.MemFs } {
+        let writer = new_writer("/sys", false)
+        assert !can_write(writer)
+        
+        let result = write_power_cap(writer, "/sys/class/drm/card0/device/hwmon/hwmon0/power1_cap", 300_000_000)
+        assert result.is_err()
+    }
+}
+
+test "mock driver allows writes in mock mode" {
+    provide { std.sys.MemFs } {
+        let writer = new_writer("/sys", true)
+        assert can_write(writer)
+        
+        let result = write_power_cap(writer, "/tmp/fake_power_cap", 300_000_000)
+        assert result.is_ok()
+    }
+}
+
+test "mock driver resets tuning to defaults" {
+    let state = new_mock_state()
+    let r1 = set_power_cap(mut state, 0, 400.0)
+    assert r1.is_ok()
+    let r2 = set_voltage_offset(mut state, 0, -100)
+    assert r2.is_ok()
+    let r3 = set_clock_offset(mut state, 0, 200)
+    assert r3.is_ok()
+    let r4 = set_fan_mode(mut state, 0, "manual")
+    assert r4.is_ok()
+    let r5 = set_fan_pwm(mut state, 0, 80)
+    assert r5.is_ok()
+    
+    let r6 = reset_tuning(mut state, 0)
+    assert r6.is_ok()
+    assert state.gpus[0].power_cap_w == 300.0
+    assert state.gpus[0].voltage_offset_mv == 0
+    assert state.gpus[0].clock_offset_mhz == 0
+    assert state.gpus[0].fan_mode == "auto"
+    assert state.gpus[0].fan_pwm_pct == 0
+}
+
+test "mock driver pins and releases load" {
+    let state = new_mock_state()
+    let r1 = set_mock_load(mut state, 0, true)
+    assert r1.is_ok()
+    assert state.gpus[0].busy_pct == 85.0
+    assert state.gpus[0].vram_used_mb == state.gpus[0].vram_total_mb / 2
+    
+    let r2 = set_mock_load(mut state, 0, false)
+    assert r2.is_ok()
+    assert state.gpus[0].busy_pct == 0.0
+    assert state.gpus[0].vram_used_mb == 1024
+}
+
+test "mock driver advances tick and updates temps" {
+    let state = new_mock_state()
+    let r1 = set_mock_load(mut state, 0, true)
+    assert r1.is_ok()
+    let initial_temp = state.gpus[0].junction_c
+    
+    advance_tick(mut state)
+    assert state.tick_count == 1
+    assert state.gpus[0].junction_c > initial_temp // Temp rises under load
+}

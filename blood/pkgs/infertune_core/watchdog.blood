@@ -1,0 +1,103 @@
+// Thermal watchdog state machine (safety invariants 4 & 10).
+// Deterministic thermal emergency / 30s recovery hold / reset detection / fan engage.
+// Extends rust/crates/infertune-core/src/watchdog.rs with shared/safety.py thresholds.
+
+namespace infertune_core
+
+@derive(std.Eq)
+pub enum WatchdogEvent {
+    ThermalEmergency,
+    DriverReset,
+    Recovered,
+    Woke { reapplied: bool },
+}
+
+@derive(std.Eq)
+pub struct WatchdogTransition {
+    pub event: Option<WatchdogEvent>,
+    pub locked: bool,
+    pub recovery_started_s: Option<u64>,
+    pub last_reset_s: Option<u64>,
+}
+
+@derive(std.Eq)
+pub struct ThermalGuardConfig {
+    pub hot_c: f64,
+    pub floor_w: u64,
+    pub step_w: u64,
+}
+
+// One watchdog tick: returns Some(new_watts) if it acted. Pure + testable.
+pub fn thermal_tick(cfg: ThermalGuardConfig, current_cap_w: u64, temp_c: Option<f64>) -> Option<u64> {
+    if temp_c is .Some(t) {
+        if t >= cfg.hot_c && current_cap_w > cfg.floor_w {
+            let next = if current_cap_w >= cfg.step_w { current_cap_w - cfg.step_w } else { 0 }
+            return .Some(if next < cfg.floor_w { cfg.floor_w } else { next })
+        }
+    }
+    .None
+}
+
+pub fn is_thermal_emergency(junction_c: Option<f64>, edge_c: Option<f64>) -> bool {
+    if junction_c is .Some(j) {
+        return j >= 95.0
+    }
+    if edge_c is .Some(e) {
+        return e >= 90.0
+    }
+    false
+}
+
+pub fn is_recovered(temp_c: f64) -> bool {
+    temp_c < 80.0
+}
+
+// Deterministic watchdog transition step.
+pub fn step(
+    now_s: u64,
+    locked: bool,
+    recovery_started_s: Option<u64>,
+    junction_c: Option<f64>,
+    edge_c: Option<f64>,
+    reset_detected: bool,
+    woken: bool,
+    reapplied: bool,
+) -> WatchdogTransition {
+    if reset_detected {
+        return WatchdogTransition { event: .Some(.DriverReset), locked: false, recovery_started_s: .None, last_reset_s: .Some(now_s) }
+    }
+    if woken {
+        return WatchdogTransition { event: .Some(.Woke { reapplied }), locked, recovery_started_s, last_reset_s: .None }
+    }
+
+    let emergency = is_thermal_emergency(junction_c, edge_c)
+    if emergency && !locked {
+        return WatchdogTransition { event: .Some(.ThermalEmergency), locked: true, recovery_started_s: .None, last_reset_s: .None }
+    }
+    if locked {
+        if junction_c is .Some(t) {
+            if is_recovered(t) {
+                if recovery_started_s.is_none() {
+                    return WatchdogTransition { event: .None, locked: true, recovery_started_s: .Some(now_s), last_reset_s: .None }
+                }
+                if now_s >= recovery_started_s.unwrap_or(0) + 30 {
+                    return WatchdogTransition { event: .Some(.Recovered), locked: false, recovery_started_s: .None, last_reset_s: .None }
+                }
+            } else {
+                return WatchdogTransition { event: .None, locked: true, recovery_started_s: .None, last_reset_s: .None }
+            }
+        } else if edge_c is .Some(e) {
+            if e < 80.0 {
+                if recovery_started_s.is_none() {
+                    return WatchdogTransition { event: .None, locked: true, recovery_started_s: .Some(now_s), last_reset_s: .None }
+                }
+                if now_s >= recovery_started_s.unwrap_or(0) + 30 {
+                    return WatchdogTransition { event: .Some(.Recovered), locked: false, recovery_started_s: .None, last_reset_s: .None }
+                }
+            } else {
+                return WatchdogTransition { event: .None, locked: true, recovery_started_s: .None, last_reset_s: .None }
+            }
+        }
+    }
+    WatchdogTransition { event: .None, locked, recovery_started_s, last_reset_s: .None }
+}

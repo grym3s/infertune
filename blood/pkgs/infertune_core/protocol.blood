@@ -1,0 +1,96 @@
+// Protocol v1.0 constants and JSON serialization helpers.
+// Exact match to shared/protocol.py and docs/PROTOCOL.md.
+
+namespace infertune_core
+
+pub const PROTOCOL_VERSION: str = "1.0"
+pub const MAX_MESSAGE_BYTES: u64 = 1_048_576
+
+pub const ERR_PARSE_ERROR: i32 = -32700
+pub const ERR_METHOD_NOT_FOUND: i32 = -32601
+pub const ERR_INVALID_PARAMS: i32 = -32602
+pub const ERR_GPU_NOT_FOUND: i32 = 1001
+pub const ERR_OUT_OF_RANGE: i32 = 1002
+pub const ERR_UNSUPPORTED: i32 = 1003
+pub const ERR_DRIVER_ERROR: i32 = 1004
+pub const ERR_GPU_ASLEEP: i32 = 1005
+pub const ERR_LOCKED: i32 = 1006
+pub const ERR_UNAUTHORIZED: i32 = 1007
+pub const ERR_INCOMPATIBLE_PROTOCOL: i32 = 1008
+
+pub const METHOD_HELLO: str = "hello"
+pub const METHOD_LIST_GPUS: str = "list_gpus"
+pub const METHOD_GET_LIMITS: str = "get_limits"
+pub const METHOD_GET_STATE: str = "get_state"
+pub const METHOD_GET_TELEMETRY: str = "get_telemetry"
+pub const METHOD_SUBSCRIBE: str = "subscribe"
+pub const METHOD_UNSUBSCRIBE: str = "unsubscribe"
+pub const METHOD_SET_POWER_CAP: str = "set_power_cap"
+pub const METHOD_SET_VOLTAGE_OFFSET: str = "set_voltage_offset"
+pub const METHOD_SET_CLOCK_OFFSET: str = "set_clock_offset"
+pub const METHOD_SET_FAN_MODE: str = "set_fan_mode"
+pub const METHOD_SET_FAN_CURVE: str = "set_fan_curve"
+pub const METHOD_APPLY_PROFILE: str = "apply_profile"
+pub const METHOD_RESET_DEFAULTS: str = "reset_defaults"
+pub const METHOD_LIST_PROFILES: str = "list_profiles"
+pub const METHOD_SAVE_PROFILE: str = "save_profile"
+pub const METHOD_DELETE_PROFILE: str = "delete_profile"
+pub const METHOD_SET_AUTO_SWITCH: str = "set_auto_switch"
+pub const METHOD_DAEMON_STATUS: str = "daemon_status"
+pub const METHOD_SHUTDOWN: str = "shutdown"
+pub const METHOD_MOCK_LOAD: str = "mock_load"
+
+pub const NOTIFY_TELEMETRY: str = "telemetry"
+pub const NOTIFY_STATE_CHANGED: str = "state_changed"
+pub const NOTIFY_WATCHDOG: str = "watchdog"
+pub const NOTIFY_DAEMON_LOG: str = "daemon_log"
+
+pub const WATCHDOG_EVENT_THERMAL_EMERGENCY: str = "thermal_emergency"
+pub const WATCHDOG_EVENT_DRIVER_RESET: str = "driver_reset"
+pub const WATCHDOG_EVENT_RECOVERED: str = "recovered"
+pub const WATCHDOG_EVENT_WOKE: str = "woke"
+
+pub const LIMITS_SOURCE_LIVE: str = "live"
+pub const LIMITS_SOURCE_CACHED: str = "cached"
+pub const LIMITS_SOURCE_UNKNOWN: str = "unknown"
+
+pub const FAN_MODE_AUTO: str = "auto"
+pub const FAN_MODE_MANUAL: str = "manual"
+pub const FAN_MODE_CURVE: str = "curve"
+
+pub const RUNTIME_PM_ACTIVE: str = "active"
+pub const RUNTIME_PM_SUSPENDED: str = "suspended"
+pub const RUNTIME_PM_UNKNOWN: str = "unknown"
+
+pub const FAN_CONTROL_CURVE: str = "curve"
+pub const FAN_CONTROL_FIRMWARE: str = "firmware"
+
+pub const PROFILE_SOURCE_USER: str = "user"
+pub const PROFILE_SOURCE_BUILTIN: str = "builtin"
+pub const PROFILE_SOURCE_BINNER: str = "binner"
+
+// Build a JSON-RPC error object matching verify_daemon.py expectations.
+pub fn make_error(code: i32, message: str, data: Option<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":")
+    out.push_str(std.text.show(code))
+    out.push_str(",\"message\":\"")
+    out.push_str(message)
+    out.push_str("\"")
+    if data is .Some(d) {
+        out.push_str(",\"data\":")
+        out.push_str(d)
+    }
+    out.push_str("}}")
+    out.to_str() ?? "{}"
+}
+
+// Build a JSON-RPC success response.
+pub fn make_result(id: i64, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${std.text.show(id)},\"result\":${result_json}}"
+}
+
+// Build a JSON-RPC notification.
+pub fn make_notification(method: str, params_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"${method}\",\"params\":${params_json}}"
+}

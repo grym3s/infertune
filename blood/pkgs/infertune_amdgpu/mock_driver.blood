@@ -1,0 +1,239 @@
+namespace infertune_amdgpu
+
+// Stateful dynamic GPU emulator for --mock mode (2 realistic GPUs).
+// Port of daemon/drivers/mock_driver.py with thermal/load/fan model.
+
+@derive(std.Eq)
+pub struct MockGpuState {
+    pub pci_addr: str,
+    pub card_name: str,
+    pub device_id: u16,
+    pub is_igpu: bool,
+    pub runtime_suspended: bool,
+    pub power_cap_w: f64,
+    pub power_cap_min_w: f64,
+    pub power_cap_max_w: f64,
+    pub voltage_offset_mv: i64,
+    pub clock_offset_mhz: i64,
+    pub fan_mode: str,
+    pub fan_pwm_pct: i64,
+    pub fan_curve: Vec<Vec<f64>>,
+    pub junction_c: f64,
+    pub edge_c: f64,
+    pub busy_pct: f64,
+    pub vram_used_mb: u64,
+    pub vram_total_mb: u64,
+    pub gfx_clock_mhz: u64,
+    pub mem_clock_mhz: u64,
+}
+
+@derive(std.Eq)
+pub struct MockDriverState {
+    pub gpus: Vec<MockGpuState>,
+    pub tick_count: u64,
+}
+
+// Create a fresh mock driver state with R9700 dGPU + 8060S iGPU.
+pub fn new_mock_state() -> MockDriverState {
+    let r9700 = MockGpuState {
+        pci_addr: "0000:c7:00.0".clone(),
+        card_name: "AMD Radeon AI PRO R9700".clone(),
+        device_id: 0x7551,
+        is_igpu: false,
+        runtime_suspended: false,
+        power_cap_w: 300.0,
+        power_cap_min_w: 100.0,
+        power_cap_max_w: 450.0,
+        voltage_offset_mv: 0,
+        clock_offset_mhz: 0,
+        fan_mode: "auto".clone(),
+        fan_pwm_pct: 0,
+        fan_curve: Vec.new<Vec<f64>>(),
+        junction_c: 45.0,
+        edge_c: 40.0,
+        busy_pct: 0.0,
+        vram_used_mb: 1024,
+        vram_total_mb: 32768,
+        gfx_clock_mhz: 2400,
+        mem_clock_mhz: 2500,
+    }
+    
+    let igpu = MockGpuState {
+        pci_addr: "0000:c9:00.0".clone(),
+        card_name: "AMD Radeon 8060S Graphics".clone(),
+        device_id: 0x1586,
+        is_igpu: true,
+        runtime_suspended: false,
+        power_cap_w: 45.0,
+        power_cap_min_w: 15.0,
+        power_cap_max_w: 80.0,
+        voltage_offset_mv: 0,
+        clock_offset_mhz: 0,
+        fan_mode: "auto".clone(),
+        fan_pwm_pct: 0,
+        fan_curve: Vec.new<Vec<f64>>(),
+        junction_c: 38.0,
+        edge_c: 35.0,
+        busy_pct: 0.0,
+        vram_used_mb: 512,
+        vram_total_mb: 8192,
+        gfx_clock_mhz: 1200,
+        mem_clock_mhz: 1600,
+    }
+    
+    let gpus = Vec.new<MockGpuState>()
+    gpus.push(r9700)
+    gpus.push(igpu)
+    
+    MockDriverState {
+        gpus: gpus,
+        tick_count: 0,
+    }
+}
+
+// Get a mutable reference to a GPU by index.
+pub fn get_gpu(mut state: MockDriverState, idx: u64) -> Option<MockGpuState> {
+    if idx < state.gpus.len() {
+        .Some(state.gpus[idx].clone())
+    } else {
+        .None
+    }
+}
+
+// Set power cap for a GPU (validates against min/max).
+pub fn set_power_cap(mut state: MockDriverState, idx: u64, watts: f64) -> Result<(), str> {
+    if idx >= state.gpus.len() {
+        return .Err("GPU index out of range")
+    }
+    let gpu = state.gpus[idx]
+    if watts < gpu.power_cap_min_w || watts > gpu.power_cap_max_w {
+        return .Err("Power cap out of range")
+    }
+    state.gpus[idx].power_cap_w = watts
+    Result<(), str>.Ok(())
+}
+
+// Set voltage offset for a GPU.
+pub fn set_voltage_offset(mut state: MockDriverState, idx: u64, mv: i64) -> Result<(), str> {
+    if idx >= state.gpus.len() {
+        return .Err("GPU index out of range")
+    }
+    if mv < -300 || mv > 0 {
+        return .Err("Voltage offset out of range")
+    }
+    state.gpus[idx].voltage_offset_mv = mv
+    Result<(), str>.Ok(())
+}
+
+// Set clock offset for a GPU.
+pub fn set_clock_offset(mut state: MockDriverState, idx: u64, mhz: i64) -> Result<(), str> {
+    if idx >= state.gpus.len() {
+        return .Err("GPU index out of range")
+    }
+    if mhz < -500 || mhz > 500 {
+        return .Err("Clock offset out of range")
+    }
+    state.gpus[idx].clock_offset_mhz = mhz
+    Result<(), str>.Ok(())
+}
+
+// Set fan mode for a GPU.
+pub fn set_fan_mode(mut state: MockDriverState, idx: u64, move mode: str) -> Result<(), str> {
+    if idx >= state.gpus.len() {
+        return .Err("GPU index out of range")
+    }
+    if mode != "auto" && mode != "manual" {
+        return .Err("Invalid fan mode")
+    }
+    state.gpus[idx].fan_mode = mode
+    Result<(), str>.Ok(())
+}
+
+// Set fan PWM percentage for a GPU (only if manual mode).
+pub fn set_fan_pwm(mut state: MockDriverState, idx: u64, pct: i64) -> Result<(), str> {
+    if idx >= state.gpus.len() {
+        return .Err("GPU index out of range")
+    }
+    if state.gpus[idx].fan_mode != "manual" {
+        return .Err("Fan not in manual mode")
+    }
+    if pct < 0 || pct > 100 {
+        return .Err("PWM out of range")
+    }
+    state.gpus[idx].fan_pwm_pct = pct
+    Result<(), str>.Ok(())
+}
+
+// Set fan curve for a GPU.
+pub fn set_fan_curve(mut state: MockDriverState, idx: u64, move curve: Vec<Vec<f64>>) -> Result<(), str> {
+    if idx >= state.gpus.len() {
+        return .Err("GPU index out of range")
+    }
+    if curve.len() < 2 {
+        return .Err("Fan curve needs at least 2 points")
+    }
+    state.gpus[idx].fan_curve = curve
+    Result<(), str>.Ok(())
+}
+
+// Reset all tuning values to defaults.
+pub fn reset_tuning(mut state: MockDriverState, idx: u64) -> Result<(), str> {
+    if idx >= state.gpus.len() {
+        return .Err("GPU index out of range")
+    }
+    let gpu = state.gpus[idx]
+    state.gpus[idx].power_cap_w = if gpu.is_igpu { 45.0 } else { 300.0 }
+    state.gpus[idx].voltage_offset_mv = 0
+    state.gpus[idx].clock_offset_mhz = 0
+    state.gpus[idx].fan_mode = "auto".clone()
+    state.gpus[idx].fan_pwm_pct = 0
+    state.gpus[idx].fan_curve = Vec.new<Vec<f64>>()
+    Result<(), str>.Ok(())
+}
+
+// Pin/unpin mock load for a GPU (simulates VRAM allocation).
+pub fn set_mock_load(mut state: MockDriverState, idx: u64, pinned: bool) -> Result<(), str> {
+    if idx >= state.gpus.len() {
+        return .Err("GPU index out of range")
+    }
+    if pinned {
+        state.gpus[idx].busy_pct = 85.0
+        state.gpus[idx].vram_used_mb = state.gpus[idx].vram_total_mb / 2
+    } else {
+        state.gpus[idx].busy_pct = 0.0
+        state.gpus[idx].vram_used_mb = if state.gpus[idx].is_igpu { 512 } else { 1024 }
+    }
+    Result<(), str>.Ok(())
+}
+
+// Advance simulation tick (updates temps, clocks, fan).
+pub fn advance_tick(mut state: MockDriverState) {
+    state.tick_count += 1
+    for i in 0..state.gpus.len() {
+        let busy = state.gpus[i].busy_pct
+        // Simple thermal model: temp rises with busy%, falls when idle
+        if busy > 50.0 {
+            state.gpus[i].junction_c += 0.5
+            state.gpus[i].edge_c += 0.3
+        } else {
+            state.gpus[i].junction_c -= 0.2
+            state.gpus[i].edge_c -= 0.1
+        }
+        // Clamp to safe range
+        if state.gpus[i].junction_c < 30.0 { state.gpus[i].junction_c = 30.0 }
+        if state.gpus[i].junction_c > 95.0 { state.gpus[i].junction_c = 95.0 }
+        if state.gpus[i].edge_c < 25.0 { state.gpus[i].edge_c = 25.0 }
+        if state.gpus[i].edge_c > 90.0 { state.gpus[i].edge_c = 90.0 }
+        
+        // Fan response (simple proportional)
+        if state.gpus[i].fan_mode == "manual" {
+            // Keep manual PWM as-is
+        } else {
+            // Auto: scale PWM with temp
+            let target_pwm = ((state.gpus[i].junction_c - 30.0) / 65.0 * 100.0).to_i64()
+            if target_pwm < 0 { target_pwm = 0 }
+            if target_pwm > 100 { target_pwm = 100 }
+            state.gpus[i].fan_pwm_pct = target_pwm
+        }
+    }
+}

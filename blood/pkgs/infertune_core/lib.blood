@@ -1,7 +1,6 @@
 /// Pure InferTune domain types, safety validators, protocol v1.0, tx, watchdog, and optimizer.
 namespace infertune_core
 
-pub const PROTOCOL_VERSION: str = "1.0"
 pub const DAEMON_VERSION: str = "1.0.0"
 
 test "protocol version is 1.0" {

@@ -1,0 +1,193 @@
+// Plain data types for InferTune (no external crates, no host IO).
+// Ports rust/crates/infertune-core/src/lib.rs exactly.
+
+namespace infertune_core
+
+@derive(std.Json)
+pub struct PowerCapRange {
+    pub min_w: u64,
+    pub max_w: u64,
+    pub default_w: u64,
+}
+
+@derive(std.Json)
+pub struct GpuInfo {
+    pub pci_addr: str,
+    pub vendor_id: u16,
+    pub device_id: u16,
+    pub subsystem_vendor: Option<u16>,
+    pub subsystem_device: Option<u16>,
+    pub card_name: str,
+    pub product_name: Option<str>,
+    pub is_igpu: bool,
+}
+
+@derive(std.Json)
+pub struct GpuSupports {
+    pub power_cap: bool,
+    pub voltage_offset: bool,
+    pub clock_offset: bool,
+    pub fan_control: bool,
+    pub runtime_pm: bool,
+}
+
+@derive(std.Json)
+pub struct GpuCapabilities {
+    pub card_name: str,
+    pub od_clk_voltage: bool,
+    pub power_cap: bool,
+    pub power_cap_range: Option<PowerCapRange>,
+    pub fan_speed_curve: bool,
+    pub fan_auto: bool,
+    pub fan_input: bool,
+    pub gpu_metrics: bool,
+    pub gpu_metrics_version: Option<u8>,
+    pub dpm_states: bool,
+}
+
+@derive(std.Json)
+pub struct Range {
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    pub default: Option<f64>,
+}
+
+@derive(std.Json)
+pub struct TempLimits {
+    pub max_safe: f64,
+    pub emergency: f64,
+}
+
+@derive(std.Json)
+pub struct Limits {
+    pub gpu: str,
+    pub power_cap_w: Range,
+    pub voltage_offset_mv: Range,
+    pub clock_offset_mhz: Option<Range>,
+    pub fan_pwm_pct: Range,
+    pub temp_c: TempLimits,
+    pub source: str,
+    pub unknown_reasons: std.Map<str, str>,
+}
+
+@derive(std.Json)
+pub struct FanState {
+    pub mode: str,
+    pub pwm_pct: Option<i64>,
+    pub curve: Option<Vec<Vec<f64>>>,
+}
+
+@derive(std.Json)
+pub struct RuntimePmState {
+    pub status: str,
+    pub control: Option<str>,
+}
+
+@derive(std.Json)
+pub struct GpuState {
+    pub gpu: str,
+    pub power_cap_w: Option<f64>,
+    pub voltage_offset_mv: Option<i64>,
+    pub clock_offset_mhz: Option<i64>,
+    pub fan: FanState,
+    pub profile: Option<str>,
+    pub runtime_pm: RuntimePmState,
+    pub stock: bool,
+    pub ts: f64,
+    pub verified_at: Option<str>,
+}
+
+@derive(std.Json)
+pub struct TempSample {
+    pub junction: Option<f64>,
+    pub edge: Option<f64>,
+    pub memory: Option<f64>,
+}
+
+@derive(std.Json)
+pub struct ClockSample {
+    pub gfx: Option<f64>,
+    pub mem: Option<f64>,
+}
+
+@derive(std.Json)
+pub struct TelemetrySample {
+    pub gpu: str,
+    pub ts: f64,
+    pub awake: bool,
+    pub temp_c: TempSample,
+    pub power_w: Option<f64>,
+    pub fan_rpm: Option<f64>,
+    pub fan_pwm_pct: Option<f64>,
+    pub clock_mhz: ClockSample,
+    pub busy_pct: Option<f64>,
+    pub vram_used_mb: Option<f64>,
+    pub voltage_mv: Option<f64>,
+    pub stale_s: f64,
+    pub read_deferred_reason: Option<str>,
+    pub fan_control: Option<str>,
+}
+
+@derive(std.Json)
+pub struct ProfileProvenance {
+    pub source: Option<str>,
+    pub timestamp: Option<str>,
+    pub score_key: Option<str>,
+    pub score_value: Option<f64>,
+    pub note: Option<str>,
+}
+
+@derive(std.Json)
+pub struct Profile {
+    pub name: str,
+    pub description: str,
+    pub power_cap_w: Option<f64>,
+    pub voltage_offset_mv: Option<i64>,
+    pub clock_offset_mhz: Option<i64>,
+    pub fan: Option<FanState>,
+    pub created: str,
+    pub source: str,
+    pub provenance: Option<ProfileProvenance>,
+}
+
+@derive(std.Json)
+pub struct AutoSwitchRule {
+    pub process: str,
+    pub profile: str,
+    pub enabled: bool,
+}
+
+@derive(std.Json)
+pub struct WatchdogState {
+    pub armed: bool,
+    pub last_event: Option<str>,
+}
+
+@derive(std.Json)
+pub struct DaemonStatus {
+    pub uptime_s: f64,
+    pub connections: u64,
+    pub driver: str,
+    pub gpus: Vec<str>,
+    pub watchdog: WatchdogState,
+    pub applied: std.Map<str, GpuState>,
+}
+
+@derive(std.Json)
+pub struct TempReading {
+    pub name: str,
+    pub value_i64: i64,
+}
+
+@derive(std.Json)
+pub struct Telemetry {
+    pub card_name: str,
+    pub runtime_suspended: bool,
+    pub temps: Vec<TempReading>,
+    pub gfx_clock_mhz: Option<u64>,
+    pub mclk_mhz: Option<u64>,
+    pub power_w: Option<f64>,
+    pub vram_used: Option<u64>,
+    pub vram_total: Option<u64>,
+    pub fan_rpm: Option<u64>,
+}
