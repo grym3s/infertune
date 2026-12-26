@@ -1,0 +1,15 @@
+/// InferTune Blood TUI (whole-cell retained-frame TUI via pkg/tui).
+namespace infertune_tui
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("infertune-tui-blood ${infertune_core.DAEMON_VERSION}\n")?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1,
+    }
+}
+
+test "tui sees core version" {
+    assert infertune_core.DAEMON_VERSION == "1.0.0"
+}

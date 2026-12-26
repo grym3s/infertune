@@ -8,3 +8,5 @@ dist/
 .worktrees/
 _archive/
 .venv
+blood/target/
+blood/.blood/

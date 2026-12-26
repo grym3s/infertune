@@ -1,0 +1,15 @@
+/// InferTune Blood daemon (protocol v1.0 over UNIX socket).
+namespace infertuned
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("infertuned-blood ${infertune_core.DAEMON_VERSION}\n")?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1,
+    }
+}
+
+test "daemon sees core protocol version" {
+    assert infertune_core.PROTOCOL_VERSION == "1.0"
+}

@@ -1,0 +1,8 @@
+Package {
+    name: "infertune_amdgpu"
+    version: "0.1.0"
+    caps: [.Fs, .Clock]
+    deps: [
+        Dep { name: "infertune_core", source: .Path { path: "../infertune_core" }, caps: [] }
+    ]
+}

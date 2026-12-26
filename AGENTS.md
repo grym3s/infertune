@@ -9,6 +9,7 @@ the release handover; a shared product identity does not imply shared code.
 ## Start here
 
 - Read `map/CLAUDE.md` for repository navigation.
+- For the Blood `v0.0.23` rewrite lane, read `blood/CONTEXT.md` and load the `blood`, `blood-systems-linux`, and `verify-infertune-blood` skills.
 - Before changing code, open `map/effects/CONTEXT.md` once that slice exists.
 - Treat code and tests as authoritative; narrative documents may be stale.
 - Never implement from a ghost worktree or an aspirational roadmap item

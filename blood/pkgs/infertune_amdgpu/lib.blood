@@ -1,0 +1,8 @@
+/// PM-safe Linux AMDGPU sysfs/hwmon/OD discovery, telemetry, procfs VRAM, and mock driver.
+namespace infertune_amdgpu
+
+pub const AMD_VENDOR_ID: u16 = 0x1002u16
+
+test "vendor id is AMD" {
+    assert AMD_VENDOR_ID == 0x1002u16
+}

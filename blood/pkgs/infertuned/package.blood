@@ -1,0 +1,11 @@
+Package {
+    name: "infertuned"
+    version: "0.1.0"
+    entry: "infertuned.main"
+    caps: [.Fs, .Net, .Process, .Env, .Clock, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "infertune_core", source: .Path { path: "../infertune_core" }, caps: [] }
+        Dep { name: "infertune_amdgpu", source: .Path { path: "../infertune_amdgpu" }, caps: [.Fs, .Clock] }
+        Dep { name: "jsonrpc", source: .Blood }
+    ]
+}
