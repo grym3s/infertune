@@ -172,11 +172,21 @@ pub fn encode_rpc_request(id: i64, method: str, params_json: Option<str>) -> str
 pub fn rpc_roundtrip(fd: std.os.Fd, id: i64, method: str, params_json: Option<str>) -> Result<str, std.os.Errno> needs { std.os.Libc } fails { std.os.Errno } {
     let req_bytes = std.bytes.of_str(encode_rpc_request(id, method, params_json))
     std.os.write_all(fd, req_bytes.view_of())?
-    let buf = std.bytes.Bytes.with_capacity(65536)
-    loop {
-        let n = std.os.read(fd, mut buf.slice_mut(0, buf.cap()))?
-        if n == 0 { break }
-        for b in buf.view_of()[..n] { if b == b"\n"[0] { return .Ok(buf.view_of()[..buf.len()].to_str() ?? "") } }
+    let chunk = std.bytes.Bytes.new()
+    for _ in 0u64..16384u64 {
+        chunk.push_byte(0u8)
+    }
+    let acc = std.bytes.Bytes.new()
+    while true {
+        let n = std.os.read(fd, mut chunk.slice_mut(0u64, 16384u64))?
+        if n == 0u64 { break }
+        acc.push_bytes(chunk.view_of()[0u64..n])
+        for i in 0u64..acc.len() {
+            if acc.byte(i) == b"\n"[0] {
+                let line = try { std.text.from_utf8_slice(acc.view_of()[0u64..i])? } catch { std.Malformed { .. } => "" }
+                return .Ok(line)
+            }
+        }
     }
     .Err(std.os.Errno { code: 0 })
 }

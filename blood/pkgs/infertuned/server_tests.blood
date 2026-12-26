@@ -1,0 +1,73 @@
+// Unit + AF_UNIX socket framing tests for server.blood.
+namespace infertuned
+
+test "handle_frame preserves request id on success and error" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state")
+        let subs = new_subscription_table()
+
+        let (ok_resp, subs2) = handle_frame(mut ctx, mut subs, 2u64, ctx.daemon_uid, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"hello\",\"params\":{}}")
+        assert ok_resp.contains("\"id\":7")
+        assert ok_resp.contains("\"protocol\":\"1.0\"")
+
+        let (err_resp, _subs3) = handle_frame(mut ctx, mut subs2, 2u64, ctx.daemon_uid, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"bogus_method\"}")
+        assert err_resp.contains("\"id\":9")
+        assert err_resp.contains("\"code\":-32601")
+
+        let (parse_err, _subs4) = handle_frame(mut ctx, mut subs, 2u64, ctx.daemon_uid, "{not valid json")
+        assert parse_err.contains("\"id\":null")
+        assert parse_err.contains("\"code\":-32700")
+    }
+}
+
+test "handle_frame wires subscribe and unsubscribe into SubscriptionTable" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state")
+        ctx.gpus.push(infertune_amdgpu.PciDevice { bdf: "0000:c7:00.0", vendor: 0x1002u16, device: 0x7551u16, class: 0x030000u32 })
+        let subs = new_subscription_table()
+
+        let (r1, subs1) = handle_frame(mut ctx, mut subs, 5u64, ctx.daemon_uid, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"subscribe\",\"params\":{\"gpu\":\"0000:c7:00.0\",\"hz\":2.0}}")
+        assert r1.contains("\"id\":1")
+        assert active_count(subs1) == 1u64
+
+        let (r2, subs2) = handle_frame(mut ctx, mut subs1, 5u64, ctx.daemon_uid, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"unsubscribe\",\"params\":{\"gpu\":\"0000:c7:00.0\"}}")
+        assert r2.contains("\"id\":2")
+        assert active_count(subs2) == 0u64
+    }
+}
+
+test "unix_pair send_raw_all and recv_raw round-trip cleanly" {
+    provide { std.os.Libc } {
+        let (a, b) = std.os.unix_pair()?
+        let a_raw = std.os.into_raw(move a)
+        let b_raw = std.os.into_raw(move b)
+
+        let payload = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\"}\n"
+        assert send_raw_all(a_raw, std.bytes.of_str(payload))
+
+        let buf = std.bytes.Bytes.new()
+        for _ in 0u64..256u64 {
+            buf.push_byte(0u8)
+        }
+        let n_res = recv_raw(b_raw, mut buf.slice_mut(0u64, 256u64))
+        let n = match n_res { .Ok(v) => v, .Err(_) => 0u64 }
+        assert n == payload.len()
+        let got = std.text.from_utf8_slice(buf.view_of()[0u64..n])?
+        assert got == payload
+
+        std.os.close_quiet(std.os.from_raw(a_raw))
+        std.os.close_quiet(std.os.from_raw(b_raw))
+    }
+}
+
+test "serve_socket unlinks socket path on immediate clean shutdown" {
+    provide { std.os.Libc, std.sys.Host } {
+        let path = "/tmp/rt-blood-server-test-cleanup.sock"
+        std.os.unlink_quiet(path)
+        let ctx = new_dispatch_context(true, "/tmp", path, "/tmp/state")
+        ctx.shutdown_requested = true
+        let res = serve_socket(path, mut ctx)
+        assert res is .Ok(_)
+        assert !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false })
+    }
+}

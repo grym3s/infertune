@@ -1,0 +1,149 @@
+// Per-connection telemetry push with adaptive cadence (SAFETY.md S2/S4).
+namespace infertuned
+
+pub const SUB_HZ_MIN: f64 = 0.1
+pub const SUB_HZ_MAX: f64 = 10.0
+pub const SUB_BACKOFF_FACTOR: u64 = 4
+
+pub struct Subscription {
+    pub client_token: u64,
+    pub gpu: str,
+    pub hz: f64,
+    pub active: bool,
+    pub last_emit_ns: u64,
+    pub idle_backoff_factor: u64,
+}
+
+pub fn new_subscription(client_token: u64, gpu: str, hz: f64) -> Subscription {
+    let clamped = clamp_hz(hz)
+    Subscription {
+        client_token,
+        gpu: gpu.clone(),
+        hz: clamped,
+        active: true,
+        last_emit_ns: 0,
+        idle_backoff_factor: 1,
+    }
+}
+
+pub fn clamp_hz(hz: f64) -> f64 {
+    if hz < SUB_HZ_MIN {
+        return SUB_HZ_MIN
+    }
+    if hz > SUB_HZ_MAX {
+        return SUB_HZ_MAX
+    }
+    hz
+}
+
+pub fn effective_interval_ns(sub: Subscription, gpu_awake: bool, gpu_idle: bool) -> u64 {
+    let base_interval = (1_000_000_000.0 / sub.hz).to_u64()
+    if !gpu_awake || gpu_idle {
+        base_interval * SUB_BACKOFF_FACTOR
+    } else {
+        base_interval
+    }
+}
+
+pub fn should_emit(sub: Subscription, now_ns: u64, gpu_awake: bool, gpu_idle: bool) -> bool {
+    if !sub.active || sub.hz <= 0.0 {
+        return false
+    }
+    let interval = effective_interval_ns(sub, gpu_awake, gpu_idle)
+    (now_ns >= sub.last_emit_ns) && ((now_ns - sub.last_emit_ns) >= interval)
+}
+
+pub fn mark_emitted(sub: Subscription, now_ns: u64, gpu_awake: bool, gpu_idle: bool) -> Subscription {
+    Subscription {
+        client_token: sub.client_token,
+        gpu: sub.gpu.clone(),
+        hz: sub.hz,
+        active: sub.active,
+        last_emit_ns: now_ns,
+        idle_backoff_factor: if gpu_awake && !gpu_idle { 1 } else { sub.idle_backoff_factor * SUB_BACKOFF_FACTOR },
+    }
+}
+
+pub fn stop_subscription(sub: Subscription) -> Subscription {
+    Subscription {
+        client_token: sub.client_token,
+        gpu: sub.gpu.clone(),
+        hz: sub.hz,
+        active: false,
+        last_emit_ns: sub.last_emit_ns,
+        idle_backoff_factor: sub.idle_backoff_factor,
+    }
+}
+
+pub fn format_telemetry_notification(payload_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"telemetry\",\"params\":${payload_json}}"
+}
+
+pub struct SubscriptionTable {
+    pub subs: Vec<Subscription>,
+}
+
+pub fn new_subscription_table() -> SubscriptionTable {
+    SubscriptionTable { subs: Vec.new<Subscription>() }
+}
+
+pub fn add_or_update(table: SubscriptionTable, sub: Subscription) -> SubscriptionTable {
+    let new_subs = Vec.new<Subscription>()
+    let replaced = false
+    for i in 0..table.subs.len() {
+        let existing = table.subs[i]
+        if existing.client_token == sub.client_token && existing.gpu == sub.gpu {
+            new_subs.push(sub.clone())
+            replaced = true
+        } else {
+            new_subs.push(existing.clone())
+        }
+    }
+    if !replaced {
+        new_subs.push(sub.clone())
+    }
+    SubscriptionTable { subs: new_subs }
+}
+
+pub fn remove_for_client(table: SubscriptionTable, token: u64) -> SubscriptionTable {
+    let kept = Vec.new<Subscription>()
+    for i in 0..table.subs.len() {
+        let s = table.subs[i]
+        if s.client_token != token {
+            kept.push(s.clone())
+        }
+    }
+    SubscriptionTable { subs: kept }
+}
+
+pub fn remove_gpu(table: SubscriptionTable, token: u64, gpu: str) -> SubscriptionTable {
+    let kept = Vec.new<Subscription>()
+    for i in 0..table.subs.len() {
+        let s = table.subs[i]
+        if !(s.client_token == token && s.gpu == gpu) {
+            kept.push(s.clone())
+        }
+    }
+    SubscriptionTable { subs: kept }
+}
+
+pub fn active_count(table: SubscriptionTable) -> u64 {
+    let count = 0u64
+    for i in 0..table.subs.len() {
+        if table.subs[i].active {
+            count += 1
+        }
+    }
+    count
+}
+
+pub fn due_subscriptions(table: SubscriptionTable, now_ns: u64, gpu_awake: bool, gpu_idle: bool) -> Vec<Subscription> {
+    let due = Vec.new<Subscription>()
+    for i in 0..table.subs.len() {
+        let s = table.subs[i]
+        if should_emit(s, now_ns, gpu_awake, gpu_idle) {
+            due.push(s.clone())
+        }
+    }
+    due
+}

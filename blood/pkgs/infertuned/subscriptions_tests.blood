@@ -1,0 +1,97 @@
+// Unit tests for subscriptions.blood adaptive telemetry push.
+namespace infertuned
+
+test "clamp_hz bounds low and high" {
+    assert clamp_hz(0.05) == SUB_HZ_MIN
+    assert clamp_hz(25.0) == SUB_HZ_MAX
+    assert clamp_hz(2.0) == 2.0
+}
+
+test "effective_interval_ns applies backoff when asleep or idle" {
+    let sub = new_subscription(1, "0000:c7:00.0", 1.0)
+    assert effective_interval_ns(sub, false, false) == 4_000_000_000
+    assert effective_interval_ns(sub, true, true) == 4_000_000_000
+    assert effective_interval_ns(sub, true, false) == 1_000_000_000
+}
+
+test "should_emit respects interval and active flag" {
+    let sub = new_subscription(1, "0000:c7:00.0", 1.0)
+    assert !should_emit(sub, 500_000_000, true, false)
+    assert should_emit(sub, 1_000_000_000, true, false)
+    let stopped = stop_subscription(sub)
+    assert !should_emit(stopped, 2_000_000_000, true, false)
+}
+
+test "mark_emitted updates timestamp and backoff factor" {
+    let sub = new_subscription(1, "0000:c7:00.0", 1.0)
+    let marked = mark_emitted(sub, 1_000_000_000, true, false)
+    assert marked.last_emit_ns == 1_000_000_000
+    assert marked.idle_backoff_factor == 1
+
+    let idle_marked = mark_emitted(sub, 2_000_000_000, true, true)
+    assert idle_marked.idle_backoff_factor == SUB_BACKOFF_FACTOR
+}
+
+test "SubscriptionTable add_or_update and remove operations" {
+    let table = new_subscription_table()
+    let s1 = new_subscription(101, "0000:c7:00.0", 1.0)
+    let s2 = new_subscription(102, "0000:c9:00.0", 2.0)
+
+    table = add_or_update(table, s1.clone())
+    table = add_or_update(table, s2.clone())
+    assert table.subs.len() == 2
+    assert active_count(table) == 2
+
+    // Update existing subscription (same token + gpu)
+    let s1_updated = Subscription { client_token: 101, gpu: "0000:c7:00.0".clone(), hz: 5.0, active: true, last_emit_ns: 99, idle_backoff_factor: 1 }
+    table = add_or_update(table, s1_updated)
+    assert table.subs.len() == 2
+    assert table.subs[0].hz == 5.0
+
+    // Remove specific GPU subscription
+    table = remove_gpu(table, 101, "0000:c7:00.0")
+    assert table.subs.len() == 1
+    assert table.subs[0].client_token == 102
+
+    // Remove all for client
+    table = remove_for_client(table, 102)
+    assert table.subs.len() == 0
+    assert active_count(table) == 0
+}
+
+test "due_subscriptions filters by time and state" {
+    let table = new_subscription_table()
+    let s1 = new_subscription(1, "0000:c7:00.0", 1.0)
+    let s2 = new_subscription(2, "0000:c9:00.0", 1.0)
+    table = add_or_update(table, s1.clone())
+    table = add_or_update(table, s2.clone())
+
+    // Advance time past interval for s1 only
+    let now = 1_000_000_000
+    let due = due_subscriptions(table, now, true, false)
+    assert due.len() == 2
+
+    // Mark s1 as emitted, check only s2 is due next tick
+    table = add_or_update(table, mark_emitted(s1, now, true, false))
+    let due_next = due_subscriptions(table, now + 500_000_000, true, false)
+    assert due_next.len() == 1
+    assert due_next[0].client_token == 2
+}
+
+test "disconnect cleanup leaves zero leaks in table" {
+    let table = new_subscription_table()
+    let s1 = new_subscription(10, "0000:c7:00.0", 1.0)
+    let s2 = new_subscription(20, "0000:c9:00.0", 1.0)
+    table = add_or_update(table, s1.clone())
+    table = add_or_update(table, s2.clone())
+
+    // Disconnect client 10
+    table = remove_for_client(table, 10)
+    assert table.subs.len() == 1
+    assert active_count(table) == 1
+
+    // Disconnect client 20
+    table = remove_for_client(table, 20)
+    assert table.subs.len() == 0
+    assert active_count(table) == 0
+}

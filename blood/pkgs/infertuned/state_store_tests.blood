@@ -1,0 +1,66 @@
+namespace infertuned
+
+test "state store round-trips a profile atomically" {
+    provide { std.sys.MemFs } {
+        let dir = "/state-roundtrip"
+        let store = new_state_store(dir)
+        let profile = infertune_core.Profile {
+            name: "balanced",
+            description: "Balanced tuning",
+            power_cap_w: .Some(250.0),
+            voltage_offset_mv: .Some(-50),
+            clock_offset_mhz: .None,
+            fan: .None,
+            created: "2026-12-26T00:00:00Z",
+            source: "unit-test",
+            provenance: .None,
+        }
+
+        assert save_profile(store, profile.clone()).is_ok()
+        let loaded = load_profiles(store)
+        assert loaded.len() == 1
+        assert loaded[0].name == "balanced"
+        assert loaded[0].power_cap_w == .Some(250.0)
+        assert loaded[0].voltage_offset_mv == .Some(-50)
+    }
+}
+
+test "state store recovers from missing profiles directory" {
+    provide { std.sys.MemFs } {
+        let store = new_state_store("/missing-state")
+        let loaded = load_profiles(store)
+        assert loaded.len() == 0
+    }
+}
+
+test "state store ignores corrupted profile files" {
+    provide { std.sys.MemFs } {
+        let dir = "/corrupt-state/profiles"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write("${dir}/broken.json", b"{not-json")?
+        let store = new_state_store("/corrupt-state")
+
+        let loaded = load_profiles(store)
+        assert loaded.len() == 0
+    }
+}
+
+test "sibling detector reports no live siblings" {
+    provide { std.sys.MemFs } {
+        let status = check_siblings()?
+        assert status.lactd == false
+        assert status.r9700_tunerd == false
+    }
+}
+
+test "sibling detector reports live lactd and r9700-tunerd sockets" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/run/tunerd")?
+        std.sys.Fs.write("/run/lactd.sock", b"")?
+        std.sys.Fs.write("/run/tunerd/tunerd.sock", b"")?
+
+        let status = check_siblings()?
+        assert status.lactd == true
+        assert status.r9700_tunerd == true
+    }
+}

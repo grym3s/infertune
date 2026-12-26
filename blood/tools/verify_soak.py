@@ -218,17 +218,24 @@ def run_soak(bin_path, mode, waves, wave_secs, warmup_secs):
         check(f"{mode}: daemon started", False, f"exit={proc.returncode}")
         return
 
-    # Warmup phase.
-    time.sleep(warmup_secs)
+    # Active warmup phase: exercise concurrent clients + fault paths before baseline.
+    warm_errs = run_wave(sock_path, max(5, warmup_secs), client_count=16)
+    if warm_errs:
+        check(f"{mode}: warmup wave clients", False, "; ".join(warm_errs[:3]))
+    time.sleep(0.25)
     baseline = sample_proc(proc.pid)
+    print(f"  {mode} post-warmup baseline: rss={baseline['vm_rss_kb']}kB fd={baseline['fd_count']} thr={baseline['thread_count']}")
 
-    # Run waves.
+    # Run repeated post-warmup waves.
     wave_samples = []
     for i in range(waves):
         errors = run_wave(sock_path, wave_secs)
         if errors:
             check(f"{mode}: wave {i+1} clients", False, "; ".join(errors[:3]))
-        wave_samples.append(sample_proc(proc.pid))
+        time.sleep(0.2)
+        s = sample_proc(proc.pid)
+        wave_samples.append(s)
+        print(f"  {mode} wave {i+1}/{waves}: rss={s['vm_rss_kb']}kB fd={s['fd_count']} thr={s['thread_count']}")
 
     # Post-soak assertions.
     final = sample_proc(proc.pid)

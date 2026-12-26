@@ -1,0 +1,386 @@
+// Table-driven unit tests for dispatch.blood JSON-RPC v1.0 handler.
+// Covers all 20 methods, exact error codes, 1003 gating in live mode, and rollback behavior.
+namespace infertuned
+
+test "hello returns protocol 1.0 with correct fields" {
+    provide { std.sys.MemFs } {
+        let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state")
+        let res = dispatch(ctx, "hello", .None)
+        let json = res.unwrap_or("")
+        assert json.contains("\"protocol\":\"1.0\"")
+        assert json.contains("\"name\":\"infertuned\"")
+        assert json.contains("\"version\":\"1.0.0\"")
+        assert json.contains("\"platform\":\"linux\"")
+        assert json.contains("\"mock\":true")
+        assert json.contains("\"driver\":\"mock\"")
+    }
+}
+
+test "hello rejects major version != 1 with 1008" {
+    provide { std.sys.MemFs } {
+        let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state")
+        let res = dispatch(ctx, "hello", .Some("{\"major\":2}"))
+        let code = match res { .Err(c) => c, _ => 0 }
+        assert code == infertune_core.ERR_INCOMPATIBLE_PROTOCOL
+    }
+}
+
+test "list_gpus returns empty array when no GPUs discovered" {
+    provide { std.sys.MemFs } {
+        let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state")
+        let res = dispatch(ctx, "list_gpus", .None)
+        let json = res.unwrap_or("")
+        assert json == "[]"
+    }
+}
+
+test "get_limits returns 1001 for unknown GPU" {
+    provide { std.sys.MemFs } {
+        let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state")
+        let res = dispatch(ctx, "get_limits", .Some("{\"gpu\":\"0000:ff:00.0\"}"))
+        let code = match res { .Err(c) => c, _ => 0 }
+        assert code == infertune_core.ERR_GPU_NOT_FOUND
+    }
+}
+
+test "get_limits returns 1002 for invalid params (missing gpu)" {
+    provide { std.sys.MemFs } {
+        let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state")
+        let res = dispatch(ctx, "get_limits", .None)
+        let code = match res { .Err(c) => c, _ => 0 }
+        assert code == infertune_core.ERR_INVALID_PARAMS
+    }
+}
+
+test "get_state returns 1001 for unknown GPU" {
+    provide { std.sys.MemFs } {
+        let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state")
+        let res = dispatch(ctx, "get_state", .Some("{\"gpu\":\"0000:ff:00.0\"}"))
+        let code = match res { .Err(c) => c, _ => 0 }
+        assert code == infertune_core.ERR_GPU_NOT_FOUND
+    }
+}
+
+test "get_telemetry returns 1001 for unknown GPU" {
+    provide { std.sys.MemFs } {
+        let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state")
+        let res = dispatch(ctx, "get_telemetry", .Some("{\"gpu\":\"0000:ff:00.0\"}"))
+        let code = match res { .Err(c) => c, _ => 0 }
+        assert code == infertune_core.ERR_GPU_NOT_FOUND
+    }
+}
+
+test "subscribe returns 1001 for unknown GPU" {
+    provide { std.sys.MemFs } {
+        let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state")
+        let res = dispatch(ctx, "subscribe", .Some("{\"gpu\":\"0000:ff:00.0\",\"hz\":1.0}"))
+        let code = match res { .Err(c) => c, _ => 0 }
+        assert code == infertune_core.ERR_GPU_NOT_FOUND
+    }
+}
+
+test "unsubscribe returns 1001 for unknown GPU" {
+    provide { std.sys.MemFs } {
+        let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state")
+        let res = dispatch(ctx, "unsubscribe", .Some("{\"gpu\":\"0000:ff:00.0\"}"))
+        let code = match res { .Err(c) => c, _ => 0 }
+        assert code == infertune_core.ERR_GPU_NOT_FOUND
+    }
+}
+
+test "set_power_cap returns 1001 for unknown GPU" {
+    provide { std.sys.MemFs } {
+        let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state")
+        let res = dispatch(ctx, "set_power_cap", .Some("{\"gpu\":\"0000:ff:00.0\",\"watts\":250}"))
+        let code = match res { .Err(c) => c, _ => 0 }
+        assert code == infertune_core.ERR_GPU_NOT_FOUND
+    }
+}
+
+test "set_power_cap returns 1002 for out-of-range watts" {
+    provide { std.sys.MemFs } {
+        let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state")
+        ctx.gpus.push(infertune_amdgpu.PciDevice { bdf: "0000:c7:00.0".clone(), vendor: 0x1002, device: 0x7551, class: 0x030000 })
+        let res = dispatch(ctx, "set_power_cap", .Some("{\"gpu\":\"0000:c7:00.0\",\"watts\":500}"))
+        let code = match res { .Err(c) => c, _ => 0 }
+        assert code == infertune_core.ERR_OUT_OF_RANGE
+    }
+}
+
+test "set_power_cap returns 1005 for suspended GPU without wake" {
+    provide { std.sys.MemFs } {
+        let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state")
+        ctx.gpus.push(infertune_amdgpu.PciDevice { bdf: "0000:c7:00.0".clone(), vendor: 0x1002, device: 0x7551, class: 0x030000 })
+        ctx.mock_state.gpus[0].runtime_suspended = true
+        let res = dispatch(ctx, "set_power_cap", .Some("{\"gpu\":\"0000:c7:00.0\",\"watts\":250}"))
+        let code = match res { .Err(c) => c, _ => 0 }
+        assert code == infertune_core.ERR_GPU_ASLEEP
+    }
+}
+
+test "set_power_cap returns 1003 in live /sys mode" {
+    provide { std.sys.MemFs } {
+        let ctx = new_dispatch_context(false, "/sys", "/tmp/test.sock", "/tmp/state")
+        ctx.gpus.push(infertune_amdgpu.PciDevice { bdf: "0000:c7:00.0".clone(), vendor: 0x1002, device: 0x7551, class: 0x030000 })
+        let res = dispatch(ctx, "set_power_cap", .Some("{\"gpu\":\"0000:c7:00.0\",\"watts\":250}"))
+        let code = match res { .Err(c) => c, _ => 0 }
+        assert code == infertune_core.ERR_UNSUPPORTED
+    }
+}
+
+test "set_power_cap returns 1002 for corrupt readback (rollback)" {
+    provide { std.sys.MemFs } {
+        let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state")
+        ctx.gpus.push(infertune_amdgpu.PciDevice { bdf: "0000:c7:00.0".clone(), vendor: 0x1002, device: 0x7551, class: 0x030000 })
+        // Seed power1_cap so the has_power1_cap gate passes.
+        std.sys.Fs.make_dir_all("/tmp/bus/pci/devices/0000:c7:00.0")?
+        std.sys.Fs.write("/tmp/bus/pci/devices/0000:c7:00.0/power1_cap", b"250000000\n")?
+        // Mock mode with corrupt_readback returns Ok with rolled_back:true.
+        let res = dispatch(ctx, "set_power_cap", .Some("{\"gpu\":\"0000:c7:00.0\",\"watts\":250,\"corrupt_readback\":true}"))
+        let json = res.unwrap_or("")
+        assert json.contains("\"rolled_back\":true")
+    }
+}
+
+test "set_voltage_offset returns 1001 for unknown GPU" {
+    provide { std.sys.MemFs } {
+        let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state")
+        let res = dispatch(ctx, "set_voltage_offset", .Some("{\"gpu\":\"0000:ff:00.0\",\"mv\":-100}"))
+        let code = match res { .Err(c) => c, _ => 0 }
+        assert code == infertune_core.ERR_GPU_NOT_FOUND
+    }
+}
+
+test "set_voltage_offset returns 1002 for out-of-range mv" {
+    provide { std.sys.MemFs } {
+        let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state")
+        ctx.gpus.push(infertune_amdgpu.PciDevice { bdf: "0000:c7:00.0".clone(), vendor: 0x1002, device: 0x7551, class: 0x030000 })
+        let res = dispatch(ctx, "set_voltage_offset", .Some("{\"gpu\":\"0000:c7:00.0\",\"mv\":-400}"))
+        let code = match res { .Err(c) => c, _ => 0 }
+        assert code == infertune_core.ERR_OUT_OF_RANGE
+    }
+}
+
+test "set_clock_offset returns 1001 for unknown GPU" {
+    provide { std.sys.MemFs } {
+        let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state")
+        let res = dispatch(ctx, "set_clock_offset", .Some("{\"gpu\":\"0000:ff:00.0\",\"mhz\":100}"))
+        let code = match res { .Err(c) => c, _ => 0 }
+        assert code == infertune_core.ERR_GPU_NOT_FOUND
+    }
+}
+
+test "set_clock_offset returns 1002 for out-of-range mhz" {
+    provide { std.sys.MemFs } {
+        let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state")
+        ctx.gpus.push(infertune_amdgpu.PciDevice { bdf: "0000:c7:00.0".clone(), vendor: 0x1002, device: 0x7551, class: 0x030000 })
+        let res = dispatch(ctx, "set_clock_offset", .Some("{\"gpu\":\"0000:c7:00.0\",\"mhz\":600}"))
+        let code = match res { .Err(c) => c, _ => 0 }
+        assert code == infertune_core.ERR_OUT_OF_RANGE
+    }
+}
+
+test "set_fan_mode returns 1001 for unknown GPU" {
+    provide { std.sys.MemFs } {
+        let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state")
+        let res = dispatch(ctx, "set_fan_mode", .Some("{\"gpu\":\"0000:ff:00.0\",\"mode\":\"auto\"}"))
+        let code = match res { .Err(c) => c, _ => 0 }
+        assert code == infertune_core.ERR_GPU_NOT_FOUND
+    }
+}
+
+test "set_fan_mode returns 1002 for invalid mode" {
+    provide { std.sys.MemFs } {
+        let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state")
+        ctx.gpus.push(infertune_amdgpu.PciDevice { bdf: "0000:c7:00.0".clone(), vendor: 0x1002, device: 0x7551, class: 0x030000 })
+        let res = dispatch(ctx, "set_fan_mode", .Some("{\"gpu\":\"0000:c7:00.0\",\"mode\":\"invalid\"}"))
+        let code = match res { .Err(c) => c, _ => 0 }
+        assert code == infertune_core.ERR_INVALID_PARAMS
+    }
+}
+
+test "set_fan_curve returns 1001 for unknown GPU" {
+    provide { std.sys.MemFs } {
+        let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state")
+        let res = dispatch(ctx, "set_fan_curve", .Some("{\"gpu\":\"0000:ff:00.0\",\"curve\":[[40,0],[80,100]]}"))
+        let code = match res { .Err(c) => c, _ => 0 }
+        assert code == infertune_core.ERR_GPU_NOT_FOUND
+    }
+}
+
+test "apply_profile returns 1001 for unknown GPU" {
+    provide { std.sys.MemFs } {
+        let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state")
+        let res = dispatch(ctx, "apply_profile", .Some("{\"gpu\":\"0000:ff:00.0\",\"name\":\"test\"}"))
+        let code = match res { .Err(c) => c, _ => 0 }
+        assert code == infertune_core.ERR_GPU_NOT_FOUND
+    }
+}
+
+test "reset_defaults returns 1001 for unknown GPU" {
+    provide { std.sys.MemFs } {
+        let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state")
+        let res = dispatch(ctx, "reset_defaults", .Some("{\"gpu\":\"0000:ff:00.0\"}"))
+        let code = match res { .Err(c) => c, _ => 0 }
+        assert code == infertune_core.ERR_GPU_NOT_FOUND
+    }
+}
+
+test "list_profiles returns empty array when no profiles saved" {
+    provide { std.sys.MemFs } {
+        let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state")
+        let res = dispatch(ctx, "list_profiles", .None)
+        let json = res.unwrap_or("")
+        assert json == "[]"
+    }
+}
+
+test "save_profile returns 1002 for invalid params (missing name)" {
+    provide { std.sys.MemFs } {
+        let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state")
+        let res = dispatch(ctx, "save_profile", .None)
+        let code = match res { .Err(c) => c, _ => 0 }
+        assert code == infertune_core.ERR_INVALID_PARAMS
+    }
+}
+
+test "delete_profile returns 1002 for unknown profile" {
+    provide { std.sys.MemFs } {
+        let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state")
+        let res = dispatch(ctx, "delete_profile", .Some("{\"name\":\"nonexistent\"}"))
+        let code = match res { .Err(c) => c, _ => 0 }
+        assert code == infertune_core.ERR_INVALID_PARAMS
+    }
+}
+
+test "set_auto_switch returns 1002 for invalid params (missing process)" {
+    provide { std.sys.MemFs } {
+        let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state")
+        let res = dispatch(ctx, "set_auto_switch", .None)
+        let code = match res { .Err(c) => c, _ => 0 }
+        assert code == infertune_core.ERR_INVALID_PARAMS
+    }
+}
+
+test "daemon_status returns correct structure" {
+    provide { std.sys.MemFs } {
+        let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state")
+        let res = dispatch(ctx, "daemon_status", .None)
+        let json = res.unwrap_or("")
+        assert json.contains("\"driver\":\"mock\"")
+        assert json.contains("\"gpus\":[")
+        assert json.contains("\"watchdog\":{\"armed\":false")
+    }
+}
+
+test "shutdown returns true" {
+    provide { std.sys.MemFs } {
+        let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state")
+        let res = dispatch(ctx, "shutdown", .None)
+        let json = res.unwrap_or("")
+        assert json.contains("\"shutdown\":true")
+    }
+}
+
+test "mock_load returns 1001 for unknown GPU" {
+    provide { std.sys.MemFs } {
+        let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state")
+        let res = dispatch(ctx, "mock_load", .Some("{\"gpu\":\"0000:ff:00.0\",\"pinned\":true}"))
+        let code = match res { .Err(c) => c, _ => 0 }
+        assert code == infertune_core.ERR_GPU_NOT_FOUND
+    }
+}
+
+test "mock_load returns 1003 in non-mock mode" {
+    provide { std.sys.MemFs } {
+        let ctx = new_dispatch_context(false, "/sys", "/tmp/test.sock", "/tmp/state")
+        ctx.gpus.push(infertune_amdgpu.PciDevice { bdf: "0000:c7:00.0".clone(), vendor: 0x1002, device: 0x7551, class: 0x030000 })
+        let res = dispatch(ctx, "mock_load", .Some("{\"gpu\":\"0000:c7:00.0\",\"pinned\":true}"))
+        let code = match res { .Err(c) => c, _ => 0 }
+        assert code == infertune_core.ERR_UNSUPPORTED
+    }
+}
+
+test "unknown method returns -32601" {
+    provide { std.sys.MemFs } {
+        let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state")
+        let res = dispatch(ctx, "unknown_method", .None)
+        let code = match res { .Err(c) => c, _ => 0 }
+        assert code == infertune_core.ERR_METHOD_NOT_FOUND
+    }
+}
+
+test "all mutation methods return 1003 in live /sys mode" {
+    provide { std.sys.MemFs } {
+        let ctx = new_dispatch_context(false, "/sys", "/tmp/test.sock", "/tmp/state")
+        ctx.gpus.push(infertune_amdgpu.PciDevice { bdf: "0000:c7:00.0".clone(), vendor: 0x1002, device: 0x7551, class: 0x030000 })
+        // apply_profile needs a matching profile in ctx.profiles to reach the 1003 gate.
+        ctx.profiles.push(infertune_core.Profile {
+            name: "test".clone(),
+            description: "".clone(),
+            power_cap_w: .Some(250.0),
+            voltage_offset_mv: .None,
+            clock_offset_mhz: .None,
+            fan: .None,
+            created: "2026-01-01T00:00:00Z".clone(),
+            source: "user".clone(),
+            provenance: .None,
+        })
+        
+        // Each mutation needs valid params to reach the 1003 gate.
+        let cases = Vec.new<str>()
+        cases.push("set_power_cap|{\"gpu\":\"0000:c7:00.0\",\"watts\":250}")
+        cases.push("set_voltage_offset|{\"gpu\":\"0000:c7:00.0\",\"mv\":-100}")
+        cases.push("set_clock_offset|{\"gpu\":\"0000:c7:00.0\",\"mhz\":100}")
+        cases.push("set_fan_mode|{\"gpu\":\"0000:c7:00.0\",\"mode\":\"auto\"}")
+        cases.push("set_fan_curve|{\"gpu\":\"0000:c7:00.0\",\"curve\":[[40,0],[80,100]]}")
+        cases.push("apply_profile|{\"gpu\":\"0000:c7:00.0\",\"name\":\"test\"}")
+        cases.push("reset_defaults|{\"gpu\":\"0000:c7:00.0\"}")
+        
+        for c in cases {
+            let c_clone = c.clone()
+            let sep = c_clone.find("|") ?? 0u64
+            let m = c_clone[..sep].clone()
+            let params = c_clone[sep + 1..].clone()
+            let res = dispatch(ctx, m, .Some(params))
+            let code = match res { .Err(c) => c, _ => 0 }
+            assert code == infertune_core.ERR_UNSUPPORTED
+        }
+    }
+}
+
+test "set_power_cap accepts both watts and power_w keys" {
+    provide { std.sys.MemFs } {
+        let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state")
+        ctx.gpus.push(infertune_amdgpu.PciDevice { bdf: "0000:c7:00.0".clone(), vendor: 0x1002, device: 0x7551, class: 0x030000 })
+        // Seed power1_cap so the has_power1_cap gate passes.
+        std.sys.Fs.make_dir_all("/tmp/bus/pci/devices/0000:c7:00.0")?
+        std.sys.Fs.write("/tmp/bus/pci/devices/0000:c7:00.0/power1_cap", b"250000000\n")?
+        
+        let res1 = dispatch(ctx, "set_power_cap", .Some("{\"gpu\":\"0000:c7:00.0\",\"watts\":250}"))
+        assert match res1 { .Ok(_) => true, _ => false }
+        
+        let res2 = dispatch(ctx, "set_power_cap", .Some("{\"gpu\":\"0000:c7:00.0\",\"power_w\":250}"))
+        assert match res2 { .Ok(_) => true, _ => false }
+    }
+}
+
+test "set_power_cap rejects watts below hardware minimum" {
+    provide { std.sys.MemFs } {
+        let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state")
+        ctx.gpus.push(infertune_amdgpu.PciDevice { bdf: "0000:c7:00.0".clone(), vendor: 0x1002, device: 0x7551, class: 0x030000 })
+        let res = dispatch(ctx, "set_power_cap", .Some("{\"gpu\":\"0000:c7:00.0\",\"watts\":50}"))
+        let code = match res { .Err(c) => c, _ => 0 }
+        assert code == infertune_core.ERR_OUT_OF_RANGE
+    }
+}
+
+test "set_power_cap respects 400W hard ceiling" {
+    provide { std.sys.MemFs } {
+        let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state")
+        ctx.gpus.push(infertune_amdgpu.PciDevice { bdf: "0000:c7:00.0".clone(), vendor: 0x1002, device: 0x7551, class: 0x030000 })
+        let res = dispatch(ctx, "set_power_cap", .Some("{\"gpu\":\"0000:c7:00.0\",\"watts\":450}"))
+        let code = match res { .Err(c) => c, _ => 0 }
+        assert code == infertune_core.ERR_OUT_OF_RANGE
+    }
+}

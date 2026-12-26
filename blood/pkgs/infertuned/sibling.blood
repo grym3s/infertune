@@ -1,0 +1,17 @@
+// Read-only sibling daemon detector (lactd / r9700-tunerd).
+namespace infertuned
+
+@derive(std.Eq)
+pub struct SiblingStatus {
+    pub lactd: bool,
+    pub r9700_tunerd: bool,
+}
+
+pub fn check_siblings() -> SiblingStatus needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lactd = try { std.sys.Fs.exists("/run/lactd.sock")? } catch { std.sys.IoError { .. } => false }
+    let r9700_tunerd = try { std.sys.Fs.exists("/run/tunerd/tunerd.sock")? } catch { std.sys.IoError { .. } => false }
+    SiblingStatus {
+        lactd: lactd,
+        r9700_tunerd: r9700_tunerd,
+    }
+}

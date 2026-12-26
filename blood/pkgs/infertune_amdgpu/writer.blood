@@ -43,13 +43,12 @@ pub fn write_power_cap(writer: SysfsWriter, path: str, uw: u64) -> Result<(), st
         return Result<(), str>.Ok(())
     }
     
-    // Fake-sysfs mode: write to path using Fs.open + Fs.write_all (NOT atomic rename)
+    // Fake-sysfs mode: write ASCII microwatts in-place using Fs.open(.Truncate) + Fs.write_all (NOT atomic rename).
     try {
-        let fd = std.sys.Fs.open(path, .WriteOnly)?
+        let fd = std.sys.Fs.open(path, .Truncate)?
         defer std.sys.Fs.close_quiet(move fd)
-        let bytes = std.bytes.Bytes.new()
-        bytes.push_u64(uw)
-        std.sys.Fs.write_all(fd, bytes.view_of())?
+        let text = "${std.text.show(uw)}\n"
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
         return Result<(), str>.Ok(())
     } catch {
         std.sys.IoError { .. } => .Err("Failed to write power cap"),

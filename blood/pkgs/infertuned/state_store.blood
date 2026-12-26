@@ -1,0 +1,70 @@
+// Atomic JSON profile/state persistence under --state-dir.
+namespace infertuned
+
+@derive(std.Json)
+pub struct StateStore {
+    pub state_dir: str,
+    pub profiles: Vec<infertune_core.Profile>,
+}
+
+pub fn new_state_store(state_dir: str) -> StateStore {
+    StateStore {
+        state_dir: state_dir.clone(),
+        profiles: Vec.new<infertune_core.Profile>(),
+    }
+}
+
+pub fn load_profiles(store: StateStore) -> Vec<infertune_core.Profile> needs { std.sys.Fs } {
+    let dir = "${store.state_dir}/profiles"
+    let dir_exists = try { std.sys.Fs.exists(dir)? } catch { std.sys.IoError { .. } => false }
+    if !dir_exists {
+        return Vec.new<infertune_core.Profile>()
+    }
+
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+    let profiles = Vec.new<infertune_core.Profile>()
+    for entry in entries {
+        if entry.kind != .File || !entry.name.ends_with(".json") {
+            continue
+        }
+        let path = "${dir}/${entry.name}"
+        let text = try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { .. } => "",
+            std.Malformed { .. } => "",
+        }
+        if text.is_empty() {
+            continue
+        }
+        let profile = try { std.json.decode<infertune_core.Profile>(text)? } catch {
+            std.json.Bad { .. } => continue,
+        }
+        profiles.push(profile)
+    }
+    profiles
+}
+
+pub fn save_profile(store: StateStore, move prof: infertune_core.Profile) -> Result<(), str> needs { std.sys.Fs } {
+    let dir = "${store.state_dir}/profiles"
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { .. } => return .Err("Failed to create profile directory"),
+    }
+    let path = "${dir}/${prof.name}.json"
+    let encoded = std.json.encode(prof)
+    try { std.sys.Fs.write_atomic(path, std.bytes.of_str(encoded))? } catch {
+        std.sys.IoError { .. } => return .Err("Failed to save profile"),
+    }
+    .Ok(())
+}
+
+pub fn delete_profile(store: StateStore, name: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let path = "${store.state_dir}/profiles/${name}.json"
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if exists {
+        try { std.sys.Fs.remove(path)? } catch {
+            std.sys.IoError { .. } => return .Err("Failed to delete profile"),
+        }
+        .Ok(true)
+    } else {
+        .Ok(false)
+    }
+}

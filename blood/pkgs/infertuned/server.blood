@@ -1,0 +1,400 @@
+// Single-threaded non-blocking AF_UNIX server using std.sys.Poll + std.sys.Signals.
+// Constant 1 thread, zero FD leaks, MSG_NOSIGNAL writes, and per-client telemetry push.
+namespace infertuned
+
+pub const MAX_REQUEST_BYTES: u64 = 1_048_576u64
+priv const LISTENER_TOKEN: u64 = 0u64
+priv const POLL_TIMEOUT_NS: u64 = 100_000_000u64
+
+priv struct ClientConn {
+    pub raw_fd: i32,
+    pub token: u64,
+    pub peer_uid: u32,
+    pub read_buf: std.bytes.Bytes,
+    pub closed: bool,
+}
+
+priv fn recv_raw(raw_fd: i32, mut buf: [u8]) -> Result<u64, std.os.Errno> needs { std.os.Libc } {
+    let fd = std.os.from_raw(raw_fd)
+    let r: Result<u64, std.os.Errno> = try { .Ok(std.os.recv(fd, mut buf)?) } catch { std.os.Errno { code } => .Err(std.os.Errno { code }) }
+    let _ = std.os.into_raw(move fd)
+    r
+}
+
+priv fn send_raw_all(raw_fd: i32, bytes: [u8]) -> bool needs { std.os.Libc } {
+    let fd = std.os.from_raw(raw_fd)
+    let total = bytes.len
+    let at: u64 = 0u64
+    let retries: u64 = 0u64
+    let ok = true
+    while at < total {
+        let tail: [u8] = bytes[at..total]
+        let step: Result<u64, std.os.Errno> = try { .Ok(std.os.send(fd, tail)?) } catch { std.os.Errno { code } => .Err(std.os.Errno { code }) }
+        match step {
+            .Ok(n) => {
+                if n == 0u64 {
+                    ok = false
+                    break
+                }
+                at += n
+            },
+            .Err(e) => {
+                if e.code == std.os.EAGAIN && retries < 20u64 {
+                    retries += 1u64
+                } else {
+                    ok = false
+                    break
+                }
+            },
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    ok
+}
+
+priv fn close_raw_fd(mut poller: std.sys.Poller, raw_fd: i32) needs { std.os.Libc, std.sys.Poll } {
+    let _ = try { std.sys.Poll.deregister(mut poller, raw_fd)? } catch { std.sys.IoError { .. } => () }
+    std.os.close_quiet(std.os.from_raw(raw_fd))
+}
+
+priv fn find_client_by_token(clients: Vec<ClientConn>, token: u64) -> Option<u64> {
+    for i in 0..clients.len() {
+        if clients[i].token == token && !clients[i].closed {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn count_open_clients(clients: Vec<ClientConn>) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..clients.len() {
+        if !clients[i].closed {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn error_message_for(code: i32) -> str {
+    match code {
+        infertune_core.ERR_PARSE_ERROR => "Parse error",
+        infertune_core.ERR_METHOD_NOT_FOUND => "Method not found",
+        infertune_core.ERR_INVALID_PARAMS => "Invalid params",
+        infertune_core.ERR_GPU_NOT_FOUND => "GPU not found",
+        infertune_core.ERR_OUT_OF_RANGE => "Out of range",
+        infertune_core.ERR_UNSUPPORTED => "Unsupported",
+        infertune_core.ERR_DRIVER_ERROR => "Driver error",
+        infertune_core.ERR_GPU_ASLEEP => "GPU asleep",
+        infertune_core.ERR_LOCKED => "Locked",
+        infertune_core.ERR_UNAUTHORIZED => "Unauthorized",
+        infertune_core.ERR_INCOMPATIBLE_PROTOCOL => "Incompatible protocol",
+        _ => "Internal error",
+    }
+}
+
+priv fn make_error_response(id_opt: Option<i64>, code: i32, msg: str) -> str {
+    let id_str = if id_opt is .Some(v) { std.text.show(v) } else { "null" }
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_str},\"error\":{\"code\":${std.text.show(code)},\"message\":\"${msg}\"}}"
+}
+
+priv fn extract_req_id(id: jsonrpc.Id) -> i64 {
+    match id {
+        .Int { value } => value,
+        _ => 0i64,
+    }
+}
+
+priv fn handle_frame(
+    mut ctx: DispatchContext,
+    mut subs: SubscriptionTable,
+    client_token: u64,
+    peer_uid: u32,
+    line: str,
+) -> (str, SubscriptionTable) needs { std.sys.Fs, std.sys.Clock } {
+    let parsed: Result<jsonrpc.Incoming, ()> = try { .Ok(jsonrpc.parse_incoming(line)?) } catch { jsonrpc.Error { .. } => .Err(()) }
+    match parsed {
+        .Ok(.Single { item: .Request { request: req } }) => {
+            let id_val = extract_req_id(req.id)
+            let method = req.method.clone()
+            let params_opt = req.params.clone()
+            let dispatch_res = dispatch_mut(mut ctx, method.clone(), params_opt.clone(), peer_uid)
+            match dispatch_res {
+                .Ok(result_json) => {
+                    let next_subs = subs.clone()
+                    if method == infertune_core.METHOD_SUBSCRIBE {
+                        if params_opt is .Some(p) {
+                            let c = std.json.Cursor.new(std.bytes.of_str(p))
+                            let gpu = try { c.opt_str("gpu")? } catch { std.json.Bad { .. } => .None }
+                            let hz = try { c.opt_f64("hz")? } catch { std.json.Bad { .. } => .None }
+                            if gpu is .Some(g) {
+                                let sub = new_subscription(client_token, g, hz ?? 1.0)
+                                next_subs = add_or_update(next_subs, sub)
+                            }
+                        }
+                    } else if method == infertune_core.METHOD_UNSUBSCRIBE {
+                        if params_opt is .Some(p) {
+                            let c = std.json.Cursor.new(std.bytes.of_str(p))
+                            let gpu = try { c.opt_str("gpu")? } catch { std.json.Bad { .. } => .None }
+                            if gpu is .Some(g) {
+                                next_subs = remove_gpu(next_subs, client_token, g)
+                            }
+                        }
+                    }
+                    (infertune_core.make_result(id_val, result_json), next_subs)
+                },
+                .Err(code) => (make_error_response(.Some(id_val), code, error_message_for(code)), subs.clone()),
+            }
+        },
+        _ => (make_error_response(.None, infertune_core.ERR_PARSE_ERROR, "Parse error"), subs.clone()),
+    }
+}
+
+pub fn serve_socket(socket_path: str, mut ctx: DispatchContext) -> std.Result<(), str> needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Signals } {
+    std.os.unlink_quiet(socket_path)
+
+    let listener_res: Result<std.os.Fd, std.os.Errno> = try { .Ok(std.os.unix_listen_with_mode(socket_path, 64, 0o600u32)?) } catch { std.os.Errno { code } => .Err(std.os.Errno { code }) }
+    let .Ok(listener) = listener_res else {
+        return .Err("failed to listen on UNIX socket")
+    }
+    defer std.os.close_quiet(move listener)
+
+    let _ = try { std.os.set_nonblocking(listener)? } catch { std.os.Errno { .. } => () }
+
+    let poller_res: Result<std.sys.Poller, ()> = try { .Ok(std.sys.Poll.open()?) } catch { std.sys.IoError { .. } => .Err(()) }
+    let .Ok(poller) = poller_res else {
+        std.os.unlink_quiet(socket_path)
+        return .Err("failed to open Poll queue")
+    }
+
+    let reg_ok = try {
+        std.sys.Poll.register(mut poller, listener.borrow().raw_fd(), std.sys.Token { raw: LISTENER_TOKEN }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !reg_ok {
+        let _ = try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => () }
+        std.os.unlink_quiet(socket_path)
+        return .Err("failed to register listener fd")
+    }
+
+    let sigs = Vec.new<std.sys.Signal>()
+    sigs.push(.Term)
+    sigs.push(.Int)
+    let watcher_res: Result<std.sys.SignalWatcher, ()> = try { .Ok(std.sys.Signals.open(sigs)?) } catch { std.sys.IoError { .. } => .Err(()) }
+    let .Ok(watcher) = watcher_res else {
+        let _ = try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => () }
+        std.os.unlink_quiet(socket_path)
+        return .Err("failed to install signal watcher")
+    }
+
+    let clients = Vec.new<ClientConn>()
+    let subs = new_subscription_table()
+    let events = Vec.new<std.sys.PollEvent>()
+    let next_token: u64 = 2u64
+    let scratch = std.bytes.Bytes.new()
+    for _ in 0u64..16384u64 {
+        scratch.push_byte(0u8)
+    }
+
+    let running = true
+    while running && !ctx.shutdown_requested {
+        // Check for SIGTERM/SIGINT before waiting.
+        let sig_pre = try { std.sys.Signals.try_recv(watcher)? } catch { std.sys.IoError { .. } => .None }
+        if sig_pre is .Some(_) {
+            running = false
+            break
+        }
+
+        let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(POLL_TIMEOUT_NS))? } catch { std.sys.IoError { .. } => 0u64 }
+
+        let sig_post = try { std.sys.Signals.try_recv(watcher)? } catch { std.sys.IoError { .. } => .None }
+        if sig_post is .Some(_) {
+            running = false
+            break
+        }
+
+        for ev_i in 0..events.len() {
+            let ev = events[ev_i]
+            if ev.token.raw == LISTENER_TOKEN {
+                // Accept all pending client connections.
+                while true {
+                    let acc: Result<std.os.Fd, std.os.Errno> = try { .Ok(std.os.accept_nonblocking(listener)?) } catch { std.os.Errno { code } => .Err(std.os.Errno { code }) }
+                    match acc {
+                        .Ok(cfd) => {
+                            let uid = try { std.os.unix_peer(cfd)?.uid() } catch { std.os.Errno { .. } => ctx.daemon_uid }
+                            let raw_fd = std.os.into_raw(move cfd)
+                            let tok = next_token
+                            next_token += 1u64
+                            let creg = try {
+                                std.sys.Poll.register(mut poller, raw_fd, std.sys.Token { raw: tok }, std.sys.Interest.of(.Readable))?
+                                true
+                            } catch {
+                                std.sys.IoError { .. } => false,
+                            }
+                            if creg {
+                                clients.push(ClientConn {
+                                    raw_fd: raw_fd,
+                                    token: tok,
+                                    peer_uid: uid,
+                                    read_buf: std.bytes.Bytes.new(),
+                                    closed: false,
+                                })
+                                ctx.active_connections = count_open_clients(clients)
+                            } else {
+                                std.os.close_quiet(std.os.from_raw(raw_fd))
+                            }
+                        },
+                        .Err(_) => break,
+                    }
+                }
+            } else {
+                let cidx_opt = find_client_by_token(clients, ev.token.raw)
+                if cidx_opt is .Some(cidx) {
+                    let drop_client = ev.error
+                    if !drop_client {
+                        while true {
+                            let rres = recv_raw(clients[cidx].raw_fd, mut scratch.slice_mut(0u64, 16384u64))
+                            match rres {
+                                .Ok(n) => {
+                                    if n == 0u64 {
+                                        drop_client = true
+                                        break
+                                    }
+                                    if clients[cidx].read_buf.len() + n > MAX_REQUEST_BYTES {
+                                        let err = make_error_response(.None, infertune_core.ERR_PARSE_ERROR, "Frame too large")
+                                        let _ = send_raw_all(clients[cidx].raw_fd, std.bytes.of_str("${err}\n"))
+                                        drop_client = true
+                                        break
+                                    }
+                                    clients[cidx].read_buf.push_bytes(scratch.view_of()[0u64..n])
+                                },
+                                .Err(e) => {
+                                    if e.code != std.os.EAGAIN {
+                                        drop_client = true
+                                    }
+                                    break
+                                },
+                            }
+                        }
+                    }
+
+                    // Drain all complete newline-terminated frames.
+                    if !drop_client {
+                        let pos: u64 = 0u64
+                        let blen = clients[cidx].read_buf.len()
+                        while pos < blen {
+                            let nl_idx: Option<u64> = .None
+                            for k in pos..blen {
+                                if clients[cidx].read_buf.byte(k) == b"\n"[0] {
+                                    nl_idx = .Some(k)
+                                    break
+                                }
+                            }
+                            if nl_idx is .Some(end_i) {
+                                let line_res: Result<str, ()> = try {
+                                    .Ok(std.text.from_utf8_slice(clients[cidx].read_buf.view_of()[pos..end_i])?)
+                                } catch {
+                                    std.Malformed { .. } => .Err(()),
+                                }
+                                pos = end_i + 1u64
+                                let reply_str = match line_res {
+                                    .Ok(line_str) => {
+                                        let (resp, next_subs) = handle_frame(mut ctx, mut subs, clients[cidx].token, clients[cidx].peer_uid, line_str)
+                                        subs = next_subs
+                                        resp
+                                    },
+                                    .Err(_) => make_error_response(.None, infertune_core.ERR_PARSE_ERROR, "Invalid UTF-8"),
+                                }
+                                let sent = send_raw_all(clients[cidx].raw_fd, std.bytes.of_str("${reply_str}\n"))
+                                if !sent {
+                                    drop_client = true
+                                    break
+                                }
+                            } else {
+                                break
+                            }
+                        }
+                        if pos > 0u64 && !drop_client {
+                            let rem = std.bytes.Bytes.new()
+                            if pos < blen {
+                                rem.push_bytes(clients[cidx].read_buf.view_of()[pos..blen])
+                            }
+                            clients[cidx].read_buf = rem
+                        }
+                    }
+
+                    if drop_client || ev.hangup {
+                        if !clients[cidx].closed {
+                            let fd_num = clients[cidx].raw_fd
+                            let tok_num = clients[cidx].token
+                            clients[cidx].closed = true
+                            clients[cidx].read_buf = std.bytes.Bytes.new()
+                            close_raw_fd(mut poller, fd_num)
+                            subs = remove_for_client(subs, tok_num)
+                            ctx.active_connections = count_open_clients(clients)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compact closed client entries so Vec never grows unbounded across soak waves.
+        let had_closed = false
+        let live_clients = Vec.new<ClientConn>()
+        for i in 0..clients.len() {
+            if !clients[i].closed {
+                live_clients.push(clients[i].clone())
+            } else {
+                had_closed = true
+            }
+        }
+        clients = live_clients
+        ctx.active_connections = clients.len()
+        if had_closed && clients.len() == 0u64 {
+            let _ = std.mem.trim_heap()
+        }
+
+        // Emit due telemetry subscription notifications.
+        let now_ns = std.sys.Clock.now()
+        let updated_subs = Vec.new<Subscription>()
+        for s_i in 0..subs.subs.len() {
+            let sub = subs.subs[s_i]
+            let awake = is_gpu_awake(ctx, sub.gpu)
+            if should_emit(sub, now_ns, awake, false) {
+                let cidx_opt = find_client_by_token(clients, sub.client_token)
+                if cidx_opt is .Some(cidx) {
+                    let tel_res = build_telemetry_json(ctx, sub.gpu)
+                    if tel_res is .Ok(payload) {
+                        let frame = "${format_telemetry_notification(payload)}\n"
+                        let sent = send_raw_all(clients[cidx].raw_fd, std.bytes.of_str(frame))
+                        if sent {
+                            updated_subs.push(mark_emitted(sub, now_ns, awake, false))
+                        } else {
+                            let fd_num = clients[cidx].raw_fd
+                            clients[cidx].closed = true
+                            close_raw_fd(mut poller, fd_num)
+                        }
+                    } else {
+                        updated_subs.push(mark_emitted(sub, now_ns, awake, false))
+                    }
+                }
+            } else {
+                updated_subs.push(sub.clone())
+            }
+        }
+        subs = SubscriptionTable { subs: updated_subs }
+    }
+
+    // Clean shutdown: close all clients, poller, signal watcher, and unlink socket.
+    for i in 0..clients.len() {
+        if !clients[i].closed {
+            close_raw_fd(mut poller, clients[i].raw_fd)
+        }
+    }
+    let _ = try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => () }
+    let _ = try { std.sys.Signals.close(move watcher)? } catch { std.sys.IoError { .. } => () }
+    std.os.unlink_quiet(socket_path)
+    .Ok(())
+}

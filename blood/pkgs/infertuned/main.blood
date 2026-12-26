@@ -1,12 +1,72 @@
-/// InferTune Blood daemon (protocol v1.0 over UNIX socket).
+// infertuned entry point: parse CLI flags, run read-only sibling check, initialize state, serve AF_UNIX socket.
 namespace infertuned
 
-pub fn main() -> u8 needs { std.sys.Stdio } {
-    try {
-        std.sys.Stdio.write_out("infertuned-blood ${infertune_core.DAEMON_VERSION}\n")?
-        0
-    } catch {
-        std.sys.IoError { .. } => 1,
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Poll, std.sys.Signals } {
+    let args = std.os.args()
+    let socket_path = "/tmp/rt-blood.sock"
+    let sysfs_root = "/sys"
+    let mock_mode = false
+    let state_dir = "/tmp/infertuned-state"
+
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--socket" && i + 1u64 < args.len() {
+            socket_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if args[i] == "--sysfs-root" && i + 1u64 < args.len() {
+            sysfs_root = args[i + 1u64].clone()
+            i += 2u64
+        } else if args[i] == "--state-dir" && i + 1u64 < args.len() {
+            state_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if args[i] == "--interval-secs" && i + 1u64 < args.len() {
+            // Reserved for future telemetry cadence tuning; ignored in v1.0.
+            i += 2u64
+        } else if args[i] == "--log-level" && i + 1u64 < args.len() {
+            // Reserved for future structured logging; ignored in v1.0.
+            i += 2u64
+        } else if args[i] == "--mock" {
+            mock_mode = true
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+
+    // Read-only sibling probe (non-fatal): detects lactd / r9700-tunerd presence.
+    let _siblings = try { check_siblings()? } catch { std.sys.IoError { .. } => SiblingStatus { lactd: false, r9700_tunerd: false } }
+
+    let ctx = new_dispatch_context(mock_mode, sysfs_root, socket_path, state_dir)
+    ctx.start_ns = std.sys.Clock.now()
+
+    let store = new_state_store(state_dir)
+    ctx.profiles = load_profiles(store)
+
+    if mock_mode {
+        // Initialize built-in mock driver state when --mock is set.
+        for g_i in 0..ctx.mock_state.gpus.len() {
+            let g = ctx.mock_state.gpus[g_i]
+            ctx.gpus.push(infertune_amdgpu.PciDevice {
+                bdf: g.pci_addr.clone(),
+                vendor: infertune_amdgpu.AMD_VENDOR,
+                device: g.device_id,
+                class: 0x030000u32,
+            })
+        }
+    } else {
+        // Discover live AMD GPUs from ${sysfs_root}/bus/pci/devices.
+        let discovered = infertune_amdgpu.discover_pci_gpus(sysfs_root)
+        for dev in discovered {
+            ctx.gpus.push(dev.clone())
+        }
+    }
+
+    match serve_socket(socket_path.clone(), mut ctx) {
+        .Ok(()) => 0u8,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("infertuned: ${e}")
+            1u8
+        },
     }
 }
 
