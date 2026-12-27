@@ -6,6 +6,7 @@ Workspace {
         "pkgs/infertuned",
         "pkgs/infertune_cli",
         "pkgs/infertune_tui",
+        "pkgs/infertune_web",
     ]
     grants: [
         Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true }

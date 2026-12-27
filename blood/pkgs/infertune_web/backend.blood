@@ -1,0 +1,928 @@
+// Backend bridge for infertune-web-blood:
+// - --socket PATH : proxies protocol v1.0 JSON-RPC calls over AF_UNIX to infertuned-blood
+// - --mock        : built-in interactive 2-GPU simulator (safe alongside lactd)
+// - default       : direct read-only live sysfs (/sys/bus/pci/devices, zero /dev/dri, zero writes)
+namespace infertune_web
+
+pub struct WebProfile {
+    pub name: str,
+    pub description: str,
+    pub power_cap_w: Option<f64>,
+    pub voltage_offset_mv: Option<i64>,
+    pub clock_offset_mhz: Option<i64>,
+    pub fan_mode: str,
+    pub fan_pwm_pct: Option<i64>,
+    pub created: str,
+    pub source: str,
+}
+
+pub struct WebState {
+    pub mode: str,
+    pub sysfs_root: str,
+    pub socket_path: Option<str>,
+    pub mock_mode: bool,
+    pub start_ns: u64,
+    pub gpus: Vec<infertune_amdgpu.PciDevice>,
+    pub mock_state: infertune_amdgpu.MockDriverState,
+    pub profiles: Vec<WebProfile>,
+    pub active_profile: Option<str>,
+    pub rpc_seq: i64,
+}
+
+pub fn init_web_state(sysfs_root: str, socket_path: Option<str>, mock_mode: bool) -> WebState needs { std.sys.Fs, std.sys.Clock } {
+    let mode = if socket_path is .Some(_) {
+        "daemon"
+    } else if mock_mode {
+        "mock"
+    } else {
+        "live_ro"
+    }
+
+    let mock_state = infertune_amdgpu.new_mock_state()
+    // Seed a realistic default fan curve on the mock dGPU.
+    let default_curve = Vec.new<Vec<f64>>()
+    let p0 = Vec.new<f64>()
+    p0.push(35.0)
+    p0.push(25.0)
+    let p1 = Vec.new<f64>()
+    p1.push(55.0)
+    p1.push(45.0)
+    let p2 = Vec.new<f64>()
+    p2.push(72.0)
+    p2.push(70.0)
+    let p3 = Vec.new<f64>()
+    p3.push(85.0)
+    p3.push(92.0)
+    let p4 = Vec.new<f64>()
+    p4.push(92.0)
+    p4.push(100.0)
+    default_curve.push(p0)
+    default_curve.push(p1)
+    default_curve.push(p2)
+    default_curve.push(p3)
+    default_curve.push(p4)
+    if mock_state.gpus.len() > 0u64 {
+        mock_state.gpus[0u64].power_cap_min_w = 210.0
+        mock_state.gpus[0u64].power_cap_max_w = 330.0
+        mock_state.gpus[0u64].power_cap_w = 300.0
+        mock_state.gpus[0u64].fan_curve = default_curve
+    }
+
+    let gpus = Vec.new<infertune_amdgpu.PciDevice>()
+    if mock_mode {
+        for i in 0..mock_state.gpus.len() {
+            let mg = mock_state.gpus[i]
+            gpus.push(infertune_amdgpu.PciDevice {
+                bdf: mg.pci_addr.clone(),
+                vendor: infertune_amdgpu.AMD_VENDOR,
+                device: mg.device_id,
+                class: 0x030000u32,
+            })
+        }
+    } else if socket_path is .None {
+        let found = infertune_amdgpu.discover_pci_gpus(sysfs_root)
+        for d in found {
+            gpus.push(d.clone())
+        }
+    }
+
+    let profiles = Vec.new<WebProfile>()
+    profiles.push(WebProfile {
+        name: "Quiet Inference",
+        description: "240W cap + -60mV undervolt for cool, whisper-quiet sustained token generation",
+        power_cap_w: .Some(240.0),
+        voltage_offset_mv: .Some(-60i64),
+        clock_offset_mhz: .Some(0i64),
+        fan_mode: "auto",
+        fan_pwm_pct: .None,
+        created: "2026-12-26T00:00:00Z",
+        source: "builtin",
+    })
+    profiles.push(WebProfile {
+        name: "Balanced Stock",
+        description: "Factory 300W envelope with stock clocks and firmware fan curve",
+        power_cap_w: .Some(300.0),
+        voltage_offset_mv: .Some(0i64),
+        clock_offset_mhz: .Some(0i64),
+        fan_mode: "auto",
+        fan_pwm_pct: .None,
+        created: "2026-12-26T00:00:00Z",
+        source: "builtin",
+    })
+    profiles.push(WebProfile {
+        name: "Max Throughput",
+        description: "330W ceiling + -40mV undervolt + +100MHz offset for peak batch throughput",
+        power_cap_w: .Some(330.0),
+        voltage_offset_mv: .Some(-40i64),
+        clock_offset_mhz: .Some(100i64),
+        fan_mode: "curve",
+        fan_pwm_pct: .None,
+        created: "2026-12-26T00:00:00Z",
+        source: "builtin",
+    })
+
+    WebState {
+        mode: mode,
+        sysfs_root: sysfs_root.clone(),
+        socket_path: socket_path.clone(),
+        mock_mode: mock_mode,
+        start_ns: std.sys.Clock.now(),
+        gpus: gpus,
+        mock_state: mock_state,
+        profiles: profiles,
+        active_profile: .Some("Balanced Stock"),
+        rpc_seq: 1i64,
+    }
+}
+
+priv fn escape_json(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == b"\""[0] {
+            out.push_str("\\\"")
+        } else if b == b"\\"[0] {
+            out.push_str("\\\\")
+        } else if b == b"\n"[0] {
+            out.push_str("\\n")
+        } else if b == b"\r"[0] {
+            out.push_str("\\r")
+        } else if b == b"\t"[0] {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn jstr(s: str) -> str {
+    "\"${escape_json(s)}\""
+}
+
+priv fn jbool(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+priv fn jopt_f64(v: Option<f64>) -> str {
+    if v is .Some(x) { std.text.show(x) } else { "null" }
+}
+
+priv fn jopt_i64(v: Option<i64>) -> str {
+    if v is .Some(x) { std.text.show(x) } else { "null" }
+}
+
+priv fn jopt_u64(v: Option<u64>) -> str {
+    if v is .Some(x) { std.text.show(x) } else { "null" }
+}
+
+priv fn format_hex_u16(v: u16) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    out.push_str("0x")
+    out.push_byte(digits.byte(((v >> 12) & 0x000Fu16).to_u64()))
+    out.push_byte(digits.byte(((v >> 8) & 0x000Fu16).to_u64()))
+    out.push_byte(digits.byte(((v >> 4) & 0x000Fu16).to_u64()))
+    out.push_byte(digits.byte((v & 0x000Fu16).to_u64()))
+    out.to_str() ?? "0x0000"
+}
+
+priv fn exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn wall_secs() -> f64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0
+}
+
+priv fn read_hwmon_or_dev(device_path: str, hwmon_path: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let a = infertune_amdgpu.read_trimmed("${hwmon_path}/${name}")
+    if a is .Some(_) { return a }
+    infertune_amdgpu.read_trimmed("${device_path}/${name}")
+}
+
+priv fn find_gpu_idx(state: WebState, bdf: str) -> Option<u64> {
+    for i in 0..state.gpus.len() {
+        if state.gpus[i].bdf == bdf {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// Forward one JSON-RPC 2.0 request to an infertuned-blood AF_UNIX socket.
+pub fn unix_rpc_call(sock_path: str, req_id: i64, method: str, params_json: str) -> Result<str, str> needs { std.os.Libc } {
+    let fd_res: Result<std.os.Fd, std.os.Errno> = try { .Ok(std.os.unix_connect(sock_path)?) } catch { std.os.Errno { code } => .Err(std.os.Errno { code }) }
+    let .Ok(fd) = fd_res else {
+        return .Err("cannot connect to daemon socket ${sock_path}")
+    }
+    defer std.os.close_quiet(move fd)
+
+    let wire = "{\"jsonrpc\":\"2.0\",\"id\":${std.text.show(req_id)},\"method\":${jstr(method)},\"params\":${params_json}}\n"
+    let sent: Result<(), std.os.Errno> = try {
+        std.os.send_all(fd, std.bytes.of_str(wire))?
+        .Ok(())
+    } catch {
+        std.os.Errno { code } => .Err(std.os.Errno { code }),
+    }
+    if sent is .Err(_) {
+        return .Err("failed to write request to daemon socket")
+    }
+
+    let chunk = std.bytes.Bytes.new()
+    for _ in 0u64..16384u64 {
+        chunk.push_byte(0u8)
+    }
+    let acc = std.bytes.Bytes.new()
+    while true {
+        let rres: Result<u64, std.os.Errno> = try { .Ok(std.os.recv(fd, mut chunk.slice_mut(0u64, 16384u64))?) } catch { std.os.Errno { code } => .Err(std.os.Errno { code }) }
+        match rres {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                acc.push_bytes(chunk.view_of()[0u64..n])
+                for i in 0u64..acc.len() {
+                    if acc.byte(i) == b"\n"[0] {
+                        let line = try { std.text.from_utf8_slice(acc.view_of()[0u64..i])? } catch { std.Malformed { .. } => "" }
+                        return .Ok(line)
+                    }
+                }
+            },
+            .Err(_) => return .Err("failed reading reply from daemon socket"),
+        }
+    }
+    .Err("daemon closed connection before sending reply")
+}
+
+priv fn extract_rpc_result(raw_line: str) -> Result<str, str> {
+    let bs = std.bytes.of_str(raw_line)
+    let cur = std.json.Cursor.new(bs)
+    let err_opt = try { cur.get_field("error")? } catch { std.json.Bad { .. } => .None }
+    if err_opt is .Some(ec) {
+        let raw_err = try { std.text.from_utf8_slice(ec.raw()?)? } catch { std.json.Bad { .. } => "{\"code\":-32603,\"message\":\"rpc error\"}", std.Malformed { .. } => "{\"code\":-32603,\"message\":\"rpc error\"}" }
+        return .Err(raw_err)
+    }
+    let res_opt = try { cur.get_field("result")? } catch { std.json.Bad { .. } => .None }
+    if res_opt is .Some(rc) {
+        let raw_res = try { std.text.from_utf8_slice(rc.raw()?)? } catch { std.json.Bad { .. } => "null", std.Malformed { .. } => "null" }
+        return .Ok(raw_res)
+    }
+    .Err("{\"code\":-32603,\"message\":\"missing result\"}")
+}
+
+priv fn local_gpus_json(state: WebState) -> str needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    for i in 0..state.gpus.len() {
+        if i > 0u64 { out.push_str(",") }
+        let g = state.gpus[i]
+        let dev_hex = format_hex_u16(g.device)
+        if state.mock_mode && i < state.mock_state.gpus.len() {
+            let mg = state.mock_state.gpus[i]
+            let tune = !mg.is_igpu
+            let drm = if i == 0u64 { "card0" } else { "card1" }
+            out.push_str("{\"id\":${jstr(g.bdf)},\"card\":${jstr(drm)},\"name\":${jstr(mg.card_name)},\"vendor_id\":\"0x1002\",\"device_id\":${jstr(dev_hex)},\"bus\":${jstr(g.bdf)},\"driver\":\"mock\",\"is_igpu\":${jbool(mg.is_igpu)},\"vram_mb\":${std.text.show(mg.vram_total_mb)},\"supports\":{\"power_cap\":${jbool(tune)},\"voltage_offset\":${jbool(tune)},\"clock_offset\":${jbool(tune)},\"fan_control\":${jbool(tune)},\"runtime_pm\":true}}")
+        } else {
+            let dev_path = "${state.sysfs_root}/bus/pci/devices/${g.bdf}"
+            let hwmon = infertune_amdgpu.find_hwmon_dir(dev_path) ?? dev_path.clone()
+            let drm = infertune_amdgpu.map_bdf_to_drm(state.sysfs_root, g.bdf) ?? "card${std.text.show(i)}"
+            let vram_mb = infertune_amdgpu.read_trimmed("${dev_path}/mem_info_vram_total").and_then({ move s => infertune_amdgpu.parse_u64(s).map({ move x => x / 1_048_576u64 }) })
+            let has_power = read_hwmon_or_dev(dev_path, hwmon, "power1_cap_min") is .Some(_) && read_hwmon_or_dev(dev_path, hwmon, "power1_cap_max") is .Some(_)
+            let sup_volt = false
+            let sup_clk = false
+            if infertune_amdgpu.read_trimmed("${dev_path}/pp_od_clk_voltage") is .Some(txt) {
+                let od = infertune_amdgpu.parse_od_clk_voltage(txt)
+                sup_volt = od.vddgfx_offset_range
+                sup_clk = od.sclk_offset_range && od.sclk_offset_present
+            }
+            let has_fan = exists_quiet("${dev_path}/gpu_od/fan_ctrl/fan_curve") || (exists_quiet("${hwmon}/pwm1") && exists_quiet("${hwmon}/pwm1_enable"))
+            let sup_pm = infertune_amdgpu.read_trimmed("${dev_path}/power/control") == .Some("auto")
+            let name = infertune_amdgpu.read_trimmed("${dev_path}/product_name") ?? infertune_amdgpu.card_name_for_device(g.device)
+            let igpu = infertune_amdgpu.is_igpu_device(g.device)
+            out.push_str("{\"id\":${jstr(g.bdf)},\"card\":${jstr(drm)},\"name\":${jstr(name)},\"vendor_id\":\"0x1002\",\"device_id\":${jstr(dev_hex)},\"bus\":${jstr(g.bdf)},\"driver\":\"amdgpu\",\"is_igpu\":${jbool(igpu)},\"vram_mb\":${jopt_u64(vram_mb)},\"supports\":{\"power_cap\":${jbool(has_power)},\"voltage_offset\":${jbool(sup_volt)},\"clock_offset\":${jbool(sup_clk)},\"fan_control\":${jbool(has_fan)},\"runtime_pm\":${jbool(sup_pm)}}}")
+        }
+    }
+    out.push_str("]")
+    out.to_str() ?? "[]"
+}
+
+priv fn local_limits_for_gpu(state: WebState, i: u64) -> str needs { std.sys.Fs } {
+    let g = state.gpus[i]
+    if state.mock_mode && i < state.mock_state.gpus.len() {
+        let mg = state.mock_state.gpus[i]
+        if mg.is_igpu {
+            return "{\"gpu\":${jstr(g.bdf)},\"power_cap_w\":{\"min\":null,\"max\":null},\"voltage_offset_mv\":{\"min\":null,\"max\":null},\"clock_offset_mhz\":null,\"fan_pwm_pct\":{\"min\":0,\"max\":100},\"temp_c\":{\"max_safe\":90.0,\"emergency\":95.0},\"source\":\"live\"}"
+        }
+        return "{\"gpu\":${jstr(g.bdf)},\"power_cap_w\":{\"min\":${std.text.show(mg.power_cap_min_w)},\"max\":${std.text.show(mg.power_cap_max_w)},\"default\":300.0},\"voltage_offset_mv\":{\"min\":-200,\"max\":0},\"clock_offset_mhz\":{\"min\":-500,\"max\":1000},\"fan_pwm_pct\":{\"min\":0,\"max\":100},\"temp_c\":{\"max_safe\":90.0,\"emergency\":95.0},\"source\":\"live\"}"
+    }
+
+    let dev_path = "${state.sysfs_root}/bus/pci/devices/${g.bdf}"
+    let (is_susp, _) = infertune_amdgpu.check_pm_state(dev_path)
+    if is_susp == .Some(true) {
+        return "{\"gpu\":${jstr(g.bdf)},\"power_cap_w\":{\"min\":null,\"max\":null},\"voltage_offset_mv\":{\"min\":null,\"max\":null},\"clock_offset_mhz\":null,\"fan_pwm_pct\":{\"min\":0,\"max\":100},\"temp_c\":{\"max_safe\":90.0,\"emergency\":95.0},\"source\":\"unknown\"}"
+    }
+    let hwmon = infertune_amdgpu.find_hwmon_dir(dev_path) ?? dev_path.clone()
+    let mn = read_hwmon_or_dev(dev_path, hwmon, "power1_cap_min").and_then({ move s => infertune_amdgpu.parse_u64(s).map({ move v => v.to_f64() / 1_000_000.0 }) })
+    let mx = read_hwmon_or_dev(dev_path, hwmon, "power1_cap_max").and_then({ move s => infertune_amdgpu.parse_u64(s).map({ move v => v.to_f64() / 1_000_000.0 }) })
+    let df = read_hwmon_or_dev(dev_path, hwmon, "power1_cap_default").and_then({ move s => infertune_amdgpu.parse_u64(s).map({ move v => v.to_f64() / 1_000_000.0 }) })
+    let vmin: Option<i64> = .None
+    let vmax: Option<i64> = .None
+    let cmin: Option<i64> = .None
+    let cmax: Option<i64> = .None
+    let has_clk = false
+    if infertune_amdgpu.read_trimmed("${dev_path}/pp_od_clk_voltage") is .Some(txt) {
+        let od = infertune_amdgpu.parse_od_clk_voltage(txt)
+        vmin = od.vddgfx_min_mv
+        vmax = od.vddgfx_max_mv
+        cmin = od.sclk_min_mhz
+        cmax = od.sclk_max_mhz
+        has_clk = od.sclk_offset_range && od.sclk_offset_present
+    }
+    let pwr = if df is .Some(d) {
+        "{\"min\":${jopt_f64(mn)},\"max\":${jopt_f64(mx)},\"default\":${std.text.show(d)}}"
+    } else {
+        "{\"min\":${jopt_f64(mn)},\"max\":${jopt_f64(mx)}}"
+    }
+    let clk = if has_clk {
+        "{\"min\":${jopt_i64(cmin)},\"max\":${jopt_i64(cmax)}}"
+    } else {
+        "null"
+    }
+    "{\"gpu\":${jstr(g.bdf)},\"power_cap_w\":${pwr},\"voltage_offset_mv\":{\"min\":${jopt_i64(vmin)},\"max\":${jopt_i64(vmax)}},\"clock_offset_mhz\":${clk},\"fan_pwm_pct\":{\"min\":0,\"max\":100},\"temp_c\":{\"max_safe\":90.0,\"emergency\":95.0},\"source\":\"live\"}"
+}
+
+priv fn local_state_for_gpu(state: WebState, i: u64) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let g = state.gpus[i]
+    let ts = wall_secs()
+    if state.mock_mode && i < state.mock_state.gpus.len() {
+        let mg = state.mock_state.gpus[i]
+        let curve_json = if mg.fan_curve.len() > 0u64 { std.json.encode(mg.fan_curve) } else { "null" }
+        let pwm_json = if mg.fan_mode == "manual" { std.text.show(mg.fan_pwm_pct) } else { "null" }
+        let prof_json = if i == 0u64 && state.active_profile is .Some(p) { jstr(p) } else { "null" }
+        let stock = mg.voltage_offset_mv == 0i64 && mg.clock_offset_mhz == 0i64 && mg.fan_mode == "auto" && mg.power_cap_w == 300.0
+        return "{\"gpu\":${jstr(g.bdf)},\"power_cap_w\":${std.text.show(mg.power_cap_w)},\"voltage_offset_mv\":${std.text.show(mg.voltage_offset_mv)},\"clock_offset_mhz\":${std.text.show(mg.clock_offset_mhz)},\"fan\":{\"mode\":${jstr(mg.fan_mode)},\"pwm_pct\":${pwm_json},\"curve\":${curve_json}},\"profile\":${prof_json},\"runtime_pm\":{\"status\":\"${if mg.runtime_suspended { "suspended" } else { "active" }}\",\"control\":\"auto\"},\"stock\":${jbool(stock)},\"ts\":${std.text.show(ts)},\"verified_at\":\"verified\"}"
+    }
+    let dev_path = "${state.sysfs_root}/bus/pci/devices/${g.bdf}"
+    let (is_susp, ctrl) = infertune_amdgpu.check_pm_state(dev_path)
+    let ctrl_j = if ctrl is .Some(c) { jstr(c) } else { "null" }
+    if is_susp == .Some(true) {
+        return "{\"gpu\":${jstr(g.bdf)},\"power_cap_w\":null,\"voltage_offset_mv\":null,\"clock_offset_mhz\":null,\"fan\":{\"mode\":\"auto\",\"pwm_pct\":null,\"curve\":null},\"profile\":null,\"runtime_pm\":{\"status\":\"suspended\",\"control\":${ctrl_j}},\"stock\":true,\"ts\":${std.text.show(ts)},\"verified_at\":null}"
+    }
+    let hwmon = infertune_amdgpu.find_hwmon_dir(dev_path) ?? dev_path.clone()
+    let cap_w = read_hwmon_or_dev(dev_path, hwmon, "power1_cap").and_then({ move s => infertune_amdgpu.parse_u64(s).map({ move v => v.to_f64() / 1_000_000.0 }) })
+    let v_off: Option<i64> = .Some(0i64)
+    let c_off: Option<i64> = .Some(0i64)
+    if infertune_amdgpu.read_trimmed("${dev_path}/pp_od_clk_voltage") is .Some(txt) {
+        let od = infertune_amdgpu.parse_od_clk_voltage(txt)
+        if od.current_vddgfx_mv is .Some(v) { v_off = .Some(v) }
+        if od.current_sclk_mhz is .Some(c) { c_off = .Some(c) }
+    }
+    "{\"gpu\":${jstr(g.bdf)},\"power_cap_w\":${jopt_f64(cap_w)},\"voltage_offset_mv\":${jopt_i64(v_off)},\"clock_offset_mhz\":${jopt_i64(c_off)},\"fan\":{\"mode\":\"auto\",\"pwm_pct\":null,\"curve\":null},\"profile\":null,\"runtime_pm\":{\"status\":\"active\",\"control\":${ctrl_j}},\"stock\":true,\"ts\":${std.text.show(ts)},\"verified_at\":\"live-sysfs\"}"
+}
+
+priv fn local_telemetry_for_gpu(state: WebState, i: u64) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let g = state.gpus[i]
+    let ts = wall_secs()
+    if state.mock_mode && i < state.mock_state.gpus.len() {
+        let mg = state.mock_state.gpus[i]
+        if mg.runtime_suspended {
+            return "{\"gpu\":${jstr(g.bdf)},\"ts\":${std.text.show(ts)},\"awake\":false,\"temp_c\":{\"junction\":null,\"edge\":null,\"memory\":null},\"power_w\":null,\"fan_rpm\":null,\"fan_pwm_pct\":null,\"clock_mhz\":{\"gfx\":null,\"mem\":null},\"busy_pct\":null,\"vram_used_mb\":null,\"voltage_mv\":null,\"stale_s\":0.0,\"read_deferred_reason\":\"runtime_suspended\",\"fan_control\":null}"
+        }
+        // Subtle organic telemetry ripple in mock mode so live charts breathe realistically.
+        let tick = state.mock_state.tick_count
+        let phase = (tick % 8u64).to_f64() - 3.5
+        let load_frac = if mg.busy_pct > 5.0 { mg.busy_pct / 100.0 } else { 0.08 }
+        let pwr = if mg.is_igpu { 16.0 + load_frac * 28.0 + phase * 0.4 } else { 22.0 + load_frac * (mg.power_cap_w - 22.0) + phase * 1.3 }
+        let mem_t = mg.edge_c + 2.5
+        let sclk = if mg.busy_pct > 10.0 { (mg.gfx_clock_mhz.to_i64() + mg.clock_offset_mhz).to_f64() + phase * 12.0 } else { 180.0 + phase * 8.0 }
+        let mclk = if mg.busy_pct > 10.0 { mg.mem_clock_mhz.to_f64() } else { 96.0 }
+        let fan_rpm = if mg.is_igpu { 0.0 } else { (mg.fan_pwm_pct * 32).to_f64() + phase * 9.0 }
+        let fan_ctl = if mg.fan_mode == "curve" { "\"curve\"" } else { "\"firmware\"" }
+        let volt = (1080i64 + mg.voltage_offset_mv).to_f64()
+        return "{\"gpu\":${jstr(g.bdf)},\"ts\":${std.text.show(ts)},\"awake\":true,\"temp_c\":{\"junction\":${std.text.show(mg.junction_c)},\"edge\":${std.text.show(mg.edge_c)},\"memory\":${std.text.show(mem_t)}},\"power_w\":${std.text.show(pwr)},\"fan_rpm\":${if mg.is_igpu { "null" } else { std.text.show(fan_rpm) }},\"fan_pwm_pct\":${if mg.is_igpu { "null" } else { std.text.show(mg.fan_pwm_pct.to_f64()) }},\"clock_mhz\":{\"gfx\":${std.text.show(sclk)},\"mem\":${std.text.show(mclk)}},\"busy_pct\":${std.text.show(mg.busy_pct)},\"vram_used_mb\":${std.text.show(mg.vram_used_mb.to_f64())},\"voltage_mv\":${std.text.show(volt)},\"stale_s\":0.0,\"read_deferred_reason\":null,\"fan_control\":${fan_ctl}}"
+    }
+
+    let dev_path = "${state.sysfs_root}/bus/pci/devices/${g.bdf}"
+    let hwmon = infertune_amdgpu.find_hwmon_dir(dev_path) ?? dev_path.clone()
+    let t = infertune_amdgpu.read_device_telemetry(dev_path, hwmon)
+    if t.runtime_suspended {
+        return "{\"gpu\":${jstr(g.bdf)},\"ts\":${std.text.show(ts)},\"awake\":false,\"temp_c\":{\"junction\":null,\"edge\":null,\"memory\":null},\"power_w\":null,\"fan_rpm\":null,\"fan_pwm_pct\":null,\"clock_mhz\":{\"gfx\":null,\"mem\":null},\"busy_pct\":null,\"vram_used_mb\":null,\"voltage_mv\":null,\"stale_s\":0.0,\"read_deferred_reason\":\"runtime_suspended\",\"fan_control\":null}"
+    }
+    let mem_c = infertune_amdgpu.read_trimmed("${hwmon}/temp3_input").and_then({ move s => infertune_amdgpu.parse_u64(s).map({ move v => v.to_f64() / 1000.0 }) })
+    let volt_mv = infertune_amdgpu.read_trimmed("${hwmon}/in0_input").and_then({ move s => infertune_amdgpu.parse_u64(s).map({ move v => v.to_f64() }) })
+    let rpm_f = t.fan_rpm.map({ move v => v.to_f64() })
+    let pwm_f = t.fan_pwm_pct.map({ move v => v.to_f64() })
+    let gfx_f = t.gfx_clock_mhz.map({ move v => v.to_f64() })
+    let mem_f = t.mem_clock_mhz.map({ move v => v.to_f64() })
+    let vram_f = t.vram_used_mb.map({ move v => v.to_f64() })
+    "{\"gpu\":${jstr(g.bdf)},\"ts\":${std.text.show(ts)},\"awake\":true,\"temp_c\":{\"junction\":${jopt_f64(t.junction_c)},\"edge\":${jopt_f64(t.edge_c)},\"memory\":${jopt_f64(mem_c)}},\"power_w\":${jopt_f64(t.power_w)},\"fan_rpm\":${jopt_f64(rpm_f)},\"fan_pwm_pct\":${jopt_f64(pwm_f)},\"clock_mhz\":{\"gfx\":${jopt_f64(gfx_f)},\"mem\":${jopt_f64(mem_f)}},\"busy_pct\":${jopt_f64(t.busy_pct)},\"vram_used_mb\":${jopt_f64(vram_f)},\"voltage_mv\":${jopt_f64(volt_mv)},\"stale_s\":0.0,\"read_deferred_reason\":null,\"fan_control\":\"firmware\"}"
+}
+
+priv fn local_profiles_json(state: WebState) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    for i in 0..state.profiles.len() {
+        if i > 0u64 { out.push_str(",") }
+        let p = state.profiles[i]
+        let fan_j = "{\"mode\":${jstr(p.fan_mode)},\"pwm_pct\":${jopt_i64(p.fan_pwm_pct)},\"curve\":null}"
+        out.push_str("{\"name\":${jstr(p.name)},\"description\":${jstr(p.description)},\"power_cap_w\":${jopt_f64(p.power_cap_w)},\"voltage_offset_mv\":${jopt_i64(p.voltage_offset_mv)},\"clock_offset_mhz\":${jopt_i64(p.clock_offset_mhz)},\"fan\":${fan_j},\"created\":${jstr(p.created)},\"source\":${jstr(p.source)}}")
+    }
+    out.push_str("]")
+    out.to_str() ?? "[]"
+}
+
+priv fn local_daemon_status_json(state: WebState, sse_clients: u64) -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let up = if now >= state.start_ns { (now - state.start_ns).to_f64() / 1_000_000_000.0 } else { 0.0 }
+    let ids = std.bytes.Bytes.new()
+    ids.push_str("[")
+    for i in 0..state.gpus.len() {
+        if i > 0u64 { ids.push_str(",") }
+        ids.push_str(jstr(state.gpus[i].bdf))
+    }
+    ids.push_str("]")
+    let driver = if state.mock_mode { "mock" } else { "amdgpu (direct read-only)" }
+    "{\"uptime_s\":${std.text.show(up)},\"connections\":${std.text.show(sse_clients)},\"driver\":${jstr(driver)},\"gpus\":${ids.to_str() ?? "[]"},\"watchdog\":{\"armed\":false,\"last_event\":null},\"applied\":{}}"
+}
+
+priv fn parse_gpu_ids_from_list(gpus_json: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let bs = std.bytes.of_str(gpus_json)
+    let cur = std.json.Cursor.new(bs)
+    let cur_m = cur
+    while true {
+        let elem = try { cur_m.next_elem()? } catch { std.json.Bad { .. } => .None }
+        if elem is .Some(ec) {
+            let id_opt = try { ec.opt_str("id")? } catch { std.json.Bad { .. } => .None }
+            if id_opt is .Some(id) {
+                out.push(id)
+            }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+pub fn build_bootstrap_json(mut state: WebState, sse_clients: u64) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let lactd = exists_quiet("/run/lactd.sock")
+    let r9700_t = exists_quiet("/run/tunerd/tunerd.sock")
+    let siblings = "{\"lactd\":${jbool(lactd)},\"r9700_tunerd\":${jbool(r9700_t)}}"
+    let ts = wall_secs()
+
+    if state.socket_path is .Some(sock) {
+        state.rpc_seq += 1i64
+        let hello_raw = unix_rpc_call(sock, state.rpc_seq, "hello", "{\"client\":\"infertune-web-blood\",\"version\":\"0.1.0\",\"protocol\":\"1.0\"}")
+        let is_mock_daemon = if hello_raw is .Ok(line) { line.contains("\"mock\":true") } else { false }
+        state.rpc_seq += 1i64
+        let gpus_j = match unix_rpc_call(sock, state.rpc_seq, "list_gpus", "{}") {
+            .Ok(line) => match extract_rpc_result(line) { .Ok(r) => r, .Err(_) => "[]" },
+            .Err(_) => "[]",
+        }
+        let ids = parse_gpu_ids_from_list(gpus_j)
+        let lims = std.bytes.Bytes.new()
+        let states = std.bytes.Bytes.new()
+        let tels = std.bytes.Bytes.new()
+        lims.push_str("{")
+        states.push_str("{")
+        tels.push_str("{")
+        for i in 0..ids.len() {
+            let gid = ids[i]
+            if i > 0u64 {
+                lims.push_str(",")
+                states.push_str(",")
+                tels.push_str(",")
+            }
+            let p = "{\"gpu\":${jstr(gid)}}"
+            state.rpc_seq += 1i64
+            let lj = match unix_rpc_call(sock, state.rpc_seq, "get_limits", p) { .Ok(l) => match extract_rpc_result(l) { .Ok(r) => r, .Err(_) => "null" }, .Err(_) => "null" }
+            state.rpc_seq += 1i64
+            let sj = match unix_rpc_call(sock, state.rpc_seq, "get_state", p) { .Ok(l) => match extract_rpc_result(l) { .Ok(r) => r, .Err(_) => "null" }, .Err(_) => "null" }
+            state.rpc_seq += 1i64
+            let tj = match unix_rpc_call(sock, state.rpc_seq, "get_telemetry", p) { .Ok(l) => match extract_rpc_result(l) { .Ok(r) => r, .Err(_) => "null" }, .Err(_) => "null" }
+            lims.push_str("${jstr(gid)}:${lj}")
+            states.push_str("${jstr(gid)}:${sj}")
+            tels.push_str("${jstr(gid)}:${tj}")
+        }
+        lims.push_str("}")
+        states.push_str("}")
+        tels.push_str("}")
+
+        state.rpc_seq += 1i64
+        let profs = match unix_rpc_call(sock, state.rpc_seq, "list_profiles", "{}") { .Ok(l) => match extract_rpc_result(l) { .Ok(r) => r, .Err(_) => "[]" }, .Err(_) => "[]" }
+        state.rpc_seq += 1i64
+        let dstat = match unix_rpc_call(sock, state.rpc_seq, "daemon_status", "{}") { .Ok(l) => match extract_rpc_result(l) { .Ok(r) => r, .Err(_) => "{}" }, .Err(_) => "{}" }
+        let mode_lbl = if is_mock_daemon { "daemon_mock" } else { "daemon_live" }
+        return "{\"mode\":${jstr(mode_lbl)},\"writable\":${jbool(is_mock_daemon)},\"socket\":${jstr(sock)},\"siblings\":${siblings},\"ts\":${std.text.show(ts)},\"daemon_status\":${dstat},\"gpus\":${gpus_j},\"limits\":${lims.to_str() ?? "{}"},\"states\":${states.to_str() ?? "{}"},\"telemetry\":${tels.to_str() ?? "{}"},\"profiles\":${profs}}"
+    }
+
+    let gpus_j = local_gpus_json(state)
+    let lims = std.bytes.Bytes.new()
+    let states = std.bytes.Bytes.new()
+    let tels = std.bytes.Bytes.new()
+    lims.push_str("{")
+    states.push_str("{")
+    tels.push_str("{")
+    for i in 0..state.gpus.len() {
+        let gid = state.gpus[i].bdf
+        if i > 0u64 {
+            lims.push_str(",")
+            states.push_str(",")
+            tels.push_str(",")
+        }
+        lims.push_str("${jstr(gid)}:${local_limits_for_gpu(state, i)}")
+        states.push_str("${jstr(gid)}:${local_state_for_gpu(state, i)}")
+        tels.push_str("${jstr(gid)}:${local_telemetry_for_gpu(state, i)}")
+    }
+    lims.push_str("}")
+    states.push_str("}")
+    tels.push_str("}")
+
+    let dstat = local_daemon_status_json(state, sse_clients)
+    let profs = local_profiles_json(state)
+    "{\"mode\":${jstr(state.mode)},\"writable\":${jbool(state.mock_mode)},\"socket\":null,\"siblings\":${siblings},\"ts\":${std.text.show(ts)},\"daemon_status\":${dstat},\"gpus\":${gpus_j},\"limits\":${lims.to_str() ?? "{}"},\"states\":${states.to_str() ?? "{}"},\"telemetry\":${tels.to_str() ?? "{}"},\"profiles\":${profs}}"
+}
+
+pub fn build_snapshot_json(mut state: WebState, sse_clients: u64) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    if state.mock_mode {
+        infertune_amdgpu.advance_tick(mut state.mock_state)
+    }
+    let ts = wall_secs()
+
+    if state.socket_path is .Some(sock) {
+        state.rpc_seq += 1i64
+        let gpus_j = match unix_rpc_call(sock, state.rpc_seq, "list_gpus", "{}") {
+            .Ok(line) => match extract_rpc_result(line) { .Ok(r) => r, .Err(_) => "[]" },
+            .Err(_) => "[]",
+        }
+        let ids = parse_gpu_ids_from_list(gpus_j)
+        let states = std.bytes.Bytes.new()
+        let tels = std.bytes.Bytes.new()
+        states.push_str("{")
+        tels.push_str("{")
+        for i in 0..ids.len() {
+            let gid = ids[i]
+            if i > 0u64 {
+                states.push_str(",")
+                tels.push_str(",")
+            }
+            let p = "{\"gpu\":${jstr(gid)}}"
+            state.rpc_seq += 1i64
+            let sj = match unix_rpc_call(sock, state.rpc_seq, "get_state", p) { .Ok(l) => match extract_rpc_result(l) { .Ok(r) => r, .Err(_) => "null" }, .Err(_) => "null" }
+            state.rpc_seq += 1i64
+            let tj = match unix_rpc_call(sock, state.rpc_seq, "get_telemetry", p) { .Ok(l) => match extract_rpc_result(l) { .Ok(r) => r, .Err(_) => "null" }, .Err(_) => "null" }
+            states.push_str("${jstr(gid)}:${sj}")
+            tels.push_str("${jstr(gid)}:${tj}")
+        }
+        states.push_str("}")
+        tels.push_str("}")
+        state.rpc_seq += 1i64
+        let dstat = match unix_rpc_call(sock, state.rpc_seq, "daemon_status", "{}") { .Ok(l) => match extract_rpc_result(l) { .Ok(r) => r, .Err(_) => "{}" }, .Err(_) => "{}" }
+        return "{\"ts\":${std.text.show(ts)},\"daemon_status\":${dstat},\"states\":${states.to_str() ?? "{}"},\"telemetry\":${tels.to_str() ?? "{}"}}"
+    }
+
+    let states = std.bytes.Bytes.new()
+    let tels = std.bytes.Bytes.new()
+    states.push_str("{")
+    tels.push_str("{")
+    for i in 0..state.gpus.len() {
+        let gid = state.gpus[i].bdf
+        if i > 0u64 {
+            states.push_str(",")
+            tels.push_str(",")
+        }
+        states.push_str("${jstr(gid)}:${local_state_for_gpu(state, i)}")
+        tels.push_str("${jstr(gid)}:${local_telemetry_for_gpu(state, i)}")
+    }
+    states.push_str("}")
+    tels.push_str("}")
+    let dstat = local_daemon_status_json(state, sse_clients)
+    "{\"ts\":${std.text.show(ts)},\"daemon_status\":${dstat},\"states\":${states.to_str() ?? "{}"},\"telemetry\":${tels.to_str() ?? "{}"}}"
+}
+
+priv fn c_opt_num(c: std.json.Cursor, key: str) -> Option<f64> {
+    try {
+        let f = c.opt_f64(key)?
+        if f is .Some(v) { return .Some(v) }
+        let i = c.opt_i64(key)?
+        if i is .Some(iv) { return .Some(iv.to_f64()) }
+        .None
+    } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn c_opt_i64(c: std.json.Cursor, key: str) -> Option<i64> {
+    try {
+        let i = c.opt_i64(key)?
+        if i is .Some(iv) { return .Some(iv) }
+        let f = c.opt_f64(key)?
+        if f is .Some(fv) { return .Some(fv.to_i64()) }
+        .None
+    } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn c_opt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    try { c.opt_str(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn c_opt_bool(c: std.json.Cursor, key: str) -> Option<bool> {
+    try { c.opt_bool(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn handle_rpc_body(mut state: WebState, body: str, sse_clients: u64) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let bs = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(bs)
+    let method_opt = c_opt_str(cur, "method")
+    let .Some(method) = method_opt else {
+        return "{\"ok\":false,\"error\":{\"code\":-32600,\"message\":\"missing method\"}}"
+    }
+    let params_raw = try {
+        let pf = cur.opt_field("params")?
+        if pf is .Some(pc) {
+            std.text.from_utf8_slice(pc.raw()?)?
+        } else {
+            "{}"
+        }
+    } catch {
+        std.json.Bad { .. } => "{}",
+        std.Malformed { .. } => "{}",
+    }
+
+    // Proxy directly when connected to infertuned-blood over AF_UNIX.
+    if state.socket_path is .Some(sock) {
+        state.rpc_seq += 1i64
+        match unix_rpc_call(sock, state.rpc_seq, method, params_raw) {
+            .Ok(line) => match extract_rpc_result(line) {
+                .Ok(res) => return "{\"ok\":true,\"result\":${res}}",
+                .Err(err) => return "{\"ok\":false,\"error\":${err}}",
+            },
+            .Err(msg) => return "{\"ok\":false,\"error\":{\"code\":1004,\"message\":${jstr(msg)}}}",
+        }
+    }
+
+    let pbs = std.bytes.of_str(params_raw)
+    let pcur = std.json.Cursor.new(pbs)
+
+    if method == "hello" {
+        return "{\"ok\":true,\"result\":{\"protocol\":\"1.0\",\"name\":\"infertune-web-blood\",\"version\":\"0.1.0\",\"platform\":\"linux\",\"mock\":${jbool(state.mock_mode)}}}"
+    }
+    if method == "list_gpus" {
+        return "{\"ok\":true,\"result\":${local_gpus_json(state)}}"
+    }
+    if method == "daemon_status" {
+        return "{\"ok\":true,\"result\":${local_daemon_status_json(state, sse_clients)}}"
+    }
+    if method == "list_profiles" {
+        return "{\"ok\":true,\"result\":${local_profiles_json(state)}}"
+    }
+    if method == "get_limits" {
+        let gid = c_opt_str(pcur, "gpu") ?? ""
+        if find_gpu_idx(state, gid) is .Some(i) {
+            return "{\"ok\":true,\"result\":${local_limits_for_gpu(state, i)}}"
+        }
+        return "{\"ok\":false,\"error\":{\"code\":1001,\"message\":\"GPU not found\"}}"
+    }
+    if method == "get_state" {
+        let gid = c_opt_str(pcur, "gpu") ?? ""
+        if find_gpu_idx(state, gid) is .Some(i) {
+            return "{\"ok\":true,\"result\":${local_state_for_gpu(state, i)}}"
+        }
+        return "{\"ok\":false,\"error\":{\"code\":1001,\"message\":\"GPU not found\"}}"
+    }
+    if method == "get_telemetry" {
+        let gid = c_opt_str(pcur, "gpu") ?? ""
+        if find_gpu_idx(state, gid) is .Some(i) {
+            return "{\"ok\":true,\"result\":${local_telemetry_for_gpu(state, i)}}"
+        }
+        return "{\"ok\":false,\"error\":{\"code\":1001,\"message\":\"GPU not found\"}}"
+    }
+
+    // Strict hardware safety: refuse mutations on live /sys without daemon/mock!
+    if !state.mock_mode {
+        return "{\"ok\":false,\"error\":{\"code\":1003,\"message\":\"Read-only live sysfs guard active (lactd running). Launch with --mock or --socket to test mutations.\"}}"
+    }
+
+    if method == "set_power_cap" {
+        let gid = c_opt_str(pcur, "gpu") ?? ""
+        let .Some(i) = find_gpu_idx(state, gid) else {
+            return "{\"ok\":false,\"error\":{\"code\":1001,\"message\":\"GPU not found\"}}"
+        }
+        if state.mock_state.gpus[i].is_igpu {
+            return "{\"ok\":false,\"error\":{\"code\":1003,\"message\":\"iGPU does not expose power1_cap\"}}"
+        }
+        let w_opt: Option<f64> = if c_opt_num(pcur, "watts") is .Some(v) { .Some(v) } else { c_opt_num(pcur, "power_w") }
+        let .Some(w) = w_opt else {
+            return "{\"ok\":false,\"error\":{\"code\":-32602,\"message\":\"missing watts\"}}"
+        }
+        let mn = state.mock_state.gpus[i].power_cap_min_w
+        let mx = state.mock_state.gpus[i].power_cap_max_w
+        if w < mn || w > mx || w > 400.0 {
+            return "{\"ok\":false,\"error\":{\"code\":1002,\"message\":\"Power cap out of bounds [${std.text.show(mn)}..${std.text.show(mx)}W]\"}}"
+        }
+        state.mock_state.gpus[i].power_cap_w = w
+        state.active_profile = .None
+        return "{\"ok\":true,\"result\":{\"applied_power_w\":${std.text.show(w)},\"readback_power_w\":${std.text.show(w)},\"rolled_back\":false}}"
+    }
+
+    if method == "set_voltage_offset" {
+        let gid = c_opt_str(pcur, "gpu") ?? ""
+        let .Some(i) = find_gpu_idx(state, gid) else {
+            return "{\"ok\":false,\"error\":{\"code\":1001,\"message\":\"GPU not found\"}}"
+        }
+        if state.mock_state.gpus[i].is_igpu {
+            return "{\"ok\":false,\"error\":{\"code\":1003,\"message\":\"Unsupported on iGPU\"}}"
+        }
+        let .Some(mv) = c_opt_i64(pcur, "mv") else {
+            return "{\"ok\":false,\"error\":{\"code\":-32602,\"message\":\"missing mv\"}}"
+        }
+        if mv < -200i64 || mv > 0i64 {
+            return "{\"ok\":false,\"error\":{\"code\":1002,\"message\":\"Voltage offset out of range [-200..0 mV]\"}}"
+        }
+        state.mock_state.gpus[i].voltage_offset_mv = mv
+        state.active_profile = .None
+        return "{\"ok\":true,\"result\":{\"applied_mv\":${std.text.show(mv)},\"readback_mv\":${std.text.show(mv)},\"rolled_back\":false}}"
+    }
+
+    if method == "set_clock_offset" {
+        let gid = c_opt_str(pcur, "gpu") ?? ""
+        let .Some(i) = find_gpu_idx(state, gid) else {
+            return "{\"ok\":false,\"error\":{\"code\":1001,\"message\":\"GPU not found\"}}"
+        }
+        if state.mock_state.gpus[i].is_igpu {
+            return "{\"ok\":false,\"error\":{\"code\":1003,\"message\":\"Unsupported on iGPU\"}}"
+        }
+        let .Some(mhz) = c_opt_i64(pcur, "mhz") else {
+            return "{\"ok\":false,\"error\":{\"code\":-32602,\"message\":\"missing mhz\"}}"
+        }
+        if mhz < -500i64 || mhz > 1000i64 {
+            return "{\"ok\":false,\"error\":{\"code\":1002,\"message\":\"Clock offset out of range [-500..1000 MHz]\"}}"
+        }
+        state.mock_state.gpus[i].clock_offset_mhz = mhz
+        state.active_profile = .None
+        return "{\"ok\":true,\"result\":{\"applied_mhz\":${std.text.show(mhz)},\"readback_mhz\":${std.text.show(mhz)},\"rolled_back\":false}}"
+    }
+
+    if method == "set_fan_mode" {
+        let gid = c_opt_str(pcur, "gpu") ?? ""
+        let .Some(i) = find_gpu_idx(state, gid) else {
+            return "{\"ok\":false,\"error\":{\"code\":1001,\"message\":\"GPU not found\"}}"
+        }
+        if state.mock_state.gpus[i].is_igpu {
+            return "{\"ok\":false,\"error\":{\"code\":1003,\"message\":\"Unsupported on iGPU\"}}"
+        }
+        let mode = c_opt_str(pcur, "mode") ?? "auto"
+        if mode != "auto" && mode != "manual" && mode != "curve" {
+            return "{\"ok\":false,\"error\":{\"code\":-32602,\"message\":\"invalid fan mode\"}}"
+        }
+        state.mock_state.gpus[i].fan_mode = mode.clone()
+        if c_opt_i64(pcur, "pwm_pct") is .Some(pwm) {
+            let clamped = if pwm < 0i64 { 0i64 } else if pwm > 100i64 { 100i64 } else { pwm }
+            state.mock_state.gpus[i].fan_pwm_pct = clamped
+        }
+        return "{\"ok\":true,\"result\":{\"applied_mode\":${jstr(mode)},\"readback_mode\":${jstr(mode)},\"rolled_back\":false}}"
+    }
+
+    if method == "set_fan_curve" {
+        let gid = c_opt_str(pcur, "gpu") ?? ""
+        let .Some(i) = find_gpu_idx(state, gid) else {
+            return "{\"ok\":false,\"error\":{\"code\":1001,\"message\":\"GPU not found\"}}"
+        }
+        if state.mock_state.gpus[i].is_igpu {
+            return "{\"ok\":false,\"error\":{\"code\":1003,\"message\":\"Unsupported on iGPU\"}}"
+        }
+        let curve_field = try { pcur.opt_field("curve")? } catch { std.json.Bad { .. } => .None }
+        let .Some(ccur) = curve_field else {
+            return "{\"ok\":false,\"error\":{\"code\":-32602,\"message\":\"missing curve\"}}"
+        }
+        let parsed_pts = Vec.new<Vec<f64>>()
+        let cm = ccur
+        while true {
+            let pt_opt = try { cm.next_elem()? } catch { std.json.Bad { .. } => .None }
+            if pt_opt is .Some(pt_cur) {
+                let pm = pt_cur
+                let tv_opt: Option<f64> = {
+                    let t_el = try { pm.next_elem()? } catch { std.json.Bad { .. } => .None }
+                    if t_el is .Some(tc) {
+                        let v = try { tc.as_f64()? } catch { std.json.Bad { .. } => try { tc.as_i64()?.to_f64() } catch { std.json.Bad { .. } => 0.0 } }
+                        .Some(v)
+                    } else { .None }
+                }
+                let pv_opt: Option<f64> = {
+                    let p_el = try { pm.next_elem()? } catch { std.json.Bad { .. } => .None }
+                    if p_el is .Some(pc) {
+                        let v = try { pc.as_f64()? } catch { std.json.Bad { .. } => try { pc.as_i64()?.to_f64() } catch { std.json.Bad { .. } => 0.0 } }
+                        .Some(v)
+                    } else { .None }
+                }
+                if tv_opt is .Some(tv) && pv_opt is .Some(pv) {
+                    let pair = Vec.new<f64>()
+                    pair.push(tv)
+                    pair.push(pv)
+                    parsed_pts.push(pair)
+                }
+            } else {
+                break
+            }
+        }
+        if parsed_pts.len() < 2u64 {
+            return "{\"ok\":false,\"error\":{\"code\":-32602,\"message\":\"fan curve requires at least 2 points\"}}"
+        }
+        let cnt = parsed_pts.len()
+        state.mock_state.gpus[i].fan_curve = parsed_pts
+        state.mock_state.gpus[i].fan_mode = "curve"
+        return "{\"ok\":true,\"result\":{\"applied_points\":${std.text.show(cnt)},\"readback_points\":${std.text.show(cnt)},\"rolled_back\":false}}"
+    }
+
+    if method == "reset_defaults" {
+        let gid = c_opt_str(pcur, "gpu") ?? ""
+        let .Some(i) = find_gpu_idx(state, gid) else {
+            return "{\"ok\":false,\"error\":{\"code\":1001,\"message\":\"GPU not found\"}}"
+        }
+        let _ = infertune_amdgpu.reset_tuning(mut state.mock_state, i)
+        state.active_profile = .Some("Balanced Stock")
+        return "{\"ok\":true,\"result\":{\"gpu\":${jstr(gid)},\"reset\":true}}"
+    }
+
+    if method == "mock_load" {
+        let gid = c_opt_str(pcur, "gpu") ?? ""
+        let .Some(i) = find_gpu_idx(state, gid) else {
+            return "{\"ok\":false,\"error\":{\"code\":1001,\"message\":\"GPU not found\"}}"
+        }
+        let pinned = c_opt_bool(pcur, "pinned") ?? (c_opt_bool(pcur, "on") ?? false)
+        let _ = infertune_amdgpu.set_mock_load(mut state.mock_state, i, pinned)
+        return "{\"ok\":true,\"result\":{\"gpu\":${jstr(gid)},\"pinned\":${jbool(pinned)}}}"
+    }
+
+    if method == "save_profile" {
+        let nested = try { pcur.opt_field("profile")? } catch { std.json.Bad { .. } => .None }
+        let tgt = if nested is .Some(nc) { nc } else { pcur }
+        let pname = c_opt_str(tgt, "name") ?? ""
+        if pname.is_empty() {
+            return "{\"ok\":false,\"error\":{\"code\":-32602,\"message\":\"profile name required\"}}"
+        }
+        let prof = WebProfile {
+            name: pname.clone(),
+            description: c_opt_str(tgt, "description") ?? "",
+            power_cap_w: c_opt_num(tgt, "power_cap_w"),
+            voltage_offset_mv: c_opt_i64(tgt, "voltage_offset_mv"),
+            clock_offset_mhz: c_opt_i64(tgt, "clock_offset_mhz"),
+            fan_mode: "auto",
+            fan_pwm_pct: .None,
+            created: "2026-12-26T00:00:00Z",
+            source: c_opt_str(tgt, "source") ?? "user",
+        }
+        let updated = Vec.new<WebProfile>()
+        let replaced = false
+        for idx in 0..state.profiles.len() {
+            if state.profiles[idx].name == pname {
+                updated.push(prof.clone())
+                replaced = true
+            } else {
+                updated.push(state.profiles[idx].clone())
+            }
+        }
+        if !replaced {
+            updated.push(prof.clone())
+        }
+        state.profiles = updated
+        return "{\"ok\":true,\"result\":{\"name\":${jstr(pname)},\"saved\":true}}"
+    }
+
+    if method == "apply_profile" {
+        let gid = c_opt_str(pcur, "gpu") ?? ""
+        let .Some(i) = find_gpu_idx(state, gid) else {
+            return "{\"ok\":false,\"error\":{\"code\":1001,\"message\":\"GPU not found\"}}"
+        }
+        let pname = c_opt_str(pcur, "name") ?? ""
+        for idx in 0..state.profiles.len() {
+            let p = state.profiles[idx]
+            if p.name == pname {
+                if p.power_cap_w is .Some(w) { state.mock_state.gpus[i].power_cap_w = w }
+                if p.voltage_offset_mv is .Some(v) { state.mock_state.gpus[i].voltage_offset_mv = v }
+                if p.clock_offset_mhz is .Some(c) { state.mock_state.gpus[i].clock_offset_mhz = c }
+                state.mock_state.gpus[i].fan_mode = p.fan_mode.clone()
+                state.active_profile = .Some(pname.clone())
+                return "{\"ok\":true,\"result\":{\"gpu\":${jstr(gid)},\"profile\":${jstr(pname)},\"applied\":true}}"
+            }
+        }
+        return "{\"ok\":false,\"error\":{\"code\":-32602,\"message\":\"unknown profile\"}}"
+    }
+
+    if method == "delete_profile" {
+        let pname = c_opt_str(pcur, "name") ?? ""
+        let kept = Vec.new<WebProfile>()
+        let found = false
+        for idx in 0..state.profiles.len() {
+            if state.profiles[idx].name == pname {
+                found = true
+            } else {
+                kept.push(state.profiles[idx].clone())
+            }
+        }
+        if !found {
+            return "{\"ok\":false,\"error\":{\"code\":-32602,\"message\":\"unknown profile\"}}"
+        }
+        state.profiles = kept
+        return "{\"ok\":true,\"result\":{\"name\":${jstr(pname)},\"deleted\":true}}"
+    }
+
+    "{\"ok\":false,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}"
+}

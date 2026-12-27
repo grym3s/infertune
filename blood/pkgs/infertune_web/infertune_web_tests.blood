@@ -1,0 +1,99 @@
+// Unit tests for infertune-web-blood CLI parsing, HTTP parser, mock/read-only safety, and TCP bind.
+namespace infertune_web
+
+test "parse_web_args handles defaults and flags" {
+    let empty = Vec.new<str>()
+    assert parse_web_args(empty) == .Valid {
+        port: 7797u16,
+        bind_all: false,
+        sysfs_root: "/sys",
+        socket_path: .None,
+        mock_mode: false,
+        interval_ms: 500u64,
+        assets_dir: .None,
+    }
+
+    let custom = Vec.new<str>()
+    custom.push("--port")
+    custom.push("8899")
+    custom.push("--mock")
+    custom.push("--interval-ms")
+    custom.push("250")
+    assert parse_web_args(custom) == .Valid {
+        port: 8899u16,
+        bind_all: false,
+        sysfs_root: "/sys",
+        socket_path: .None,
+        mock_mode: true,
+        interval_ms: 250u64,
+        assets_dir: .None,
+    }
+
+    let bad = Vec.new<str>()
+    bad.push("--port")
+    bad.push("99999")
+    assert parse_web_args(bad) == .Invalid
+}
+
+test "try_parse_http parses GET and POST with Content-Length" {
+    let get_req = "GET /api/bootstrap?foo=1 HTTP/1.1\r\nHost: 127.0.0.1:7797\r\n\r\n"
+    assert try_parse_http(std.bytes.of_str(get_req)) == .Some(ParsedHttp {
+        method: "GET",
+        path: "/api/bootstrap",
+        body: "",
+    })
+
+    let partial = "POST /api/rpc HTTP/1.1\r\nContent-Length: 20\r\n\r\n{\"method\":"
+    assert try_parse_http(std.bytes.of_str(partial)) == .None
+
+    let full = "POST /api/rpc HTTP/1.1\r\nContent-Length: 18\r\n\r\n{\"method\":\"hello\"}"
+    assert try_parse_http(std.bytes.of_str(full)) == .Some(ParsedHttp {
+        method: "POST",
+        path: "/api/rpc",
+        body: "{\"method\":\"hello\"}",
+    })
+}
+
+test "live read-only mode refuses hardware mutations with 1003" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state = init_web_state("/sys", .None, false)
+        let resp = handle_rpc_body(mut state, "{\"method\":\"set_power_cap\",\"params\":{\"gpu\":\"0000:c7:00.0\",\"watts\":250}}", 0u64)
+        assert resp.contains("\"ok\":false")
+        assert resp.contains("1003")
+    }
+}
+
+test "mock mode supports tuning, fan curve, load pin, and profiles" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state = init_web_state("/sys", .None, true)
+        let boot = build_bootstrap_json(mut state, 1u64)
+        assert boot.contains("\"mode\":\"mock\"")
+        assert boot.contains("0000:c7:00.0")
+        assert boot.contains("0000:c9:00.0")
+
+        let r1 = handle_rpc_body(mut state, "{\"method\":\"set_power_cap\",\"params\":{\"gpu\":\"0000:c7:00.0\",\"watts\":255}}", 1u64)
+        assert r1.contains("\"ok\":true")
+        assert r1.contains("255")
+
+        let r2 = handle_rpc_body(mut state, "{\"method\":\"set_power_cap\",\"params\":{\"gpu\":\"0000:c7:00.0\",\"watts\":450}}", 1u64)
+        assert r2.contains("\"ok\":false")
+        assert r2.contains("1002")
+
+        let r3 = handle_rpc_body(mut state, "{\"method\":\"set_fan_curve\",\"params\":{\"gpu\":\"0000:c7:00.0\",\"curve\":[[35,25],[70,65],[90,100]]}}", 1u64)
+        assert r3.contains("\"ok\":true")
+        assert r3.contains("\"applied_points\":3")
+
+        let r4 = handle_rpc_body(mut state, "{\"method\":\"save_profile\",\"params\":{\"profile\":{\"name\":\"TestRun\",\"description\":\"demo\",\"power_cap_w\":255,\"voltage_offset_mv\":-50}}}", 1u64)
+        assert r4.contains("\"ok\":true")
+        let r5 = handle_rpc_body(mut state, "{\"method\":\"apply_profile\",\"params\":{\"gpu\":\"0000:c7:00.0\",\"name\":\"TestRun\"}}", 1u64)
+        assert r5.contains("\"applied\":true")
+    }
+}
+
+test "serve_http binds loopback and exits cleanly on immediate stop" {
+    provide { std.os.Libc, std.sys.Host } {
+        let state = init_web_state("/sys", .None, true)
+        let res = serve_http(0x7F000001u32, 17797u16, 500u64, .None, mut state, true)
+        assert res is .Ok(_)
+    }
+}

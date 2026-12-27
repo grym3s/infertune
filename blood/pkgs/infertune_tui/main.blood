@@ -1,7 +1,14 @@
-/// InferTune Blood TUI: multi-GPU read-only dashboard with Tab cycling, --once snapshots, and --socket IPC.
+// InferTune Blood Precision TUI Cockpit (pkg/tui + true-color Radeon theme + gauges + sparklines + --socket IPC).
 namespace infertune_tui
 
-// Application state for the TUI runtime.
+@derive(Copy, std.Eq)
+pub enum TuiTab {
+    Overview,
+    Tuning,
+    Profiles,
+    Hardware,
+}
+
 pub struct TuiState {
     pub selected_gpu: u64,
     pub gpu_count: u64,
@@ -10,17 +17,34 @@ pub struct TuiState {
     pub caps: Option<infertune_core.GpuCapabilities>,
     pub runtime_pm: Option<str>,
     pub error_msg: Option<str>,
+    pub active_tab: TuiTab,
+    pub show_help: bool,
+    pub paused: bool,
+    pub sysfs_root: str,
+    pub socket_path: Option<str>,
+    pub draft_power_w: u64,
+    pub status_banner: Option<str>,
+    pub temp_history: Vec<f64>,
+    pub power_history: Vec<f64>,
+    pub profile_names: Vec<str>,
+    pub rpc_seq: i64,
 }
 
-// Messages dispatched by the TUI runtime.
-@derive(Copy)
+@derive(Copy, std.Eq)
 pub enum TuiMsg {
     CycleGpu,
+    SelectGpu { idx: u64 },
+    SetTab { tab: TuiTab },
     Refresh,
+    TogglePause,
+    ToggleHelp,
+    AdjustPower { delta: i64 },
+    ApplyPower,
+    ResetDefaults,
+    ApplyProfile { idx: u64 },
     Quit,
 }
 
-// Parse CLI arguments: --sysfs-root <path>, --socket <path>, --once.
 @derive(std.Eq)
 pub enum TuiArgs {
     None,
@@ -31,19 +55,19 @@ pub fn parse_args(args: Vec<str>) -> TuiArgs {
     let sysfs_root: str = "/sys"
     let socket_path: Option<str> = .None
     let once: bool = false
-    let i: u64 = 0
+    let i: u64 = 0u64
     while i < args.len() {
         if args[i] == "--sysfs-root" {
-            if i + 1 >= args.len() { return .None }
-            sysfs_root = args[i + 1].clone()
-            i += 2
+            if i + 1u64 >= args.len() { return .None }
+            sysfs_root = args[i + 1u64].clone()
+            i += 2u64
         } else if args[i] == "--socket" {
-            if i + 1 >= args.len() { return .None }
-            socket_path = .Some(args[i + 1].clone())
-            i += 2
+            if i + 1u64 >= args.len() { return .None }
+            socket_path = .Some(args[i + 1u64].clone())
+            i += 2u64
         } else if args[i] == "--once" {
             once = true
-            i += 1
+            i += 1u64
         } else {
             return .None
         }
@@ -51,36 +75,46 @@ pub fn parse_args(args: Vec<str>) -> TuiArgs {
     .Valid { sysfs_root: sysfs_root, socket_path: socket_path, once: once }
 }
 
-// Format a temperature value with null-safe dash fallback.
+// Precision Telemetry Instrument true-color palette.
+priv fn c_bg() -> tui.Color { tui.Color.hex(0x0B0E15u32) }
+priv fn c_panel() -> tui.Color { tui.Color.hex(0x111622u32) }
+priv fn c_sunken() -> tui.Color { tui.Color.hex(0x080B11u32) }
+priv fn c_border() -> tui.Color { tui.Color.hex(0x252E42u32) }
+priv fn c_accent() -> tui.Color { tui.Color.hex(0xFF6A00u32) }
+priv fn c_accent_bg() -> tui.Color { tui.Color.hex(0x361B0Au32) }
+priv fn c_ok() -> tui.Color { tui.Color.hex(0x4ADE80u32) }
+priv fn c_warn() -> tui.Color { tui.Color.hex(0xF59E0Bu32) }
+priv fn c_err() -> tui.Color { tui.Color.hex(0xF87171u32) }
+priv fn c_cyan() -> tui.Color { tui.Color.hex(0x38BDF8u32) }
+priv fn c_text() -> tui.Color { tui.Color.hex(0xEEF1F6u32) }
+priv fn c_dim() -> tui.Color { tui.Color.hex(0x9AA5B8u32) }
+priv fn c_faint() -> tui.Color { tui.Color.hex(0x667389u32) }
+
+// Format helpers (missing telemetry is "-", never 0).
 priv fn fmt_temp(t: Option<f64>) -> str {
     if t is .Some(v) { "${std.text.show(v)}C" } else { "-" }
 }
 
-// Format clock values with null-safe dash fallback.
 priv fn fmt_clock(c: Option<u64>) -> str {
     if c is .Some(v) { "${std.text.show(v)}MHz" } else { "-" }
 }
 
-// Format power draw with null-safe dash fallback.
 priv fn fmt_power(p: Option<f64>) -> str {
     if p is .Some(v) { "${std.text.show(v)}W" } else { "-" }
 }
 
-// Format fan RPM with null-safe dash fallback.
 priv fn fmt_fan(rpm: Option<u64>) -> str {
     if rpm is .Some(v) { "${std.text.show(v)}rpm" } else { "-" }
 }
 
-// Format VRAM used/total with null-safe dash fallback (bytes -> MiB).
 priv fn fmt_vram(used: Option<u64>, total: Option<u64>) -> str {
     if used is .Some(u) && total is .Some(t) {
-        "${std.text.show(u / 1_048_576)}MiB/${std.text.show(t / 1_048_576)}MiB"
+        "${std.text.show(u / 1_048_576u64)}MiB/${std.text.show(t / 1_048_576u64)}MiB"
     } else {
         "-"
     }
 }
 
-// Format capability flags as a compact summary line.
 priv fn fmt_caps(caps: Option<infertune_core.GpuCapabilities>) -> str {
     if caps is .None { return "caps: unavailable" }
     if caps is .Some(c) {
@@ -88,53 +122,122 @@ priv fn fmt_caps(caps: Option<infertune_core.GpuCapabilities>) -> str {
         if c.power_cap { parts.push("power") }
         if c.od_clk_voltage { parts.push("od") }
         if c.fan_speed_curve { parts.push("fan") }
-        if parts.len() == 0 { return "caps: none" }
+        if parts.len() == 0u64 { return "caps: none" }
         "caps: ${std.text.join(parts, ",")}"
     } else { "caps: unavailable" }
 }
 
-// Build the frame text for a single GPU snapshot.
+// Render a Unicode block sparkline (▁▂▃▄▅▆▇█) over the most recent samples.
+pub fn render_sparkline(values: Vec<f64>, max_val: f64, width: u64) -> str {
+    let glyphs = Vec.new<str>()
+    glyphs.push("▁")
+    glyphs.push("▂")
+    glyphs.push("▃")
+    glyphs.push("▄")
+    glyphs.push("▅")
+    glyphs.push("▆")
+    glyphs.push("▇")
+    glyphs.push("█")
+    let out = std.bytes.Bytes.new()
+    if values.len() == 0u64 {
+        for _ in 0u64..width {
+            out.push_str("·")
+        }
+        return out.to_str() ?? ""
+    }
+    let start = if values.len() > width { values.len() - width } else { 0u64 }
+    let pad = if values.len() < width { width - values.len() } else { 0u64 }
+    for _ in 0u64..pad {
+        out.push_str("·")
+    }
+    let denom = if max_val > 1.0 { max_val } else { 1.0 }
+    for i in start..values.len() {
+        let frac = values[i] / denom
+        let clamped = if frac < 0.0 { 0.0 } else if frac > 1.0 { 1.0 } else { frac }
+        let idx = (clamped * 7.0).to_u64()
+        let safe_idx = if idx > 7u64 { 7u64 } else { idx }
+        out.push_str(glyphs[safe_idx])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn push_capped(mut hist: Vec<f64>, val: f64, cap: u64) {
+    hist.push(val)
+    if hist.len() > cap {
+        let trimmed = Vec.new<f64>()
+        let start = hist.len() - cap
+        for i in start..hist.len() {
+            trimmed.push(hist[i])
+        }
+        hist = trimmed
+    }
+}
+
+priv fn to_permille(val: f64, max_v: f64) -> u16 {
+    if max_v <= 0.0 || val <= 0.0 { return 0u16 }
+    let p = (val / max_v) * 1000.0
+    if p >= 1000.0 { 1000u16 } else { p.to_u16() }
+}
+
+priv fn ascii_bar(permille: u16, width: u64) -> str {
+    let filled = (permille.to_u64() * width) / 1000u64
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    for i in 0u64..width {
+        if i < filled { out.push_str("█") } else { out.push_str("░") }
+    }
+    out.push_str("]")
+    out.to_str() ?? ""
+}
+
+// Structured snapshot output for --once CLI mode and unit tests.
 pub fn build_frame_text(state: TuiState) -> str {
     let out = std.bytes.Bytes.new()
-    out.push_str("InferTune TUI (read-only)\n")
-    out.push_str("Tab: cycle GPU | q: quit | r: refresh\n")
-    out.push_str("========================================\n")
+    let mode_lbl = if state.socket_path is .Some(s) { "IPC: ${s}" } else { "read-only sysfs" }
+    out.push_str("InferTune TUI (${mode_lbl})\n")
+    out.push_str("1-4: tabs | Tab: cycle GPU | Space: pause | ?: help | q: quit\n")
+    out.push_str("============================================================\n")
 
-    if state.gpu_count == 0 {
+    if state.gpu_count == 0u64 {
         out.push_str("No AMD GPUs found.\n")
         return out.to_str() ?? ""
     }
 
     let idx = state.selected_gpu
-    if state.gpus.len() > 0 && idx >= state.gpus.len() {
+    if state.gpus.len() > 0u64 && idx >= state.gpus.len() {
         out.push_str("GPU index out of range.\n")
         return out.to_str() ?? ""
     }
 
-    if state.gpus.len() > 0 {
+    if state.gpus.len() > 0u64 {
         let gpu = state.gpus[idx]
         let kind = if gpu.is_igpu { "iGPU" } else { "dGPU" }
         let label = if gpu.product_name is .Some(n) { n } else { gpu.card_name }
-        out.push_str("[${std.text.show(idx + 1)}/${std.text.show(state.gpu_count)}] ${label} (${kind})\n")
+        out.push_str("[${std.text.show(idx + 1u64)}/${std.text.show(state.gpu_count)}] ${label} (${kind})\n")
         out.push_str("  PCI: ${gpu.pci_addr}  DRM: ${gpu.card_name}\n")
         if state.runtime_pm is .Some(pm) {
             out.push_str("  Runtime-PM: ${pm}\n")
         }
-        out.push_str("========================================\n")
+        out.push_str("============================================================\n")
     }
 
     if state.telemetry is .Some(t) {
         if t.runtime_suspended {
             out.push_str("  GPU suspended (runtime PM)\n")
         } else {
-            let edge: Option<f64> = if t.temps.len() > 0 { .Some(t.temps[0].value_i64.to_f64() / 1000.0) } else { .None }
-            let junc: Option<f64> = if t.temps.len() > 1 { .Some(t.temps[1].value_i64.to_f64() / 1000.0) } else { .None }
-            let mem: Option<f64> = if t.temps.len() > 2 { .Some(t.temps[2].value_i64.to_f64() / 1000.0) } else { .None }
-            out.push_str("  Temp: edge ${fmt_temp(edge)} | junction ${fmt_temp(junc)} | mem ${fmt_temp(mem)}\n")
+            let edge: Option<f64> = if t.temps.len() > 0u64 { .Some(t.temps[0u64].value_i64.to_f64() / 1000.0) } else { .None }
+            let junc: Option<f64> = if t.temps.len() > 1u64 { .Some(t.temps[1u64].value_i64.to_f64() / 1000.0) } else { .None }
+            let mem: Option<f64> = if t.temps.len() > 2u64 { .Some(t.temps[2u64].value_i64.to_f64() / 1000.0) } else { .None }
+            let t_pm = to_permille(junc ?? (edge ?? 0.0), 100.0)
+            let p_pm = to_permille(t.power_w ?? 0.0, 330.0)
+            let v_pm = if t.vram_used is .Some(u) && t.vram_total is .Some(tot) && tot > 0u64 {
+                to_permille(u.to_f64(), tot.to_f64())
+            } else { 0u16 }
+            out.push_str("  Temp:   edge ${fmt_temp(edge)} | junction ${fmt_temp(junc)} | mem ${fmt_temp(mem)}  ${ascii_bar(t_pm, 14u64)}\n")
             out.push_str("  Clocks: sclk ${fmt_clock(t.gfx_clock_mhz)} | mclk ${fmt_clock(t.mclk_mhz)}\n")
-            out.push_str("  Power: ${fmt_power(t.power_w)}\n")
-            out.push_str("  Fan: ${fmt_fan(t.fan_rpm)}\n")
-            out.push_str("  VRAM: ${fmt_vram(t.vram_used, t.vram_total)}\n")
+            out.push_str("  Power:  ${fmt_power(t.power_w)}  ${ascii_bar(p_pm, 14u64)}\n")
+            out.push_str("  Fan:    ${fmt_fan(t.fan_rpm)}\n")
+            out.push_str("  VRAM:   ${fmt_vram(t.vram_used, t.vram_total)}  ${ascii_bar(v_pm, 14u64)}\n")
         }
     } else {
         out.push_str("  Telemetry: unavailable\n")
@@ -144,24 +247,349 @@ pub fn build_frame_text(state: TuiState) -> str {
     if state.error_msg is .Some(e) {
         out.push_str("Error: ${e}\n")
     }
-
     out.to_str() ?? ""
 }
 
-// Update state by cycling the GPU selector forward.
+// Interactive retained-frame pkg/tui Precision Telemetry Cockpit renderer.
+pub fn draw_cockpit(mut s: TuiState, mut v: tui.View<TuiMsg>) {
+    v.col(tui.Box { background: c_bg(), width: .Fill, height: .Fill, padding: tui.Insets { top: 0u8, right: 1u8, bottom: 0u8, left: 1u8 }, gap: 1u8 }, |mut v: tui.View<TuiMsg>| {
+        // 1. Top Command Header Bar
+        v.row(tui.Box {
+            background: c_panel(),
+            border: .Rounded,
+            border_color: c_border(),
+            width: .Fill,
+            padding: tui.Insets { top: 0u8, right: 1u8, bottom: 0u8, left: 1u8 },
+            gap: 1u8,
+            justify: .SpaceBetween,
+            align: .Center,
+        }, |mut v: tui.View<TuiMsg>| {
+            v.row(tui.Box { gap: 1u8, align: .Center }, |mut v: tui.View<TuiMsg>| {
+                v.badge(" INFERTUNE ", tui.Style { foreground: c_bg(), background: c_accent(), bold: true })
+                for i in 0u64..s.gpus.len() {
+                    let g = s.gpus[i]
+                    let is_sel = i == s.selected_gpu
+                    let tag = if g.is_igpu { "iGPU" } else { "dGPU" }
+                    let lbl = "${g.card_name} ${tag}"
+                    v.button("gpu_${std.text.show(i)}", lbl, TuiMsg.SelectGpu { idx: i }, tui.ButtonOptions {
+                        foreground: if is_sel { c_text() } else { c_dim() },
+                        background: if is_sel { c_accent_bg() } else { c_sunken() },
+                        border_color: if is_sel { c_accent() } else { c_border() },
+                        border: .Single,
+                        bold: is_sel,
+                    })
+                }
+            })
+            v.row(tui.Box { gap: 1u8, align: .Center }, |mut v: tui.View<TuiMsg>| {
+                let mode_str = if s.socket_path is .Some(_) { " IPC " } else { " LIVE RO " }
+                let mode_col = if s.socket_path is .Some(_) { c_cyan() } else { c_ok() }
+                v.badge(mode_str, tui.Style { foreground: c_bg(), background: mode_col, bold: true })
+                if s.paused {
+                    v.badge(" PAUSED ", tui.Style { foreground: c_bg(), background: c_warn(), bold: true })
+                }
+                v.button("btn_help", "? Help", TuiMsg.ToggleHelp, tui.ButtonOptions { foreground: c_dim(), background: c_sunken() })
+                v.button("btn_quit", "q Quit", TuiMsg.Quit, tui.ButtonOptions { foreground: c_err(), background: c_sunken() })
+            })
+        })
+
+        // 2. Interactive Tab Navigation Bar
+        v.row(tui.Box { width: .Fill, gap: 1u8, align: .Center }, |mut v: tui.View<TuiMsg>| {
+            let tabs = Vec.new<(TuiTab, str, str)>()
+            tabs.push((TuiTab.Overview, "tab_1", "1 Overview"))
+            tabs.push((TuiTab.Tuning, "tab_2", "2 Tuning"))
+            tabs.push((TuiTab.Profiles, "tab_3", "3 Profiles"))
+            tabs.push((TuiTab.Hardware, "tab_4", "4 Hardware"))
+            for i in 0u64..tabs.len() {
+                let (tb, key, lbl) = tabs[i]
+                let active = s.active_tab == tb
+                v.button(key, lbl, TuiMsg.SetTab { tab: tb }, tui.ButtonOptions {
+                    foreground: if active { c_bg() } else { c_dim() },
+                    background: if active { c_accent() } else { c_panel() },
+                    bold: active,
+                })
+            }
+            v.spacer(.Fill, .Fixed { cells: 1u16 })
+            v.button("btn_pause", if s.paused { "Resume [Space]" } else { "Pause [Space]" }, TuiMsg.TogglePause, tui.ButtonOptions { foreground: c_dim(), background: c_panel() })
+            v.button("btn_ref", "Refresh [r]", TuiMsg.Refresh, tui.ButtonOptions { foreground: c_text(), background: c_panel() })
+        })
+
+        // 3. Active Page Workspace
+        if s.gpus.len() == 0u64 {
+            v.box(tui.Box { background: c_panel(), border: .Rounded, border_color: c_err(), width: .Fill, height: .Fill, padding: tui.Insets { top: 1u8, right: 2u8, bottom: 1u8, left: 2u8 } }, |mut v: tui.View<TuiMsg>| {
+                v.text("No AMD GPUs detected under ${s.sysfs_root}/bus/pci/devices.", tui.TextOptions { foreground: c_err(), bold: true })
+            })
+        } else if s.active_tab == TuiTab.Overview {
+            draw_overview_tab(s, mut v)
+        } else if s.active_tab == TuiTab.Tuning {
+            draw_tuning_tab(s, mut v)
+        } else if s.active_tab == TuiTab.Profiles {
+            draw_profiles_tab(s, mut v)
+        } else {
+            draw_hardware_tab(s, mut v)
+        }
+
+        // 4. Footer Status Strip
+        v.row(tui.Box {
+            background: c_sunken(),
+            width: .Fill,
+            padding: tui.Insets { top: 0u8, right: 1u8, bottom: 0u8, left: 1u8 },
+            justify: .SpaceBetween,
+        }, |mut v: tui.View<TuiMsg>| {
+            let msg = if s.status_banner is .Some(b) {
+                b
+            } else if s.error_msg is .Some(e) {
+                "Error: ${e}"
+            } else {
+                "Tab: cycle GPU · 1-4: switch page · r: refresh · ?: shortcuts · q: quit"
+            }
+            let col = if s.error_msg is .Some(_) { c_err() } else if s.status_banner is .Some(_) { c_ok() } else { c_faint() }
+            v.text(msg, tui.TextOptions { foreground: col })
+            v.text("Blood v0.0.23 · 2 Hz", tui.TextOptions { foreground: c_faint() })
+        })
+
+        // 5. Optional Help Overlay Modal
+        if s.show_help {
+            v.overlay("help_modal", tui.Overlay {}, |mut v: tui.View<TuiMsg>| {
+                v.col(tui.Box {
+                    background: c_panel(),
+                    border: .Double,
+                    border_color: c_accent(),
+                    padding: tui.Insets { top: 1u8, right: 2u8, bottom: 1u8, left: 2u8 },
+                    gap: 1u8,
+                }, |mut v: tui.View<TuiMsg>| {
+                    v.text("INFERTUNE TUI SHORTCUTS", tui.TextOptions { foreground: c_accent(), bold: true })
+                    v.text("1 / 2 / 3 / 4   Switch tab (Overview / Tuning / Profiles / Hardware)", tui.TextOptions { foreground: c_text() })
+                    v.text("Tab             Cycle active AMD GPU", tui.TextOptions { foreground: c_text() })
+                    v.text("- / +           Step draft power cap (-5W / +5W) in Tuning tab", tui.TextOptions { foreground: c_text() })
+                    v.text("Space / r       Pause stream / Force immediate refresh", tui.TextOptions { foreground: c_text() })
+                    v.text("? / q / Esc     Toggle help / Quit cockpit", tui.TextOptions { foreground: c_text() })
+                    v.button("close_help", "Close [?]", TuiMsg.ToggleHelp, tui.ButtonOptions { foreground: c_bg(), background: c_accent(), bold: true })
+                })
+            })
+        }
+    })
+}
+
+priv fn draw_overview_tab(s: TuiState, mut v: tui.View<TuiMsg>) {
+    let gpu = s.gpus[s.selected_gpu]
+    let gpu_name = if gpu.product_name is .Some(n) { n } else { gpu.card_name }
+    let kind = if gpu.is_igpu { "iGPU" } else { "dGPU" }
+
+    v.row(tui.Box { width: .Fill, height: .Fill, gap: 1u8 }, |mut v: tui.View<TuiMsg>| {
+        // Left Column: Thermal + Power & Clocks
+        v.col(tui.Box { width: .FillWeight { weight: 3u8 }, height: .Fill, gap: 1u8 }, |mut v: tui.View<TuiMsg>| {
+            // Thermal Instrument Card
+            v.col(tui.Box { background: c_panel(), border: .Rounded, border_color: c_border(), width: .Fill, padding: tui.Insets { top: 1u8, right: 2u8, bottom: 1u8, left: 2u8 }, gap: 1u8 }, |mut v: tui.View<TuiMsg>| {
+                v.row(tui.Box { width: .Fill, justify: .SpaceBetween }, |mut v: tui.View<TuiMsg>| {
+                    v.text("THERMAL  ·  ${gpu_name} (${kind})", tui.TextOptions { foreground: c_accent(), bold: true })
+                    v.text("${gpu.pci_addr}  ${gpu.card_name}", tui.TextOptions { foreground: c_faint() })
+                })
+                if s.telemetry is .Some(t) {
+                    if t.runtime_suspended {
+                        v.text("GPU RUNTIME-SUSPENDED (D3cold) — sensors paused", tui.TextOptions { foreground: c_warn(), bold: true })
+                    } else {
+                        let edge: Option<f64> = if t.temps.len() > 0u64 { .Some(t.temps[0u64].value_i64.to_f64() / 1000.0) } else { .None }
+                        let junc: Option<f64> = if t.temps.len() > 1u64 { .Some(t.temps[1u64].value_i64.to_f64() / 1000.0) } else { .None }
+                        let mem: Option<f64> = if t.temps.len() > 2u64 { .Some(t.temps[2u64].value_i64.to_f64() / 1000.0) } else { .None }
+                        let hot_t = junc ?? (edge ?? 0.0)
+                        let t_col = if hot_t >= 85.0 { c_err() } else if hot_t >= 68.0 { c_warn() } else { c_ok() }
+                        v.text("Junction: ${fmt_temp(junc)}   Edge: ${fmt_temp(edge)}   Mem: ${fmt_temp(mem)}", tui.TextOptions { foreground: c_text(), bold: true })
+                        v.progress(tui.ProgressOptions { foreground: t_col, track_color: c_sunken(), width: .Fill, permille: to_permille(hot_t, 100.0) })
+                        v.text("Trace: ${render_sparkline(s.temp_history, 100.0, 34u64)}", tui.TextOptions { foreground: c_accent() })
+                    }
+                } else {
+                    v.text("Telemetry unavailable", tui.TextOptions { foreground: c_faint() })
+                }
+            })
+
+            // Power & Clocks Card
+            v.col(tui.Box { background: c_panel(), border: .Rounded, border_color: c_border(), width: .Fill, height: .Fill, padding: tui.Insets { top: 1u8, right: 2u8, bottom: 1u8, left: 2u8 }, gap: 1u8 }, |mut v: tui.View<TuiMsg>| {
+                v.text("POWER ENVELOPE & CLOCKS", tui.TextOptions { foreground: c_accent(), bold: true })
+                if s.telemetry is .Some(t) && !t.runtime_suspended {
+                    let cap_max = if s.caps is .Some(c) && c.power_cap_range is .Some(r) && r.max_w > 0u64 { r.max_w.to_f64() } else { 330.0 }
+                    v.text("Package Power: ${fmt_power(t.power_w)}   SCLK: ${fmt_clock(t.gfx_clock_mhz)}   MCLK: ${fmt_clock(t.mclk_mhz)}", tui.TextOptions { foreground: c_text(), bold: true })
+                    v.progress(tui.ProgressOptions { foreground: c_accent(), track_color: c_sunken(), width: .Fill, permille: to_permille(t.power_w ?? 0.0, cap_max) })
+                    v.text("Trace: ${render_sparkline(s.power_history, cap_max, 34u64)}", tui.TextOptions { foreground: c_warn() })
+                    if s.caps is .Some(c) && c.power_cap_range is .Some(r) {
+                        v.text("Hardware PPT Range: ${std.text.show(r.min_w)}W – ${std.text.show(r.max_w)}W (default ${std.text.show(r.default_w)}W)", tui.TextOptions { foreground: c_dim() })
+                    } else {
+                        v.text("Hardware PPT Range: fixed / not exposed", tui.TextOptions { foreground: c_faint() })
+                    }
+                } else {
+                    v.text("Sensors sleeping or unavailable", tui.TextOptions { foreground: c_faint() })
+                }
+            })
+        })
+
+        // Right Column: VRAM + Cooling + Capabilities Summary
+        v.col(tui.Box { width: .FillWeight { weight: 2u8 }, height: .Fill, gap: 1u8 }, |mut v: tui.View<TuiMsg>| {
+            v.col(tui.Box { background: c_panel(), border: .Rounded, border_color: c_border(), width: .Fill, padding: tui.Insets { top: 1u8, right: 2u8, bottom: 1u8, left: 2u8 }, gap: 1u8 }, |mut v: tui.View<TuiMsg>| {
+                v.text("VRAM & COOLING", tui.TextOptions { foreground: c_cyan(), bold: true })
+                if s.telemetry is .Some(t) && !t.runtime_suspended {
+                    let v_pm = if t.vram_used is .Some(u) && t.vram_total is .Some(tot) && tot > 0u64 {
+                        to_permille(u.to_f64(), tot.to_f64())
+                    } else { 0u16 }
+                    v.text("VRAM: ${fmt_vram(t.vram_used, t.vram_total)}", tui.TextOptions { foreground: c_text(), bold: true })
+                    v.progress(tui.ProgressOptions { foreground: c_cyan(), track_color: c_sunken(), width: .Fill, permille: v_pm })
+                    v.text("Fan Speed: ${fmt_fan(t.fan_rpm)}", tui.TextOptions { foreground: c_text() })
+                } else {
+                    v.text("VRAM: -   Fan: -", tui.TextOptions { foreground: c_faint() })
+                }
+                let pm = s.runtime_pm ?? "unknown"
+                v.text("Runtime PM: ${pm}", tui.TextOptions { foreground: c_dim() })
+            })
+
+            v.col(tui.Box { background: c_panel(), border: .Rounded, border_color: c_border(), width: .Fill, height: .Fill, padding: tui.Insets { top: 1u8, right: 2u8, bottom: 1u8, left: 2u8 }, gap: 1u8 }, |mut v: tui.View<TuiMsg>| {
+                v.text("CAPABILITIES", tui.TextOptions { foreground: c_ok(), bold: true })
+                v.text(fmt_caps(s.caps), tui.TextOptions { foreground: c_text() })
+                if s.caps is .Some(c) {
+                    v.text("Power Cap: ${if c.power_cap { "YES" } else { "NO" }}  ·  OverDrive: ${if c.od_clk_voltage { "YES" } else { "NO" }}", tui.TextOptions { foreground: c_dim() })
+                    v.text("Fan Curve: ${if c.fan_speed_curve { "YES" } else { "NO" }}  ·  Metrics: ${if c.gpu_metrics { "YES" } else { "NO" }}", tui.TextOptions { foreground: c_dim() })
+                }
+            })
+        })
+    })
+}
+
+priv fn draw_tuning_tab(s: TuiState, mut v: tui.View<TuiMsg>) {
+    let gpu = s.gpus[s.selected_gpu]
+    v.col(tui.Box { background: c_panel(), border: .Rounded, border_color: c_border(), width: .Fill, height: .Fill, padding: tui.Insets { top: 1u8, right: 2u8, bottom: 1u8, left: 2u8 }, gap: 1u8 }, |mut v: tui.View<TuiMsg>| {
+        v.text("TUNING STUDIO  ·  ${gpu.pci_addr} (${gpu.card_name})", tui.TextOptions { foreground: c_accent(), bold: true })
+        if s.socket_path is .Some(sock) {
+            v.text("Connected to daemon IPC: ${sock}", tui.TextOptions { foreground: c_ok() })
+        } else {
+            v.text("Read-only direct sysfs mode (start with --socket <path> for transactional daemon tuning)", tui.TextOptions { foreground: c_warn() })
+        }
+        v.divider(tui.DividerOptions {})
+        v.text("Draft Power Cap Target: ${std.text.show(s.draft_power_w)} W", tui.TextOptions { foreground: c_text(), bold: true })
+        v.progress(tui.ProgressOptions { foreground: c_accent(), track_color: c_sunken(), width: .Fill, permille: to_permille(s.draft_power_w.to_f64(), 400.0) })
+        v.row(tui.Box { gap: 1u8 }, |mut v: tui.View<TuiMsg>| {
+            v.button("pwr_m10", "-10W", TuiMsg.AdjustPower { delta: -10i64 }, tui.ButtonOptions { foreground: c_text(), background: c_sunken() })
+            v.button("pwr_m5", "-5W [-]", TuiMsg.AdjustPower { delta: -5i64 }, tui.ButtonOptions { foreground: c_text(), background: c_sunken() })
+            v.button("pwr_p5", "+5W [+]", TuiMsg.AdjustPower { delta: 5i64 }, tui.ButtonOptions { foreground: c_text(), background: c_sunken() })
+            v.button("pwr_p10", "+10W", TuiMsg.AdjustPower { delta: 10i64 }, tui.ButtonOptions { foreground: c_text(), background: c_sunken() })
+            v.button("pwr_apply", "Apply Cap [a]", TuiMsg.ApplyPower, tui.ButtonOptions { foreground: c_bg(), background: c_accent(), bold: true })
+            v.button("pwr_reset", "Reset Stock [x]", TuiMsg.ResetDefaults, tui.ButtonOptions { foreground: c_err(), background: c_sunken() })
+        })
+    })
+}
+
+priv fn draw_profiles_tab(s: TuiState, mut v: tui.View<TuiMsg>) {
+    v.col(tui.Box { background: c_panel(), border: .Rounded, border_color: c_border(), width: .Fill, height: .Fill, padding: tui.Insets { top: 1u8, right: 2u8, bottom: 1u8, left: 2u8 }, gap: 1u8 }, |mut v: tui.View<TuiMsg>| {
+        v.text("DAEMON PROFILES", tui.TextOptions { foreground: c_accent(), bold: true })
+        if s.socket_path is .None {
+            v.text("Launch infertune-tui-blood --socket <path> to list and apply daemon profiles.", tui.TextOptions { foreground: c_warn() })
+        } else if s.profile_names.len() == 0u64 {
+            v.text("No profiles stored on daemon yet. Press [r] to refresh.", tui.TextOptions { foreground: c_dim() })
+        } else {
+            for i in 0u64..s.profile_names.len() {
+                let pname = s.profile_names[i]
+                v.row(tui.Box { width: .Fill, justify: .SpaceBetween, align: .Center }, |mut v: tui.View<TuiMsg>| {
+                    v.text("• ${pname}", tui.TextOptions { foreground: c_text(), bold: true })
+                    v.button("prof_${std.text.show(i)}", "Apply", TuiMsg.ApplyProfile { idx: i }, tui.ButtonOptions { foreground: c_bg(), background: c_accent(), bold: true })
+                })
+            }
+        }
+    })
+}
+
+priv fn draw_hardware_tab(s: TuiState, mut v: tui.View<TuiMsg>) {
+    let gpu = s.gpus[s.selected_gpu]
+    let label = if gpu.product_name is .Some(n) { n } else { gpu.card_name }
+    v.col(tui.Box { background: c_panel(), border: .Rounded, border_color: c_border(), width: .Fill, height: .Fill, padding: tui.Insets { top: 1u8, right: 2u8, bottom: 1u8, left: 2u8 }, gap: 1u8 }, |mut v: tui.View<TuiMsg>| {
+        v.text("HARDWARE & SYSFS CAPABILITY MATRIX", tui.TextOptions { foreground: c_accent(), bold: true })
+        v.text("GPU: ${label}  |  PCI: ${gpu.pci_addr}  |  DRM: ${gpu.card_name}", tui.TextOptions { foreground: c_text(), bold: true })
+        v.text("Type: ${if gpu.is_igpu { "Integrated APU (iGPU)" } else { "Discrete GPU (dGPU)" }}  |  Runtime-PM: ${s.runtime_pm ?? "unknown"}", tui.TextOptions { foreground: c_dim() })
+        v.divider(tui.DividerOptions {})
+        if s.caps is .Some(c) {
+            v.text("  pp_od_clk_voltage : ${if c.od_clk_voltage { "SUPPORTED" } else { "not present" }}", tui.TextOptions { foreground: if c.od_clk_voltage { c_ok() } else { c_faint() } })
+            v.text("  power1_cap        : ${if c.power_cap { "SUPPORTED" } else { "not present" }}", tui.TextOptions { foreground: if c.power_cap { c_ok() } else { c_faint() } })
+            v.text("  fan_speed_curve   : ${if c.fan_speed_curve { "SUPPORTED" } else { "not present" }}", tui.TextOptions { foreground: if c.fan_speed_curve { c_ok() } else { c_faint() } })
+            v.text("  fan_input         : ${if c.fan_input { "SUPPORTED" } else { "not present" }}", tui.TextOptions { foreground: if c.fan_input { c_ok() } else { c_faint() } })
+            v.text("  gpu_metrics       : ${if c.gpu_metrics { "SUPPORTED" } else { "not present" }}", tui.TextOptions { foreground: if c.gpu_metrics { c_ok() } else { c_faint() } })
+            v.text("  dpm_states        : ${if c.dpm_states { "SUPPORTED" } else { "not present" }}", tui.TextOptions { foreground: if c.dpm_states { c_ok() } else { c_faint() } })
+        }
+    })
+}
+
 pub fn handle_cycle_gpu(mut state: TuiState) {
-    if state.gpu_count > 0 {
-        state.selected_gpu = (state.selected_gpu + 1) % state.gpu_count
+    if state.gpu_count > 0u64 {
+        state.selected_gpu = (state.selected_gpu + 1u64) % state.gpu_count
         state.telemetry = .None
         state.caps = .None
         state.runtime_pm = .None
         state.error_msg = .None
+        state.temp_history = Vec.new<f64>()
+        state.power_history = Vec.new<f64>()
     }
 }
 
-// Update state by reloading telemetry for the selected GPU.
+pub fn handle_adjust_power(mut state: TuiState, delta: i64) {
+    let cur = state.draft_power_w.to_i64() + delta
+    let mn: i64 = if state.caps is .Some(c) && c.power_cap_range is .Some(r) && r.min_w > 0u64 { r.min_w.to_i64() } else { 100i64 }
+    let mx_raw: i64 = if state.caps is .Some(c) && c.power_cap_range is .Some(r) && r.max_w > 0u64 { r.max_w.to_i64() } else { 330i64 }
+    let mx: i64 = if mx_raw > 400i64 { 400i64 } else { mx_raw }
+    let clamped = if cur < mn { mn } else if cur > mx { mx } else { cur }
+    state.draft_power_w = clamped.to_u64()
+}
+
+// AF_UNIX JSON-RPC round-trip for --socket interactive control.
+priv fn tui_rpc_call(sock: str, id: i64, method: str, params_json: str) -> Result<str, str> needs { std.os.Libc } {
+    let fd_res: Result<std.os.Fd, std.os.Errno> = try { .Ok(std.os.unix_connect(sock)?) } catch { std.os.Errno { code } => .Err(std.os.Errno { code }) }
+    let .Ok(fd) = fd_res else { return .Err("failed connecting to ${sock}") }
+    defer std.os.close_quiet(move fd)
+
+    let wire = "{\"jsonrpc\":\"2.0\",\"id\":${std.text.show(id)},\"method\":\"${method}\",\"params\":${params_json}}\n"
+    let sent: Result<(), std.os.Errno> = try { std.os.send_all(fd, std.bytes.of_str(wire))?; .Ok(()) } catch { std.os.Errno { code } => .Err(std.os.Errno { code }) }
+    if sent is .Err(_) { return .Err("socket write failed") }
+
+    let chunk = std.bytes.Bytes.new()
+    for _ in 0u64..16384u64 { chunk.push_byte(0u8) }
+    let acc = std.bytes.Bytes.new()
+    while true {
+        let r: Result<u64, std.os.Errno> = try { .Ok(std.os.recv(fd, mut chunk.slice_mut(0u64, 16384u64))?) } catch { std.os.Errno { code } => .Err(std.os.Errno { code }) }
+        match r {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                acc.push_bytes(chunk.view_of()[0u64..n])
+                for i in 0u64..acc.len() {
+                    if acc.byte(i) == b"\n"[0] {
+                        let line = try { std.text.from_utf8_slice(acc.view_of()[0u64..i])? } catch { std.Malformed { .. } => "" }
+                        return .Ok(line)
+                    }
+                }
+            },
+            .Err(_) => return .Err("socket read failed"),
+        }
+    }
+    .Err("daemon closed socket")
+}
+
+priv fn refresh_profiles_ipc(mut state: TuiState) needs { std.os.Libc } {
+    let .Some(sock) = state.socket_path else { return }
+    state.rpc_seq += 1i64
+    let r = tui_rpc_call(sock, state.rpc_seq, "list_profiles", "{}")
+    if r is .Ok(line) {
+        let bs = std.bytes.of_str(line)
+        let cur = std.json.Cursor.new(bs)
+        let res_opt = try { cur.get_field("result")? } catch { std.json.Bad { .. } => .None }
+        if res_opt is .Some(arr_c) {
+            let names = Vec.new<str>()
+            let am = arr_c
+            while true {
+                let elem = try { am.next_elem()? } catch { std.json.Bad { .. } => .None }
+                if elem is .Some(ec) {
+                    let n_opt = try { ec.opt_str("name")? } catch { std.json.Bad { .. } => .None }
+                    if n_opt is .Some(nm) { names.push(nm) }
+                } else { break }
+            }
+            state.profile_names = names
+        }
+    }
+}
+
 pub fn handle_refresh(mut state: TuiState, sysfs_root: str) needs { std.sys.Fs } {
-    if state.gpus.len() == 0 { return }
+    if state.gpus.len() == 0u64 { return }
     let idx = state.selected_gpu
     if idx >= state.gpus.len() { return }
     let gpu = state.gpus[idx]
@@ -202,18 +630,20 @@ pub fn handle_refresh(mut state: TuiState, sysfs_root: str) needs { std.sys.Fs }
         infertune_amdgpu.parse_u64(power_uw).map({ move n => n.to_f64() / 1_000_000.0 })
     } else { .None }
 
-    let vram_used = infertune_amdgpu.read_trimmed("${device_path}/mem_info_vram_used")
-    let vram_total = infertune_amdgpu.read_trimmed("${device_path}/mem_info_vram_total")
-    let vram_used_bytes: Option<u64> = if vram_used is .Some(v) { infertune_amdgpu.parse_u64(v) } else { .None }
-    let vram_total_bytes: Option<u64> = if vram_total is .Some(v) { infertune_amdgpu.parse_u64(v) } else { .None }
+    let vram_used_bytes: Option<u64> = infertune_amdgpu.read_trimmed("${device_path}/mem_info_vram_used").and_then({ move v => infertune_amdgpu.parse_u64(v) })
+    let vram_total_bytes: Option<u64> = infertune_amdgpu.read_trimmed("${device_path}/mem_info_vram_total").and_then({ move v => infertune_amdgpu.parse_u64(v) })
+    let fan_rpm_val: Option<u64> = infertune_amdgpu.read_trimmed("${hwmon_path}/fan1_input").and_then({ move v => infertune_amdgpu.parse_u64(v) })
+    let gfx_mhz: Option<u64> = infertune_amdgpu.read_trimmed("${device_path}/pp_dpm_sclk").and_then({ move v => infertune_amdgpu.parse_current_clock(v) })
+    let mem_mhz: Option<u64> = infertune_amdgpu.read_trimmed("${device_path}/pp_dpm_mclk").and_then({ move v => infertune_amdgpu.parse_current_clock(v) })
 
-    let fan_rpm = infertune_amdgpu.read_trimmed("${hwmon_path}/fan1_input")
-    let fan_rpm_val: Option<u64> = if fan_rpm is .Some(v) { infertune_amdgpu.parse_u64(v) } else { .None }
-
-    let sclk = infertune_amdgpu.read_trimmed("${device_path}/pp_dpm_sclk")
-    let mclk = infertune_amdgpu.read_trimmed("${device_path}/pp_dpm_mclk")
-    let gfx_mhz: Option<u64> = if sclk is .Some(v) { infertune_amdgpu.parse_current_clock(v) } else { .None }
-    let mem_mhz: Option<u64> = if mclk is .Some(v) { infertune_amdgpu.parse_current_clock(v) } else { .None }
+    if temps.len() > 1u64 {
+        push_capped(mut state.temp_history, temps[1u64].value_i64.to_f64() / 1000.0, 40u64)
+    } else if temps.len() > 0u64 {
+        push_capped(mut state.temp_history, temps[0u64].value_i64.to_f64() / 1000.0, 40u64)
+    }
+    if power_w is .Some(pw) {
+        push_capped(mut state.power_history, pw, 40u64)
+    }
 
     state.telemetry = .Some(infertune_core.Telemetry {
         card_name: gpu.card_name.clone(),
@@ -238,24 +668,24 @@ pub fn handle_refresh(mut state: TuiState, sysfs_root: str) needs { std.sys.Fs }
     let gm_bytes: Option<Vec<u8>> = try { .Some(std.sys.Fs.read("${device_path}/gpu_metrics")?) } catch { std.sys.IoError { .. } => .None }
     let dpm_states = infertune_amdgpu.read_trimmed("${device_path}/pp_dpm_sclk")
 
-    let has_od = od is .Some(_)
-    let has_power = power1_cap is .Some(_)
-    let has_fan = has_od_fan || (pwm_enable is .Some(_))
-
     let cap_range: Option<infertune_core.PowerCapRange> = if power1_cap_min is .Some(mn) && power1_cap_max is .Some(mx) {
+        let dflt_w = infertune_amdgpu.parse_u64(power1_cap ?? "0").unwrap_or(0u64) / 1_000_000u64
+        if state.draft_power_w == 300u64 && dflt_w > 0u64 {
+            state.draft_power_w = dflt_w
+        }
         .Some(infertune_core.PowerCapRange {
-            min_w: infertune_amdgpu.parse_u64(mn).unwrap_or(0) / 1_000_000,
-            max_w: infertune_amdgpu.parse_u64(mx).unwrap_or(0) / 1_000_000,
-            default_w: infertune_amdgpu.parse_u64(power1_cap ?? "0").unwrap_or(0) / 1_000_000,
+            min_w: infertune_amdgpu.parse_u64(mn).unwrap_or(0u64) / 1_000_000u64,
+            max_w: infertune_amdgpu.parse_u64(mx).unwrap_or(0u64) / 1_000_000u64,
+            default_w: dflt_w,
         })
     } else { .None }
 
     state.caps = .Some(infertune_core.GpuCapabilities {
         card_name: gpu.card_name.clone(),
-        od_clk_voltage: has_od,
-        power_cap: has_power,
+        od_clk_voltage: od is .Some(_),
+        power_cap: power1_cap is .Some(_),
         power_cap_range: cap_range,
-        fan_speed_curve: has_fan,
+        fan_speed_curve: has_od_fan || (pwm_enable is .Some(_)),
         fan_auto: (fan_enable is .Some(_)) || (pwm_enable is .Some(_)),
         fan_input: has_fan_input,
         gpu_metrics: gm_bytes is .Some(_),
@@ -264,22 +694,30 @@ pub fn handle_refresh(mut state: TuiState, sysfs_root: str) needs { std.sys.Fs }
     })
 }
 
-// Discover GPUs and build initial state (read-only, no /dev/dri).
 pub fn init_state(sysfs_root: str) -> TuiState needs { std.sys.Fs } {
     let gpus = infertune_amdgpu.discover_gpu_infos(sysfs_root)
-    let state = TuiState {
-        selected_gpu: 0,
+    TuiState {
+        selected_gpu: 0u64,
         gpu_count: gpus.len(),
         gpus: gpus,
         telemetry: .None,
         caps: .None,
         runtime_pm: .None,
         error_msg: .None,
+        active_tab: TuiTab.Overview,
+        show_help: false,
+        paused: false,
+        sysfs_root: sysfs_root.clone(),
+        socket_path: .None,
+        draft_power_w: 300u64,
+        status_banner: .None,
+        temp_history: Vec.new<f64>(),
+        power_history: Vec.new<f64>(),
+        profile_names: Vec.new<str>(),
+        rpc_seq: 1i64,
     }
-    state
 }
 
-// Discover the first hwmonN directory under a device path (read-only).
 priv fn find_hwmon_dir(device_path: str) -> Option<str> needs { std.sys.Fs } {
     let entries = std.sys.Fs.list("${device_path}/hwmon") catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
     for e in entries { if e.name.starts_with("hwmon") { return .Some("${device_path}/hwmon/${e.name}") } }
@@ -291,59 +729,136 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Env,
     match parsed {
         .None => {
             std.sys.Stdio.eprintln("usage: infertune-tui-blood [--sysfs-root PATH] [--socket PATH] [--once]")
-            return 2
+            return 2u8
         }
         .Valid { sysfs_root: root, socket_path: sock, once: once } => try {
-                let state = init_state(root)
-                if state.gpu_count > 0 {
-                    handle_refresh(mut state, root)
-                }
-                if once {
-                    std.sys.Stdio.write_out(build_frame_text(state))?
-                    return 0
-                }
-                // Interactive TUI loop using pkg/tui + pkg/terminal.
-                provide { terminal.TermWakeCtlSys, terminal.HostSys } {
-                    let wch = terminal.WakeChannel.open()
-                    defer terminal.WakeChannel.close(move wch)
-                    let rt = tui.Runtime.new<TuiMsg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), tui.RunConfig { alt_screen: true, title: "InferTune TUI", tick_ms: 1000 })
-                    let rx_ch = std.sync.Channel.new<TuiMsg>(16)
-                    let key_quit: u32 = 113u32
-                    let key_refresh: u32 = 114u32
-                    let exit_code = tui.run(
-                        mut rt,
-                        mut state,
-                        tui.RunConfig { alt_screen: true, title: "InferTune TUI", tick_ms: 1000 },
-                        wch,
-                        rx_ch,
-                        |mut s: TuiState, mut v: tui.View<TuiMsg>| -> () {
-                            let frame = build_frame_text(s)
-                            v.text(frame)
-                        },
-                        |mut s: TuiState, move msg: TuiMsg| -> tui.Action {
-                            match move msg {
-                                TuiMsg.Quit => return .Quit,
-                                TuiMsg.CycleGpu => handle_cycle_gpu(mut s),
-                                TuiMsg.Refresh => handle_refresh(mut s, "/sys"),
-                            }
-                            return .Redraw
-                        },
-                        |mut s: TuiState, ev: terminal.Event, _bytes: [u8]| -> tui.Action {
-                            match ev {
-                                .Key { code: c, .. } => {
-                                    if c == key_quit { return .Quit }
-                                    if c == terminal.KEY_TAB { handle_cycle_gpu(mut s); return .Redraw }
-                                    if c == key_refresh { handle_refresh(mut s, "/sys"); return .Redraw }
+            let state = init_state(root)
+            state.socket_path = sock.clone()
+            if state.gpu_count > 0u64 {
+                handle_refresh(mut state, root)
+            }
+            if sock is .Some(_) {
+                refresh_profiles_ipc(mut state)
+            }
+            if once {
+                std.sys.Stdio.write_out(build_frame_text(state))?
+                return 0u8
+            }
+            provide { terminal.TermWakeCtlSys, terminal.HostSys } {
+                let wch = terminal.WakeChannel.open()
+                defer terminal.WakeChannel.close(move wch)
+                let cfg = tui.RunConfig { alt_screen: true, title: "InferTune Precision TUI", tick_ms: 500u64 }
+                let rt = tui.Runtime.new<TuiMsg>(120u16, 36u16, ui.tokens.Theme.Dark, terminal.caps_from_env(), cfg)
+                let rx_ch = std.sync.Channel.new<TuiMsg>(32u64)
+                let exit_code = tui.run(
+                    mut rt,
+                    mut state,
+                    cfg,
+                    wch,
+                    rx_ch,
+                    |mut s: TuiState, mut v: tui.View<TuiMsg>| -> () {
+                        if !s.paused && s.gpu_count > 0u64 {
+                            handle_refresh(mut s, s.sysfs_root.clone())
+                        }
+                        draw_cockpit(mut s, mut v)
+                    },
+                    |mut s: TuiState, move msg: TuiMsg| -> tui.Action {
+                        match move msg {
+                            TuiMsg.Quit => return .Quit,
+                            TuiMsg.CycleGpu => {
+                                handle_cycle_gpu(mut s)
+                                handle_refresh(mut s, s.sysfs_root.clone())
+                            },
+                            TuiMsg.SelectGpu { idx } => {
+                                if idx < s.gpu_count {
+                                    s.selected_gpu = idx
+                                    s.temp_history = Vec.new<f64>()
+                                    s.power_history = Vec.new<f64>()
+                                    handle_refresh(mut s, s.sysfs_root.clone())
                                 }
-                                _ => {}
+                            },
+                            TuiMsg.SetTab { tab } => { s.active_tab = tab },
+                            TuiMsg.Refresh => {
+                                handle_refresh(mut s, s.sysfs_root.clone())
+                                refresh_profiles_ipc(mut s)
+                                s.status_banner = .Some("Telemetry refreshed")
+                            },
+                            TuiMsg.TogglePause => { s.paused = !s.paused },
+                            TuiMsg.ToggleHelp => { s.show_help = !s.show_help },
+                            TuiMsg.AdjustPower { delta } => { handle_adjust_power(mut s, delta) },
+                            TuiMsg.ApplyPower => {
+                                if s.socket_path is .Some(sp) && s.gpus.len() > s.selected_gpu {
+                                    let bdf = s.gpus[s.selected_gpu].pci_addr
+                                    s.rpc_seq += 1i64
+                                    match tui_rpc_call(sp, s.rpc_seq, "set_power_cap", "{\"gpu\":\"${bdf}\",\"watts\":${std.text.show(s.draft_power_w)}}") {
+                                        .Ok(resp) => {
+                                            if resp.contains("\"error\"") {
+                                                s.error_msg = .Some("Daemon rejected power cap (read-only or out of range)")
+                                                s.status_banner = .None
+                                            } else {
+                                                s.error_msg = .None
+                                                s.status_banner = .Some("Verified power cap at ${std.text.show(s.draft_power_w)}W")
+                                            }
+                                        },
+                                        .Err(e) => { s.error_msg = .Some(e) },
+                                    }
+                                } else {
+                                    s.error_msg = .Some("Read-only mode: pass --socket to apply tuning")
+                                }
+                            },
+                            TuiMsg.ResetDefaults => {
+                                if s.socket_path is .Some(sp) && s.gpus.len() > s.selected_gpu {
+                                    let bdf = s.gpus[s.selected_gpu].pci_addr
+                                    s.rpc_seq += 1i64
+                                    match tui_rpc_call(sp, s.rpc_seq, "reset_defaults", "{\"gpu\":\"${bdf}\"}") {
+                                        .Ok(_) => { s.error_msg = .None; s.status_banner = .Some("Reset ${bdf} to stock defaults") },
+                                        .Err(e) => { s.error_msg = .Some(e) },
+                                    }
+                                } else {
+                                    s.error_msg = .Some("Read-only mode: pass --socket to reset")
+                                }
+                            },
+                            TuiMsg.ApplyProfile { idx } => {
+                                if s.socket_path is .Some(sp) && idx < s.profile_names.len() && s.gpus.len() > s.selected_gpu {
+                                    let bdf = s.gpus[s.selected_gpu].pci_addr
+                                    let pn = s.profile_names[idx]
+                                    s.rpc_seq += 1i64
+                                    match tui_rpc_call(sp, s.rpc_seq, "apply_profile", "{\"gpu\":\"${bdf}\",\"name\":\"${pn}\"}") {
+                                        .Ok(_) => { s.error_msg = .None; s.status_banner = .Some("Applied profile ${pn}") },
+                                        .Err(e) => { s.error_msg = .Some(e) },
+                                    }
+                                }
+                            },
+                        }
+                        .Redraw
+                    },
+                    |mut s: TuiState, ev: terminal.Event, _bytes: [u8]| -> tui.Action {
+                        match ev {
+                            .Key { code: c, .. } => {
+                                if c == 113u32 { return .Quit }
+                                if c == 27u32 {
+                                    if s.show_help { s.show_help = false; return .Redraw }
+                                    return .Quit
+                                }
+                                if c == terminal.KEY_TAB { handle_cycle_gpu(mut s); handle_refresh(mut s, s.sysfs_root.clone()); return .Redraw }
+                                if c == 114u32 { handle_refresh(mut s, s.sysfs_root.clone()); return .Redraw }
+                                if c == 49u32 { s.active_tab = TuiTab.Overview; return .Redraw }
+                                if c == 50u32 { s.active_tab = TuiTab.Tuning; return .Redraw }
+                                if c == 51u32 { s.active_tab = TuiTab.Profiles; return .Redraw }
+                                if c == 52u32 { s.active_tab = TuiTab.Hardware; return .Redraw }
+                                if c == 32u32 { s.paused = !s.paused; return .Redraw }
+                                if c == 63u32 { s.show_help = !s.show_help; return .Redraw }
+                                if c == 45u32 { handle_adjust_power(mut s, -5i64); return .Redraw }
+                                if c == 43u32 || c == 61u32 { handle_adjust_power(mut s, 5i64); return .Redraw }
                             }
-                            return .None
-                        },
-                    )
-                    std.sync.Channel.release(move rx_ch)
-                    return exit_code.to_u8()
-                }
-            } catch { std.sys.IoError { .. } => 1u8 },
+                            _ => {}
+                        }
+                        .None
+                    },
+                )
+                std.sync.Channel.release(move rx_ch)
+                return exit_code.to_u8()
+            }
+        } catch { std.sys.IoError { .. } => 1u8 },
     }
-    2
 }

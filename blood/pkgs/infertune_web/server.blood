@@ -1,0 +1,374 @@
+// Single-threaded non-blocking HTTP/1.1 + SSE server using std.sys.Poll + std.sys.Signals.
+// Constant 1 thread, zero FD leaks, MSG_NOSIGNAL writes, loopback-first security.
+namespace infertune_web
+
+pub const MAX_HTTP_BYTES: u64 = 262_144u64
+priv const LISTENER_TOKEN: u64 = 0u64
+priv const POLL_TIMEOUT_NS: u64 = 100_000_000u64
+
+@derive(std.Eq)
+pub struct ParsedHttp {
+    pub method: str,
+    pub path: str,
+    pub body: str,
+}
+
+priv struct HttpConn {
+    pub raw_fd: i32,
+    pub token: u64,
+    pub read_buf: std.bytes.Bytes,
+    pub is_sse: bool,
+    pub closed: bool,
+}
+
+// Parse an HTTP/1.1 request if complete (returns .None when more bytes are needed).
+pub fn try_parse_http(buf: [u8]) -> Option<ParsedHttp> {
+    let n = buf.len
+    let hdr_end: Option<u64> = .None
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            hdr_end = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let .Some(hend) = hdr_end else { return .None }
+    let header_text = try { std.text.from_utf8_slice(buf[0u64..hend])? } catch { std.Malformed { .. } => return .None }
+
+    let method = ""
+    let path = "/"
+    let content_len: u64 = 0u64
+    let first = true
+    for raw_line in header_text.lines() {
+        let line = raw_line.trim()
+        if first {
+            first = false
+            let parts = line.split(" ")
+            if parts.len() >= 2u64 {
+                method = parts[0u64].clone()
+                let raw_path = parts[1u64]
+                let q = try { raw_path.find("?")? } catch { std.NotFound { .. } => raw_path.len() }
+                path = raw_path[0u64..q].clone()
+            }
+        } else {
+            let lower = line.lower()
+            if lower.starts_with("content-length:") {
+                let val = line[15u64..line.len()].trim()
+                content_len = infertune_amdgpu.parse_u64(val).unwrap_or(0u64)
+            }
+        }
+    }
+
+    let body_start = hend + 4u64
+    if n < body_start + content_len {
+        return .None
+    }
+    let body = if content_len > 0u64 {
+        try { std.text.from_utf8_slice(buf[body_start..body_start + content_len])? } catch { std.Malformed { .. } => "" }
+    } else {
+        ""
+    }
+    .Some(ParsedHttp { method: method, path: path, body: body })
+}
+
+priv fn recv_raw(raw_fd: i32, mut buf: [u8]) -> Result<u64, std.os.Errno> needs { std.os.Libc } {
+    let fd = std.os.from_raw(raw_fd)
+    let r: Result<u64, std.os.Errno> = try { .Ok(std.os.recv(fd, mut buf)?) } catch { std.os.Errno { code } => .Err(std.os.Errno { code }) }
+    let _ = std.os.into_raw(move fd)
+    r
+}
+
+priv fn send_raw_all(raw_fd: i32, bytes: [u8]) -> bool needs { std.os.Libc } {
+    let fd = std.os.from_raw(raw_fd)
+    let total = bytes.len
+    let at: u64 = 0u64
+    let retries: u64 = 0u64
+    let ok = true
+    while at < total {
+        let tail: [u8] = bytes[at..total]
+        let step: Result<u64, std.os.Errno> = try { .Ok(std.os.send(fd, tail)?) } catch { std.os.Errno { code } => .Err(std.os.Errno { code }) }
+        match step {
+            .Ok(n) => {
+                if n == 0u64 {
+                    ok = false
+                    break
+                }
+                at += n
+                retries = 0u64
+            },
+            .Err(e) => {
+                if e.code == std.os.EAGAIN && retries < 200u64 {
+                    retries += 1u64
+                } else {
+                    ok = false
+                    break
+                }
+            },
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    ok
+}
+
+priv fn close_raw_fd(mut poller: std.sys.Poller, raw_fd: i32) needs { std.os.Libc, std.sys.Poll } {
+    let _ = try { std.sys.Poll.deregister(mut poller, raw_fd)? } catch { std.sys.IoError { .. } => () }
+    std.os.close_quiet(std.os.from_raw(raw_fd))
+}
+
+priv fn build_http_response(status: str, content_type: str, body: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let len_str = std.text.show(body.len())
+    out.push_str("HTTP/1.1 ${status}\r\n")
+    out.push_str("Content-Type: ${content_type}\r\n")
+    out.push_str("Content-Length: ${len_str}\r\n")
+    out.push_str("Cache-Control: no-store\r\n")
+    out.push_str("X-Content-Type-Options: nosniff\r\n")
+    out.push_str("Connection: close\r\n\r\n")
+    out.push_str(body)
+    out
+}
+
+priv fn load_asset(assets_dir: Option<str>, filename: str, fallback: str) -> str needs { std.sys.Fs } {
+    if assets_dir is .Some(dir) {
+        let p = "${dir}/${filename}"
+        let disk = try { std.sys.Fs.read_text(p)? } catch {
+            std.sys.IoError { .. } => "",
+            std.Malformed { .. } => "",
+        }
+        if !disk.is_empty() {
+            return disk
+        }
+    }
+    fallback.clone()
+}
+
+priv fn count_sse_clients(conns: Vec<HttpConn>) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..conns.len() {
+        if !conns[i].closed && conns[i].is_sse {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn find_conn_by_token(conns: Vec<HttpConn>, tok: u64) -> Option<u64> {
+    for i in 0..conns.len() {
+        if conns[i].token == tok && !conns[i].closed {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn serve_http(
+    bind_addr: u32,
+    port: u16,
+    interval_ms: u64,
+    assets_dir: Option<str>,
+    mut state: WebState,
+    stop_immediately: bool,
+) -> std.Result<(), str> needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Signals } {
+    let listener_res: Result<std.os.Fd, std.os.Errno> = try { .Ok(std.os.tcp_listen(bind_addr, port, 128i32)?) } catch { std.os.Errno { code } => .Err(std.os.Errno { code }) }
+    let .Ok(listener) = listener_res else {
+        return .Err("failed to bind TCP port ${std.text.show(port)}")
+    }
+    defer std.os.close_quiet(move listener)
+    let _ = try { std.os.set_nonblocking(listener)? } catch { std.os.Errno { .. } => () }
+
+    let poller_res: Result<std.sys.Poller, ()> = try { .Ok(std.sys.Poll.open()?) } catch { std.sys.IoError { .. } => .Err(()) }
+    let .Ok(poller) = poller_res else {
+        return .Err("failed to open Poll queue")
+    }
+    let reg_ok = try {
+        std.sys.Poll.register(mut poller, listener.borrow().raw_fd(), std.sys.Token { raw: LISTENER_TOKEN }, std.sys.Interest.of(.Readable))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !reg_ok {
+        let _ = try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => () }
+        return .Err("failed to register TCP listener")
+    }
+
+    let sigs = Vec.new<std.sys.Signal>()
+    sigs.push(.Term)
+    sigs.push(.Int)
+    let watcher_res: Result<std.sys.SignalWatcher, ()> = try { .Ok(std.sys.Signals.open(sigs)?) } catch { std.sys.IoError { .. } => .Err(()) }
+    let .Ok(watcher) = watcher_res else {
+        let _ = try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => () }
+        return .Err("failed to open SignalWatcher")
+    }
+
+    let conns = Vec.new<HttpConn>()
+    let events = Vec.new<std.sys.PollEvent>()
+    let next_token: u64 = 2u64
+    let scratch = std.bytes.Bytes.new()
+    for _ in 0u64..16384u64 {
+        scratch.push_byte(0u8)
+    }
+
+    let interval_ns = (if interval_ms < 100u64 { 100u64 } else { interval_ms }) * 1_000_000u64
+    let last_push_ns = std.sys.Clock.now()
+
+    let running = !stop_immediately
+    while running {
+        let sig_pre = try { std.sys.Signals.try_recv(watcher)? } catch { std.sys.IoError { .. } => .None }
+        if sig_pre is .Some(_) { break }
+
+        let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(POLL_TIMEOUT_NS))? } catch { std.sys.IoError { .. } => 0u64 }
+
+        let sig_post = try { std.sys.Signals.try_recv(watcher)? } catch { std.sys.IoError { .. } => .None }
+        if sig_post is .Some(_) { break }
+
+        for ev_i in 0..events.len() {
+            let ev = events[ev_i]
+            if ev.token.raw == LISTENER_TOKEN {
+                while true {
+                    let acc: Result<std.os.Fd, std.os.Errno> = try { .Ok(std.os.accept_nonblocking(listener)?) } catch { std.os.Errno { code } => .Err(std.os.Errno { code }) }
+                    match acc {
+                        .Ok(cfd) => {
+                            let raw_fd = std.os.into_raw(move cfd)
+                            let tok = next_token
+                            next_token += 1u64
+                            let creg = try {
+                                std.sys.Poll.register(mut poller, raw_fd, std.sys.Token { raw: tok }, std.sys.Interest.of(.Readable))?
+                                true
+                            } catch { std.sys.IoError { .. } => false }
+                            if creg {
+                                conns.push(HttpConn {
+                                    raw_fd: raw_fd,
+                                    token: tok,
+                                    read_buf: std.bytes.Bytes.new(),
+                                    is_sse: false,
+                                    closed: false,
+                                })
+                            } else {
+                                std.os.close_quiet(std.os.from_raw(raw_fd))
+                            }
+                        },
+                        .Err(_) => break,
+                    }
+                }
+            } else {
+                let cidx_opt = find_conn_by_token(conns, ev.token.raw)
+                if cidx_opt is .Some(cidx) {
+                    let drop_conn = ev.error
+                    if !drop_conn {
+                        while true {
+                            let rres = recv_raw(conns[cidx].raw_fd, mut scratch.slice_mut(0u64, 16384u64))
+                            match rres {
+                                .Ok(n) => {
+                                    if n == 0u64 {
+                                        drop_conn = true
+                                        break
+                                    }
+                                    if !conns[cidx].is_sse {
+                                        if conns[cidx].read_buf.len() + n > MAX_HTTP_BYTES {
+                                            let resp = build_http_response("413 Payload Too Large", "text/plain", "Payload too large\n")
+                                            let _ = send_raw_all(conns[cidx].raw_fd, resp.view_of())
+                                            drop_conn = true
+                                            break
+                                        }
+                                        conns[cidx].read_buf.push_bytes(scratch.view_of()[0u64..n])
+                                    }
+                                },
+                                .Err(e) => {
+                                    if e.code != std.os.EAGAIN { drop_conn = true }
+                                    break
+                                },
+                            }
+                        }
+                    }
+
+                    if !drop_conn && !conns[cidx].is_sse {
+                        let req_opt = try_parse_http(conns[cidx].read_buf.view_of())
+                        if req_opt is .Some(req) {
+                            let sse_cnt = count_sse_clients(conns)
+                            if req.method == "GET" && req.path == "/api/stream" {
+                                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n"
+                                let snap = build_snapshot_json(mut state, sse_cnt + 1u64)
+                                let first_ev = "${hdr}event: snapshot\ndata: ${snap}\n\n"
+                                if send_raw_all(conns[cidx].raw_fd, std.bytes.of_str(first_ev)) {
+                                    conns[cidx].is_sse = true
+                                    conns[cidx].read_buf = std.bytes.Bytes.new()
+                                } else {
+                                    drop_conn = true
+                                }
+                            } else {
+                                let resp = if req.method == "GET" && (req.path == "/" || req.path == "/index.html") {
+                                    build_http_response("200 OK", "text/html; charset=utf-8", load_asset(assets_dir, "index.html", ASSET_HTML))
+                                } else if req.method == "GET" && req.path == "/styles.css" {
+                                    build_http_response("200 OK", "text/css; charset=utf-8", load_asset(assets_dir, "styles.css", ASSET_CSS))
+                                } else if req.method == "GET" && req.path == "/app.js" {
+                                    build_http_response("200 OK", "application/javascript; charset=utf-8", load_asset(assets_dir, "app.js", ASSET_JS))
+                                } else if req.method == "GET" && req.path == "/health" {
+                                    build_http_response("200 OK", "application/json", "{\"ok\":true,\"service\":\"infertune-web-blood\"}")
+                                } else if req.method == "GET" && req.path == "/api/bootstrap" {
+                                    build_http_response("200 OK", "application/json", build_bootstrap_json(mut state, sse_cnt))
+                                } else if req.method == "POST" && req.path == "/api/rpc" {
+                                    build_http_response("200 OK", "application/json", handle_rpc_body(mut state, req.body, sse_cnt))
+                                } else {
+                                    build_http_response("404 Not Found", "application/json", "{\"ok\":false,\"error\":\"not found\"}")
+                                }
+                                let _ = send_raw_all(conns[cidx].raw_fd, resp.view_of())
+                                drop_conn = true
+                            }
+                        }
+                    }
+
+                    if drop_conn || ev.hangup {
+                        if !conns[cidx].closed {
+                            let fd_num = conns[cidx].raw_fd
+                            conns[cidx].closed = true
+                            conns[cidx].read_buf = std.bytes.Bytes.new()
+                            close_raw_fd(mut poller, fd_num)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Push SSE snapshot to all connected stream clients on cadence.
+        let now_ns = std.sys.Clock.now()
+        let sse_cnt = count_sse_clients(conns)
+        if sse_cnt > 0u64 && now_ns >= last_push_ns && (now_ns - last_push_ns) >= interval_ns {
+            last_push_ns = now_ns
+            let snap = build_snapshot_json(mut state, sse_cnt)
+            let frame = "event: snapshot\ndata: ${snap}\n\n"
+            let frame_bytes = std.bytes.of_str(frame)
+            for i in 0..conns.len() {
+                if !conns[i].closed && conns[i].is_sse {
+                    if !send_raw_all(conns[i].raw_fd, frame_bytes) {
+                        let fd_num = conns[i].raw_fd
+                        conns[i].closed = true
+                        close_raw_fd(mut poller, fd_num)
+                    }
+                }
+            }
+        }
+
+        // Compact closed connections and return freed heap pages when idle.
+        let had_closed = false
+        let live = Vec.new<HttpConn>()
+        for i in 0..conns.len() {
+            if !conns[i].closed {
+                live.push(conns[i].clone())
+            } else {
+                had_closed = true
+            }
+        }
+        conns = live
+        if had_closed && conns.len() == 0u64 {
+            let _ = std.mem.trim_heap()
+        }
+    }
+
+    for i in 0..conns.len() {
+        if !conns[i].closed {
+            close_raw_fd(mut poller, conns[i].raw_fd)
+        }
+    }
+    let _ = try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => () }
+    let _ = try { std.sys.Signals.close(move watcher)? } catch { std.sys.IoError { .. } => () }
+    .Ok(())
+}

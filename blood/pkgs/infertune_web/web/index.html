@@ -1,0 +1,470 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>InferTune · Precision Telemetry Instrument</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body data-thermal="cool">
+  <div class="ambient-glow" aria-hidden="true"></div>
+  <div class="app-shell">
+    <!-- Left Navigation Rail -->
+    <aside class="nav-rail" aria-label="Primary navigation">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 28 28" width="24" height="24" fill="none">
+            <rect x="2" y="2" width="24" height="24" rx="6" stroke="currentColor" stroke-width="1.6" opacity="0.35"/>
+            <path d="M7 18.5L11.2 11.5L14.5 15.8L18.2 9.5L21.5 14" stroke="#ff6a00" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+            <circle cx="21.5" cy="14" r="2" fill="#ff6a00"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <div class="brand-name">InferTune</div>
+          <div class="brand-sub">BLOOD v0.0.23</div>
+        </div>
+      </div>
+
+      <nav class="nav-list">
+        <button class="nav-item active" data-page="telemetry" title="Telemetry Cockpit (1)">
+          <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M2.5 13.5L6.5 8.5L10 11.5L14 5.5L17.5 9.5" stroke-linecap="round" stroke-linejoin="round"/><rect x="2" y="3" width="16" height="14" rx="2.5" opacity="0.45"/></svg>
+          <span class="nav-label">Telemetry</span>
+          <kbd class="nav-kbd">1</kbd>
+        </button>
+        <button class="nav-item" data-page="tuning" title="Tuning & Profiles (2)">
+          <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 6h12M4 10h12M4 14h12" stroke-linecap="round" opacity="0.45"/><circle cx="7.5" cy="6" r="2" fill="currentColor"/><circle cx="13" cy="10" r="2" fill="currentColor"/><circle cx="9.5" cy="14" r="2" fill="currentColor"/></svg>
+          <span class="nav-label">Tuning</span>
+          <kbd class="nav-kbd">2</kbd>
+        </button>
+        <button class="nav-item" data-page="fan" title="Fan Curve Studio (3)">
+          <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="10" cy="10" r="2.2"/><path d="M10 7.8C10 4.5 12.6 3 14.2 4.5C15.5 5.8 14 8.5 12.2 9.5M12.2 10.5C15.2 11 16.5 13.4 15 15C13.7 16.3 11 14.5 10.4 12.2M9.6 12.2C9 15.3 6.5 16.5 5 15C3.7 13.7 5.5 11 7.8 10.4M7.8 9.6C4.7 9 3.5 6.5 5 5C6.3 3.7 9 5.5 9.6 7.8" stroke-linecap="round"/></svg>
+          <span class="nav-label">Fan Curve</span>
+          <kbd class="nav-kbd">3</kbd>
+        </button>
+        <button class="nav-item" data-page="hardware" title="Hardware Matrix (4)">
+          <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="4.5" y="4.5" width="11" height="11" rx="2"/><rect x="7.5" y="7.5" width="5" height="5" rx="0.8" opacity="0.6"/><path d="M8 2v2.5M12 2v2.5M8 15.5V18M12 15.5V18M2 8h2.5M2 12h2.5M15.5 8H18M15.5 12H18" stroke-linecap="round"/></svg>
+          <span class="nav-label">Hardware</span>
+          <kbd class="nav-kbd">4</kbd>
+        </button>
+        <button class="nav-item" data-page="daemon" title="Daemon & Diagnostics (5)">
+          <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 6l4 4-4 4M10.5 14h5.5" stroke-linecap="round" stroke-linejoin="round"/><rect x="2" y="3" width="16" height="14" rx="2.5" opacity="0.45"/></svg>
+          <span class="nav-label">Daemon</span>
+          <kbd class="nav-kbd">5</kbd>
+        </button>
+      </nav>
+
+      <div class="rail-footer">
+        <div class="stream-pill" id="stream-pill">
+          <span class="pulse-dot" id="stream-dot"></span>
+          <span id="stream-label">CONNECTING…</span>
+        </div>
+        <div class="sibling-pill hidden" id="lactd-pill" title="lactd.service is active; real /sys writes remain blocked">
+          <span class="dot-amber"></span>
+          <span>lactd · RO guard</span>
+        </div>
+        <button class="rail-help-btn" id="btn-shortcuts" title="Keyboard shortcuts (?)">
+          <span>Shortcuts</span>
+          <kbd>?</kbd>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Content Column -->
+    <div class="workspace">
+      <!-- Top Command Bar -->
+      <header class="topbar">
+        <div class="gpu-switcher" id="gpu-switcher" role="tablist" aria-label="Detected GPUs"></div>
+        <div class="topbar-actions">
+          <button class="chip-btn hidden" id="btn-mock-load" title="Toggle simulated 85% inference workload (L)">
+            <span class="chip-dot"></span>
+            <span id="mock-load-text">Sim Load: Off</span>
+          </button>
+          <button class="chip-btn" id="btn-freeze" title="Pause / Resume live stream (Space)">
+            <span id="freeze-text">Live</span>
+          </button>
+          <span class="mode-badge" id="mode-badge">BOOTING</span>
+        </div>
+      </header>
+
+      <!-- Main Scrolling Viewport -->
+      <main class="main-view">
+        <!-- PAGE 1: TELEMETRY COCKPIT -->
+        <section class="page active" id="page-telemetry">
+          <div class="asleep-banner hidden" id="asleep-banner">
+            <span class="asleep-dot"></span>
+            <strong>GPU Runtime-Suspended (D3cold)</strong>
+            <span>Sensors paused to avoid waking the card. Values remain <code>--</code>, never fabricated zeros.</span>
+          </div>
+
+          <div class="hero-grid">
+            <!-- Thermal Hero -->
+            <article class="hero-card" id="card-thermal">
+              <div class="hero-head">
+                <span class="hero-kicker">THERMAL</span>
+                <span class="verify-pill" id="pill-thermal">LIVE</span>
+              </div>
+              <div class="hero-body">
+                <div class="gauge-wrap">
+                  <svg class="arc-gauge" viewBox="0 0 140 80" aria-hidden="true">
+                    <path class="arc-track" d="M 14 70 A 56 56 0 0 1 126 70" />
+                    <path class="arc-fill" id="arc-temp" d="M 14 70 A 56 56 0 0 1 126 70" />
+                  </svg>
+                  <div class="hero-readout">
+                    <span class="hero-num" id="val-junc">--</span>
+                    <span class="hero-unit">°C</span>
+                  </div>
+                  <div class="hero-sub">Junction</div>
+                </div>
+              </div>
+              <div class="metric-rows">
+                <div class="mrow"><span>Edge</span><strong id="val-edge">-- °C</strong></div>
+                <div class="mrow"><span>Memory</span><strong id="val-memtemp">-- °C</strong></div>
+                <div class="mrow"><span>Headroom</span><strong id="val-headroom">-- °C</strong></div>
+              </div>
+              <canvas class="mini-spark" id="spark-temp" height="28"></canvas>
+            </article>
+
+            <!-- Power Hero -->
+            <article class="hero-card" id="card-power">
+              <div class="hero-head">
+                <span class="hero-kicker">POWER ENVELOPE</span>
+                <span class="verify-pill" id="pill-power">PPT</span>
+              </div>
+              <div class="hero-body">
+                <div class="gauge-wrap">
+                  <svg class="arc-gauge" viewBox="0 0 140 80" aria-hidden="true">
+                    <path class="arc-track" d="M 14 70 A 56 56 0 0 1 126 70" />
+                    <path class="arc-fill accent" id="arc-power" d="M 14 70 A 56 56 0 0 1 126 70" />
+                  </svg>
+                  <div class="hero-readout">
+                    <span class="hero-num" id="val-power">--</span>
+                    <span class="hero-unit">W</span>
+                  </div>
+                  <div class="hero-sub">Package Draw</div>
+                </div>
+              </div>
+              <div class="metric-rows">
+                <div class="mrow"><span>Power Cap</span><strong id="val-cap">-- W</strong></div>
+                <div class="mrow"><span>Utilization</span><strong id="val-cap-pct">-- %</strong></div>
+                <div class="mrow"><span>HW Bounds</span><strong id="val-cap-range">--</strong></div>
+              </div>
+              <canvas class="mini-spark" id="spark-power" height="28"></canvas>
+            </article>
+
+            <!-- Clocks & Load Hero -->
+            <article class="hero-card" id="card-clocks">
+              <div class="hero-head">
+                <span class="hero-kicker">CLOCKS &amp; ENGINE</span>
+                <span class="verify-pill" id="pill-busy">DPM</span>
+              </div>
+              <div class="hero-body">
+                <div class="gauge-wrap">
+                  <svg class="arc-gauge" viewBox="0 0 140 80" aria-hidden="true">
+                    <path class="arc-track" d="M 14 70 A 56 56 0 0 1 126 70" />
+                    <path class="arc-fill cyan" id="arc-busy" d="M 14 70 A 56 56 0 0 1 126 70" />
+                  </svg>
+                  <div class="hero-readout">
+                    <span class="hero-num" id="val-sclk">--</span>
+                    <span class="hero-unit">MHz</span>
+                  </div>
+                  <div class="hero-sub">GFX Clock</div>
+                </div>
+              </div>
+              <div class="metric-rows">
+                <div class="mrow"><span>Mem Clock</span><strong id="val-mclk">-- MHz</strong></div>
+                <div class="mrow"><span>GPU Busy</span><strong id="val-busy">-- %</strong></div>
+                <div class="mrow"><span>Core Voltage</span><strong id="val-volt">-- mV</strong></div>
+              </div>
+              <canvas class="mini-spark" id="spark-busy" height="28"></canvas>
+            </article>
+
+            <!-- VRAM & Cooling Hero -->
+            <article class="hero-card" id="card-vram">
+              <div class="hero-head">
+                <span class="hero-kicker">VRAM &amp; COOLING</span>
+                <span class="verify-pill" id="pill-fan">AUTO</span>
+              </div>
+              <div class="hero-body vram-hero-body">
+                <div class="vram-big">
+                  <span class="hero-num" id="val-vram-used">--</span>
+                  <span class="hero-unit">GiB</span>
+                  <span class="vram-total" id="val-vram-total">/ -- GiB</span>
+                </div>
+                <div class="vram-bar-track">
+                  <div class="vram-bar-fill" id="bar-vram" style="width:0%"></div>
+                </div>
+                <div class="vram-pct-row">
+                  <span id="val-vram-pct">--% allocated</span>
+                  <span id="val-pm-state">PM: --</span>
+                </div>
+              </div>
+              <div class="metric-rows">
+                <div class="mrow"><span>Fan Speed</span><strong id="val-fan-rpm">-- RPM</strong></div>
+                <div class="mrow"><span>Fan Duty</span><strong id="val-fan-pwm">-- %</strong></div>
+                <div class="mrow"><span>Fan Owner</span><strong id="val-fan-owner">--</strong></div>
+              </div>
+              <canvas class="mini-spark" id="spark-fan" height="28"></canvas>
+            </article>
+          </div>
+
+          <!-- 60fps Synchronized Oscilloscope -->
+          <section class="panel scope-panel">
+            <div class="panel-head">
+              <div>
+                <h2 class="panel-title">LIVE TELEMETRY OSCILLOSCOPE</h2>
+                <p class="panel-sub" id="scope-subtitle">Synchronized rolling trace · hover to inspect exact sample</p>
+              </div>
+              <div class="scope-controls">
+                <div class="trace-toggles" id="trace-toggles">
+                  <button class="trace-chip active" data-trace="temp"><i class="sw sw-temp"></i>Junction °C</button>
+                  <button class="trace-chip active" data-trace="power"><i class="sw sw-power"></i>Power W</button>
+                  <button class="trace-chip active" data-trace="busy"><i class="sw sw-busy"></i>Busy %</button>
+                  <button class="trace-chip active" data-trace="fan"><i class="sw sw-fan"></i>Fan %</button>
+                </div>
+                <div class="seg-group" id="window-segs">
+                  <button class="seg-btn" data-win="60">30s</button>
+                  <button class="seg-btn active" data-win="120">60s</button>
+                  <button class="seg-btn" data-win="240">120s</button>
+                </div>
+              </div>
+            </div>
+            <div class="scope-stage" id="scope-stage">
+              <canvas id="scope-canvas"></canvas>
+              <div class="scope-tooltip hidden" id="scope-tooltip"></div>
+            </div>
+          </section>
+        </section>
+
+        <!-- PAGE 2: TUNING & PROFILES -->
+        <section class="page" id="page-tuning">
+          <div class="safety-banner" id="tuning-banner">
+            <div class="safety-left">
+              <span class="safety-dot" id="tuning-dot"></span>
+              <div>
+                <strong id="tuning-banner-title">Checking write path…</strong>
+                <div class="safety-desc" id="tuning-banner-desc">Inspecting daemon capabilities and hardware limits.</div>
+              </div>
+            </div>
+            <button class="btn btn-ghost" id="btn-reset-defaults">Reset to Stock</button>
+          </div>
+
+          <div class="two-col">
+            <!-- Tuning Sliders Column -->
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2 class="panel-title">PRECISION OVERDRIVE &amp; POWER</h2>
+                  <p class="panel-sub" id="tuning-gpu-subtitle">Selected GPU controls with hardware-clamped safety limits</p>
+                </div>
+                <span class="verify-pill" id="tuning-readback-badge">UNMODIFIED</span>
+              </div>
+
+              <!-- Power Cap Control -->
+              <div class="control-block" id="ctrl-power">
+                <div class="ctrl-top">
+                  <label for="slider-power">Power Cap (PPT Ceiling)</label>
+                  <div class="ctrl-val-group">
+                    <button class="step-btn" data-step="power" data-delta="-5">-5</button>
+                    <span class="ctrl-value" id="lbl-power">-- W</span>
+                    <button class="step-btn" data-step="power" data-delta="5">+5</button>
+                    <button class="btn btn-primary btn-sm" id="btn-apply-power">Apply</button>
+                  </div>
+                </div>
+                <input type="range" id="slider-power" min="210" max="330" step="1" value="300" />
+                <div class="ctrl-ticks">
+                  <span id="tick-power-min">210 W</span>
+                  <span id="tick-power-def">Default 300 W</span>
+                  <span id="tick-power-max">330 W (Hard cap 400 W)</span>
+                </div>
+                <div class="quick-chips" id="power-presets">
+                  <button class="qchip" data-watts="210">Eco 210W</button>
+                  <button class="qchip" data-watts="250">Quiet 250W</button>
+                  <button class="qchip" data-watts="300">Stock 300W</button>
+                  <button class="qchip" data-watts="330">Max 330W</button>
+                </div>
+              </div>
+
+              <!-- Voltage Offset Control -->
+              <div class="control-block" id="ctrl-volt">
+                <div class="ctrl-top">
+                  <label for="slider-volt">VDDGFX Voltage Offset (Undervolt)</label>
+                  <div class="ctrl-val-group">
+                    <button class="step-btn" data-step="volt" data-delta="-5">-5</button>
+                    <span class="ctrl-value" id="lbl-volt">0 mV</span>
+                    <button class="step-btn" data-step="volt" data-delta="5">+5</button>
+                    <button class="btn btn-primary btn-sm" id="btn-apply-volt">Apply</button>
+                  </div>
+                </div>
+                <input type="range" id="slider-volt" min="-200" max="0" step="5" value="0" />
+                <div class="ctrl-ticks">
+                  <span id="tick-volt-min">-200 mV</span>
+                  <span>Recommended -40 to -80 mV</span>
+                  <span id="tick-volt-max">0 mV (Stock)</span>
+                </div>
+              </div>
+
+              <!-- Clock Offset Control -->
+              <div class="control-block" id="ctrl-clock">
+                <div class="ctrl-top">
+                  <label for="slider-clock">SCLK Frequency Offset</label>
+                  <div class="ctrl-val-group">
+                    <button class="step-btn" data-step="clock" data-delta="-25">-25</button>
+                    <span class="ctrl-value" id="lbl-clock">0 MHz</span>
+                    <button class="step-btn" data-step="clock" data-delta="25">+25</button>
+                    <button class="btn btn-primary btn-sm" id="btn-apply-clock">Apply</button>
+                  </div>
+                </div>
+                <input type="range" id="slider-clock" min="-500" max="1000" step="25" value="0" />
+                <div class="ctrl-ticks">
+                  <span id="tick-clock-min">-500 MHz</span>
+                  <span>0 MHz Stock</span>
+                  <span id="tick-clock-max">+1000 MHz</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Profiles Deck Column -->
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2 class="panel-title">PROFILE DECK</h2>
+                  <p class="panel-sub">Atomic JSON profiles synced with daemon store</p>
+                </div>
+                <span class="count-pill" id="profile-count">0</span>
+              </div>
+
+              <div class="profile-list" id="profile-list"></div>
+
+              <form class="save-profile-form" id="form-save-profile">
+                <div class="form-title">Save Current Tuning as Profile</div>
+                <div class="form-row">
+                  <input type="text" id="prof-name" placeholder="Profile name (e.g. LLM-70B-Cool)" required maxlength="48" />
+                  <button type="submit" class="btn btn-primary">Save</button>
+                </div>
+                <input type="text" id="prof-desc" placeholder="Optional description" maxlength="120" />
+              </form>
+            </div>
+          </div>
+        </section>
+
+        <!-- PAGE 3: INTERACTIVE FAN CURVE STUDIO -->
+        <section class="page" id="page-fan">
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <h2 class="panel-title">INTERACTIVE FAN CURVE STUDIO</h2>
+                <p class="panel-sub">Drag knots directly on the graph · live crosshair tracks current junction temperature &amp; fan duty</p>
+              </div>
+              <div class="seg-group" id="fan-mode-segs">
+                <button class="seg-btn active" data-fmode="auto">Firmware Auto</button>
+                <button class="seg-btn" data-fmode="manual">Manual PWM</button>
+                <button class="seg-btn" data-fmode="curve">Custom Curve</button>
+              </div>
+            </div>
+
+            <div class="fan-manual-bar hidden" id="fan-manual-bar">
+              <label for="slider-fan-pwm">Manual Fan Duty</label>
+              <input type="range" id="slider-fan-pwm" min="0" max="100" step="1" value="50" />
+              <strong class="ctrl-value" id="lbl-fan-pwm">50%</strong>
+              <button class="btn btn-primary btn-sm" id="btn-apply-manual-fan">Set PWM</button>
+            </div>
+
+            <div class="fan-studio-grid">
+              <div class="curve-stage">
+                <svg id="fan-svg" viewBox="0 0 680 340" role="img" aria-label="Interactive fan curve editor"></svg>
+                <div class="curve-drag-tip hidden" id="curve-drag-tip"></div>
+              </div>
+              <div class="fan-sidebar">
+                <div class="sub-block">
+                  <div class="sub-label">CURVE PRESETS</div>
+                  <div class="preset-stack">
+                    <button class="btn btn-ghost btn-full" data-fpreset="silent">Silent (Low RPM &lt; 65°C)</button>
+                    <button class="btn btn-ghost btn-full" data-fpreset="balanced">Balanced (Linear 35–90°C)</button>
+                    <button class="btn btn-ghost btn-full" data-fpreset="aggressive">Aggressive (Inference Cooling)</button>
+                  </div>
+                </div>
+                <div class="sub-block">
+                  <div class="sub-label">CONTROL POINTS</div>
+                  <div class="knot-table" id="knot-table"></div>
+                </div>
+                <div class="fan-actions">
+                  <button class="btn btn-primary btn-full" id="btn-commit-curve">Commit Fan Curve</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- PAGE 4: HARDWARE & CAPABILITIES MATRIX -->
+        <section class="page" id="page-hardware">
+          <div class="hw-grid" id="hw-grid"></div>
+        </section>
+
+        <!-- PAGE 5: DAEMON & DIAGNOSTICS -->
+        <section class="page" id="page-daemon">
+          <div class="diag-kpi-grid" id="diag-kpi-grid"></div>
+          <div class="two-col">
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2 class="panel-title">JSON-RPC v1.0 CONSOLE</h2>
+                  <p class="panel-sub">Execute live protocol methods against the active Blood backend</p>
+                </div>
+              </div>
+              <div class="quick-chips" id="rpc-presets">
+                <button class="qchip" data-rpc="hello">hello</button>
+                <button class="qchip" data-rpc="list_gpus">list_gpus</button>
+                <button class="qchip" data-rpc="get_limits">get_limits</button>
+                <button class="qchip" data-rpc="get_state">get_state</button>
+                <button class="qchip" data-rpc="get_telemetry">get_telemetry</button>
+                <button class="qchip" data-rpc="daemon_status">daemon_status</button>
+              </div>
+              <form class="rpc-form" id="form-rpc">
+                <div class="form-row">
+                  <input type="text" id="rpc-method" value="daemon_status" placeholder="Method name" />
+                  <button type="submit" class="btn btn-primary">Send RPC</button>
+                </div>
+                <textarea id="rpc-params" rows="3" spellcheck="false">{}</textarea>
+              </form>
+              <pre class="code-box" id="rpc-output">// Response output appears here</pre>
+            </div>
+
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2 class="panel-title">LIVE EVENT STREAM</h2>
+                  <p class="panel-sub">Recent SSE telemetry frames &amp; verified actions</p>
+                </div>
+                <button class="btn btn-ghost btn-sm" id="btn-clear-log">Clear</button>
+              </div>
+              <div class="event-log" id="event-log"></div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Toast Stack -->
+  <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
+
+  <!-- Shortcuts Modal -->
+  <div class="modal-backdrop hidden" id="shortcuts-modal" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>Keyboard Shortcuts</h3>
+        <button class="btn btn-ghost btn-sm" id="btn-close-modal">Esc</button>
+      </div>
+      <div class="shortcut-list">
+        <div class="sc-row"><span>Switch pages (Telemetry → Daemon)</span><kbd>1 – 5</kbd></div>
+        <div class="sc-row"><span>Cycle active GPU</span><kbd>Tab</kbd></div>
+        <div class="sc-row"><span>Freeze / Resume oscilloscope</span><kbd>Space</kbd></div>
+        <div class="sc-row"><span>Toggle simulated workload (mock mode)</span><kbd>L</kbd></div>
+        <div class="sc-row"><span>Toggle this shortcut reference</span><kbd>?</kbd></div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
