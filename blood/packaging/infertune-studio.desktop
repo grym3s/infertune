@@ -1,0 +1,22 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=InferTune Studio
+GenericName=AMD GPU Telemetry & Tuning Instrument
+Comment=Real-time RDNA GPU telemetry, thermal cutaway, and precision tuning powered by Blood
+Exec=/home/brian/.local/bin/infertune-studio
+Icon=infertune-studio
+Terminal=false
+Categories=System;Monitor;Settings;HardwareSettings;
+Keywords=AMD;GPU;Radeon;R9700;8060S;Telemetry;Undervolt;Fan;Power;Blood;
+StartupNotify=true
+StartupWMClass=infertune-studio
+Actions=mock;tui;
+
+[Desktop Action mock]
+Name=Open Mock Sandbox (Interactive Tuning)
+Exec=/home/brian/.local/bin/infertune-studio --mock
+
+[Desktop Action tui]
+Name=Open Terminal Cockpit (Blood TUI)
+Exec=/usr/bin/ptyxis -- /home/brian/.local/bin/infertune-studio --tui

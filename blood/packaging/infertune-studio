@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+LIBEXEC_DIR="${HOME}/.local/libexec/infertune"
+DEV_TARGET="/home/brian/Projects/infertune/blood/target"
+
+find_bin() {
+  local name="$1"
+  if [[ -x "${LIBEXEC_DIR}/${name}" ]]; then
+    printf '%s\n' "${LIBEXEC_DIR}/${name}"
+  elif [[ -x "${DEV_TARGET}/${name}" ]]; then
+    printf '%s\n' "${DEV_TARGET}/${name}"
+  else
+    echo "infertune-studio: missing binary ${name}" >&2
+    exit 1
+  fi
+}
+
+MODE="live"
+PORT=""
+SOCKET_PATH=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --mock)
+      MODE="mock"
+      shift
+      ;;
+    --tui)
+      MODE="tui"
+      shift
+      ;;
+    --port)
+      PORT="${2:?missing port}"
+      shift 2
+      ;;
+    --socket)
+      SOCKET_PATH="${2:?missing socket path}"
+      shift 2
+      ;;
+    -h|--help)
+      cat <<'EOF'
+Usage: infertune-studio [--mock | --tui] [--port N] [--socket PATH]
+  Default: launch InferTune Studio desktop window (auto-detects /run/tunerd/tunerd.sock, else safe read-only live sysfs)
+  --mock   launch interactive mock sandbox on port 7798
+  --tui    launch InferTune Blood terminal UI
+EOF
+      exit 0
+      ;;
+    *)
+      echo "infertune-studio: unknown flag: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ -z "${SOCKET_PATH}" && "${MODE}" != "mock" && -S "/run/tunerd/tunerd.sock" && -r "/run/tunerd/tunerd.sock" && -w "/run/tunerd/tunerd.sock" ]]; then
+  SOCKET_PATH="/run/tunerd/tunerd.sock"
+fi
+
+if [[ "${MODE}" == "tui" ]]; then
+  TUI_BIN="$(find_bin infertune-tui-blood)"
+  if [[ -n "${SOCKET_PATH}" ]]; then
+    exec "${TUI_BIN}" --socket "${SOCKET_PATH}"
+  else
+    exec "${TUI_BIN}"
+  fi
+fi
+
+if [[ -z "${PORT}" ]]; then
+  if [[ "${MODE}" == "mock" ]]; then
+    PORT=7798
+  else
+    PORT=7797
+  fi
+fi
+
+WEB_BIN="$(find_bin infertune-web-blood)"
+URL="http://127.0.0.1:${PORT}"
+SPAWNED_PID=""
+
+cleanup() {
+  if [[ -n "${SPAWNED_PID}" ]] && kill -0 "${SPAWNED_PID}" 2>/dev/null; then
+    kill -TERM "${SPAWNED_PID}" 2>/dev/null || true
+    wait "${SPAWNED_PID}" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT INT TERM
+
+if ! curl -fsS --max-time 1 "${URL}/health" >/dev/null 2>&1; then
+  SERVER_ARGS=(--port "${PORT}" --interval-ms 500)
+  if [[ "${MODE}" == "mock" ]]; then
+    SERVER_ARGS+=(--mock)
+  elif [[ -n "${SOCKET_PATH}" ]]; then
+    SERVER_ARGS+=(--socket "${SOCKET_PATH}")
+  fi
+  "${WEB_BIN}" "${SERVER_ARGS[@]}" >/dev/null 2>&1 &
+  SPAWNED_PID=$!
+
+  READY=0
+  for _ in $(seq 1 50); do
+    if curl -fsS --max-time 1 "${URL}/health" >/dev/null 2>&1; then
+      READY=1
+      break
+    fi
+    sleep 0.1
+  done
+  if [[ "${READY}" -ne 1 ]]; then
+    echo "infertune-studio: server failed to become healthy on ${URL}" >&2
+    exit 1
+  fi
+fi
+
+PROFILE_DIR="${XDG_CACHE_HOME:-${HOME}/.cache}/infertune-studio-${MODE}"
+mkdir -p "${PROFILE_DIR}"
+
+if command -v google-chrome >/dev/null 2>&1; then
+  google-chrome \
+    --ozone-platform=x11 \
+    --class=infertune-studio \
+    --app="${URL}" \
+    --window-size=1440,900 \
+    --user-data-dir="${PROFILE_DIR}" \
+    --no-first-run \
+    --no-default-browser-check \
+    --password-store=basic \
+    >/dev/null 2>&1
+elif command -v chromium >/dev/null 2>&1; then
+  chromium \
+    --ozone-platform=x11 \
+    --class=infertune-studio \
+    --app="${URL}" \
+    --window-size=1440,900 \
+    --user-data-dir="${PROFILE_DIR}" \
+    --no-first-run \
+    --no-default-browser-check \
+    >/dev/null 2>&1
+else
+  xdg-open "${URL}" >/dev/null 2>&1 &
+  if [[ -n "${SPAWNED_PID}" ]]; then
+    wait "${SPAWNED_PID}"
+  fi
+fi
