@@ -1,0 +1,15 @@
+Package {
+    name: "infertune_win_adlx"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "infertune_core", source: .Path { path: "../infertune_core" }, caps: [] }
+    ]
+    ffi: Ffi {
+        symbols: ["adlx_shim_*"]
+        windows: Link {
+            c_sources: ["csrc/adlx_shim.c"]
+            include_dirs: ["csrc"]
+        }
+    }
+}

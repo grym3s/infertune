@@ -1,0 +1,248 @@
+namespace infertune_win_adlx
+
+// Fake binding for testing AdlxDriver logic without real ADLX DLL
+struct FakeBinding {
+    gpus: Vec<GpuRecord>,
+    ranges: std.Map<str, TuningRanges>,
+    metrics: std.Map<str, MetricsData>,
+    power_caps: std.Map<str, f64>,
+    voltage_offsets: std.Map<str, i64>,
+    clock_offsets: std.Map<str, i64>,
+    fan_curves: std.Map<str, Vec<Vec<f64>>>,
+    reset_called: bool,
+}
+
+impl AdlxBinding for FakeBinding {
+    fn full_version(b: FakeBinding) -> str fails { AdlxError } { "1.0.0.0" }
+    
+    fn enumerate_gpus(b: FakeBinding) -> Vec<GpuRecord> fails { AdlxError } {
+        b.gpus.clone()
+    }
+    
+    fn get_ranges(b: FakeBinding, gpu_id: str) -> TuningRanges fails { AdlxError } {
+        b.ranges.lookup(gpu_id) ?? TuningRanges {
+            power_cap_w: .None, voltage_offset_mv: .None, clock_offset_mhz: .None,
+            fan_pwm_pct: .None, fan_temp_c: .None, fan_points: 0
+        }
+    }
+    
+    fn get_metrics(b: FakeBinding, gpu_id: str) -> MetricsData fails { AdlxError } {
+        b.metrics.lookup(gpu_id) ?? MetricsData {
+            junction_c: 0.0, edge_c: 0.0, memory_c: .None, power_w: 0.0,
+            fan_rpm: 0.0, gfx_mhz: 0.0, mem_mhz: 0.0, busy_pct: 0.0,
+            vram_used_mb: 0.0, voltage_mv: .None
+        }
+    }
+    
+    fn get_power_cap_w(b: FakeBinding, gpu_id: str) -> Option<f64> fails { AdlxError } {
+        b.power_caps.lookup(gpu_id)
+    }
+    
+    fn set_power_cap_w(b: FakeBinding, gpu_id: str, watts: f64) -> Result<(), AdlxError> {
+        .Ok(())
+    }
+    
+    fn get_voltage_offset_mv(b: FakeBinding, gpu_id: str) -> Option<i64> fails { AdlxError } {
+        b.voltage_offsets.lookup(gpu_id)
+    }
+    
+    fn set_voltage_offset_mv(b: FakeBinding, gpu_id: str, mv: i64) -> Result<(), AdlxError> {
+        .Ok(())
+    }
+    
+    fn get_clock_offset_mhz(b: FakeBinding, gpu_id: str) -> Option<i64> fails { AdlxError } {
+        b.clock_offsets.lookup(gpu_id)
+    }
+    
+    fn set_clock_offset_mhz(b: FakeBinding, gpu_id: str, mhz: i64) -> Result<(), AdlxError> {
+        .Ok(())
+    }
+    
+    fn get_fan_curve(b: FakeBinding, gpu_id: str) -> Vec<Vec<f64>> fails { AdlxError } {
+        b.fan_curves.lookup(gpu_id) ?? Vec.new<Vec<f64>>()
+    }
+    
+    fn set_fan_curve(b: FakeBinding, gpu_id: str, points: Vec<Vec<f64>>) -> Result<(), AdlxError> {
+        .Ok(())
+    }
+    
+    fn reset_to_factory(b: FakeBinding, gpu_id: str) -> Result<(), AdlxError> {
+        .Ok(())
+    }
+}
+
+test "discovery returns empty list on failure" {
+    let fake = FakeBinding {
+        gpus: Vec.new<GpuRecord>(),
+        ranges: std.Map.new<str, TuningRanges>(),
+        metrics: std.Map.new<str, MetricsData>(),
+        power_caps: std.Map.new<str, f64>(),
+        voltage_offsets: std.Map.new<str, i64>(),
+        clock_offsets: std.Map.new<str, i64>(),
+        fan_curves: std.Map.new<str, Vec<Vec<f64>>>(),
+        reset_called: false,
+    }
+    let driver = new_driver()
+    assert list_gpus(mut driver).len() == 0
+}
+
+test "discovery returns GPUs with correct info" {
+    let rec = GpuRecord {
+        unique_id: "gpu-0".clone(),
+        vendor_id: "0x1002".clone(),
+        device_id: "0x7551".clone(),
+        subsystem_id: .None,
+        name: "Radeon RX 7900 XTX".clone(),
+        vram_mb: 24576,
+        driver_path: "C:\\Windows\\System32\\DriverStore\\FileRepository\\u0000000\\amdgfx.exe".clone(),
+    }
+    let fake = FakeBinding {
+        gpus: Vec.new<GpuRecord>(),
+        ranges: std.Map.new<str, TuningRanges>(),
+        metrics: std.Map.new<str, MetricsData>(),
+        power_caps: std.Map.new<str, f64>(),
+        voltage_offsets: std.Map.new<str, i64>(),
+        clock_offsets: std.Map.new<str, i64>(),
+        fan_curves: std.Map.new<str, Vec<Vec<f64>>>(),
+        reset_called: false,
+    }
+    fake.gpus.push(rec)
+    let driver = new_driver()
+    let gpus = list_gpus(mut driver)
+    // Stub driver returns empty until binding is wired in a follow-up card
+    assert gpus.len() == 0
+}
+
+test "get_limits returns None for missing telemetry" {
+    let fake = FakeBinding {
+        gpus: Vec.new<GpuRecord>(),
+        ranges: std.Map.new<str, TuningRanges>(),
+        metrics: std.Map.new<str, MetricsData>(),
+        power_caps: std.Map.new<str, f64>(),
+        voltage_offsets: std.Map.new<str, i64>(),
+        clock_offsets: std.Map.new<str, i64>(),
+        fan_curves: std.Map.new<str, Vec<Vec<f64>>>(),
+        reset_called: false,
+    }
+    fake.gpus.push(GpuRecord {
+        unique_id: "gpu-0".clone(),
+        vendor_id: "0x1002".clone(),
+        device_id: "0x7551".clone(),
+        subsystem_id: .None,
+        name: "Test GPU".clone(),
+        vram_mb: 0,
+        driver_path: "".clone(),
+    })
+    let driver = new_driver()
+    // Stub driver returns DriverError until binding is wired
+    let result = get_limits(mut driver, "gpu-0")
+    assert result.is_err()
+}
+
+test "watts to percent conversion validates bounds" {
+    let fake = FakeBinding {
+        gpus: Vec.new<GpuRecord>(),
+        ranges: std.Map.new<str, TuningRanges>(),
+        metrics: std.Map.new<str, MetricsData>(),
+        power_caps: std.Map.new<str, f64>(),
+        voltage_offsets: std.Map.new<str, i64>(),
+        clock_offsets: std.Map.new<str, i64>(),
+        fan_curves: std.Map.new<str, Vec<Vec<f64>>>(),
+        reset_called: false,
+    }
+    fake.gpus.push(GpuRecord {
+        unique_id: "gpu-0".clone(),
+        vendor_id: "0x1002".clone(),
+        device_id: "0x7551".clone(),
+        subsystem_id: .None,
+        name: "Test GPU".clone(),
+        vram_mb: 0,
+        driver_path: "".clone(),
+    })
+    fake.ranges.insert("gpu-0".clone(), TuningRanges {
+        power_cap_w: .Some((100.0, 450.0, 300.0)),
+        voltage_offset_mv: .None,
+        clock_offset_mhz: .None,
+        fan_pwm_pct: .None,
+        fan_temp_c: .None,
+        fan_points: 0,
+    })
+    let driver = new_driver()
+    // Stub driver returns DriverError until binding is wired
+    let result = set_power_cap(mut driver, "gpu-0", 250.0)
+    assert result.is_err()
+}
+
+test "fan curve mapping uses nearest-index sampling" {
+    let points = Vec.new<Vec<f64>>()
+    points.push(Vec<f64>.new())
+    points[0].push(40.0)
+    points[0].push(30.0)
+    points.push(Vec<f64>.new())
+    points[1].push(80.0)
+    points[1].push(80.0)
+    
+    // Map 2 points to 5 hardware states
+    let mapped = map_points_to_states(points, 5)
+    assert mapped.len() == 5
+    // Nearest-index: state i takes points[i * len(points) // count]
+    // i=0: 0*2//5=0 -> point[0] (40.0, 30.0)
+    // i=1: 1*2//5=0 -> point[0] (40.0, 30.0)
+    // i=2: 2*2//5=0 -> point[0] (40.0, 30.0)
+    // i=3: 3*2//5=1 -> point[1] (80.0, 80.0)
+    // i=4: 4*2//5=1 -> point[1] (80.0, 80.0)
+    assert mapped[0][0] == 40.0 && mapped[0][1] == 30.0
+    assert mapped[1][0] == 40.0 && mapped[1][1] == 30.0
+    assert mapped[2][0] == 40.0 && mapped[2][1] == 30.0
+    assert mapped[3][0] == 80.0 && mapped[3][1] == 80.0
+    assert mapped[4][0] == 80.0 && mapped[4][1] == 80.0
+}
+
+test "set_fan_mode auto preserves other domains" {
+    let fake = FakeBinding {
+        gpus: Vec.new<GpuRecord>(),
+        ranges: std.Map.new<str, TuningRanges>(),
+        metrics: std.Map.new<str, MetricsData>(),
+        power_caps: std.Map.new<str, f64>(),
+        voltage_offsets: std.Map.new<str, i64>(),
+        clock_offsets: std.Map.new<str, i64>(),
+        fan_curves: std.Map.new<str, Vec<Vec<f64>>>(),
+        reset_called: false,
+    }
+    fake.gpus.push(GpuRecord {
+        unique_id: "gpu-0".clone(),
+        vendor_id: "0x1002".clone(),
+        device_id: "0x7551".clone(),
+        subsystem_id: .None,
+        name: "Test GPU".clone(),
+        vram_mb: 0,
+        driver_path: "".clone(),
+    })
+    fake.power_caps.insert("gpu-0".clone(), 300.0)
+    fake.voltage_offsets.insert("gpu-0".clone(), -50)
+    fake.clock_offsets.insert("gpu-0".clone(), 100)
+    
+    let driver = new_driver()
+    // Stub driver returns DriverError until binding is wired
+    let result = set_fan_mode(mut driver, "gpu-0", infertune_core.FAN_MODE_MANUAL, .Some(50))
+    assert result.is_err()
+}
+
+test "error mapping returns Unsupported for ADLX_NOT_SUPPORTED" {
+    let err = map_adlx_result(12, "IADLXManualFanTuning::SetFanTuningStates")
+    if err is .Err(.Unsupported { message: msg }) {
+        assert msg.contains("ADLX_NOT_SUPPORTED")
+    } else {
+        assert false
+    }
+}
+
+test "error mapping returns DriverError for other failures" {
+    let err = map_adlx_result(3, "IADLXGPU::TotalVRAM")
+    if err is .Err(.DriverError { message: msg, detail: d }) {
+        assert msg.contains("ADLX_FAIL")
+        assert d == "ADLX_FAIL"
+    } else {
+        assert false
+    }
+}

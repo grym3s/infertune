@@ -1,0 +1,101 @@
+namespace infertune_win_adlx
+
+// Mockable binding interface matching daemon/drivers/win_adlx.py AdlxBinding
+pub trait AdlxBinding {
+    fn full_version(b: AdlxBinding) -> str fails { AdlxError }
+    fn enumerate_gpus(b: AdlxBinding) -> Vec<GpuRecord> fails { AdlxError }
+    fn get_ranges(b: AdlxBinding, gpu_id: str) -> TuningRanges fails { AdlxError }
+    fn get_metrics(b: AdlxBinding, gpu_id: str) -> MetricsData fails { AdlxError }
+    fn get_power_cap_w(b: AdlxBinding, gpu_id: str) -> Option<f64> fails { AdlxError }
+    fn set_power_cap_w(b: AdlxBinding, gpu_id: str, watts: f64) -> Result<(), AdlxError>
+    fn get_voltage_offset_mv(b: AdlxBinding, gpu_id: str) -> Option<i64> fails { AdlxError }
+    fn set_voltage_offset_mv(b: AdlxBinding, gpu_id: str, mv: i64) -> Result<(), AdlxError>
+    fn get_clock_offset_mhz(b: AdlxBinding, gpu_id: str) -> Option<i64> fails { AdlxError }
+    fn set_clock_offset_mhz(b: AdlxBinding, gpu_id: str, mhz: i64) -> Result<(), AdlxError>
+    fn get_fan_curve(b: AdlxBinding, gpu_id: str) -> Vec<Vec<f64>> fails { AdlxError }
+    fn set_fan_curve(b: AdlxBinding, gpu_id: str, points: Vec<Vec<f64>>) -> Result<(), AdlxError>
+    fn reset_to_factory(b: AdlxBinding, gpu_id: str) -> Result<(), AdlxError>
+}
+
+@derive(std.Eq)
+pub struct GpuRecord {
+    pub unique_id: str,
+    pub vendor_id: str,
+    pub device_id: str,
+    pub subsystem_id: Option<str>,
+    pub name: str,
+    pub vram_mb: u64,
+    pub driver_path: str,
+}
+
+@derive(std.Eq)
+pub struct TuningRanges {
+    pub power_cap_w: Option<(f64, f64, f64)>, // (min, max, default)
+    pub voltage_offset_mv: Option<(f64, f64)>,
+    pub clock_offset_mhz: Option<(f64, f64)>,
+    pub fan_pwm_pct: Option<(f64, f64)>,
+    pub fan_temp_c: Option<(f64, f64)>,
+    pub fan_points: u64,
+}
+
+@derive(std.Eq)
+pub struct MetricsData {
+    pub junction_c: f64,
+    pub edge_c: f64,
+    pub memory_c: Option<f64>,
+    pub power_w: f64,
+    pub fan_rpm: f64,
+    pub gfx_mhz: f64,
+    pub mem_mhz: f64,
+    pub busy_pct: f64,
+    pub vram_used_mb: f64,
+    pub voltage_mv: Option<f64>,
+}
+
+pub enum AdlxError {
+    Unsupported { message: str },
+    DriverError { message: str, detail: str },
+    InvalidArgs { message: str },
+}
+
+// Map ADLX_RESULT to AdlxError (single place, matching win_adlx.py adlx_call)
+pub fn map_adlx_result(result: i32, context: str) -> Result<(), AdlxError> {
+    if result == 0 {
+        return .Ok(())
+    }
+    let name = match result {
+        1 => "ADLX_ALREADY_ENABLED",
+        2 => "ADLX_ALREADY_INITIALIZED",
+        3 => "ADLX_FAIL",
+        4 => "ADLX_INVALID_ARGS",
+        5 => "ADLX_BAD_VER",
+        6 => "ADLX_UNKNOWN_INTERFACE",
+        7 => "ADLX_TERMINATED",
+        8 => "ADLX_ADL_INIT_ERROR",
+        9 => "ADLX_NOT_FOUND",
+        10 => "ADLX_INVALID_OBJECT",
+        11 => "ADLX_ORPHAN_OBJECTS",
+        12 => "ADLX_NOT_SUPPORTED",
+        13 => "ADLX_PENDING_OPERATION",
+        14 => "ADLX_GPU_INACTIVE",
+        _ => "ADLX_RESULT(${std.text.show(result)})"
+    }
+    if result == 12 {
+        return .Err(.Unsupported { message: "${context}: not supported by this GPU/driver (${name})" })
+    }
+    .Err(.DriverError { message: "${context} failed: ${name}", detail: name })
+}
+
+// Nearest-index fan curve mapping (matching win_adlx.py _map_points_to_states)
+pub fn map_points_to_states(points: Vec<Vec<f64>>, count: u64) -> Vec<Vec<f64>> {
+    if points.len() == count {
+        return points.clone()
+    }
+    let mapped = Vec.new<Vec<f64>>()
+    let n = points.len()
+    for i in 0..count {
+        let src_idx = std.num.min(n - 1, (i * n) / count)
+        mapped.push(points[src_idx].clone())
+    }
+    mapped
+}

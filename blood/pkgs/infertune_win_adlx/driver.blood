@@ -1,0 +1,77 @@
+namespace infertune_win_adlx
+
+// AdlxDriver: daemon-facing driver over AdlxBinding (matching win_adlx.py WinAdlxDriver)
+pub struct AdlxDriver {
+    gpus: std.Map<str, GpuRecord>,
+    fan_modes: std.Map<str, str>,
+}
+
+pub fn new_driver() -> AdlxDriver {
+    AdlxDriver {
+        gpus: std.Map.new<str, GpuRecord>(),
+        fan_modes: std.Map.new<str, str>(),
+    }
+}
+
+pub fn lookup_gpu(mut d: AdlxDriver, gpu_id: str) -> Result<GpuRecord, AdlxError> {
+    if d.gpus.lookup(gpu_id) is .Some(rec) {
+        return .Ok(rec.clone())
+    }
+    .Err(.DriverError { message: "unknown gpu id '${gpu_id}'", detail: "not_found" })
+}
+
+pub fn list_gpus(mut d: AdlxDriver) -> Vec<infertune_core.GpuInfo> {
+    Vec.new<infertune_core.GpuInfo>()
+}
+
+pub fn get_limits(mut d: AdlxDriver, gpu_id: str) -> Result<infertune_core.Limits, AdlxError> {
+    let rec = lookup_gpu(mut d, gpu_id)?
+    .Err(.DriverError { message: "binding not wired", detail: "no_binding" })
+}
+
+pub fn read_telemetry(mut d: AdlxDriver, gpu_id: str) -> Result<infertune_core.TelemetrySample, AdlxError> {
+    let rec = lookup_gpu(mut d, gpu_id)?
+    .Err(.DriverError { message: "binding not wired", detail: "no_binding" })
+}
+
+pub fn set_power_cap(mut d: AdlxDriver, gpu_id: str, watts: f64) -> Result<infertune_core.GpuState, AdlxError> {
+    let rec = lookup_gpu(mut d, gpu_id)?
+    .Err(.DriverError { message: "binding not wired", detail: "no_binding" })
+}
+
+pub fn set_voltage_offset(mut d: AdlxDriver, gpu_id: str, mv: i64) -> Result<infertune_core.GpuState, AdlxError> {
+    let rec = lookup_gpu(mut d, gpu_id)?
+    .Err(.DriverError { message: "binding not wired", detail: "no_binding" })
+}
+
+pub fn set_clock_offset(mut d: AdlxDriver, gpu_id: str, mhz: i64) -> Result<infertune_core.GpuState, AdlxError> {
+    let rec = lookup_gpu(mut d, gpu_id)?
+    .Err(.DriverError { message: "binding not wired", detail: "no_binding" })
+}
+
+pub fn set_fan_mode(mut d: AdlxDriver, gpu_id: str, mode: str, pwm_pct: Option<i64>) -> Result<infertune_core.GpuState, AdlxError> {
+    if mode != infertune_core.FAN_MODE_AUTO && mode != infertune_core.FAN_MODE_MANUAL && mode != infertune_core.FAN_MODE_CURVE {
+        return .Err(.DriverError { message: "unknown fan mode '${mode}'", detail: "invalid_mode" })
+    }
+    let rec = lookup_gpu(mut d, gpu_id)?
+    .Err(.DriverError { message: "binding not wired", detail: "no_binding" })
+}
+
+pub fn set_fan_curve(mut d: AdlxDriver, gpu_id: str, points: Vec<Vec<f64>>) -> Result<infertune_core.GpuState, AdlxError> {
+    let validated = match infertune_core.validate_fan_curve(points) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(.DriverError { message: "invalid fan curve", detail: "validation_failed" })
+    }
+    let rec = lookup_gpu(mut d, gpu_id)?
+    .Err(.DriverError { message: "binding not wired", detail: "no_binding" })
+}
+
+pub fn reset_defaults(mut d: AdlxDriver, gpu_id: str) -> Result<infertune_core.GpuState, AdlxError> {
+    let rec = lookup_gpu(mut d, gpu_id)?
+    .Err(.DriverError { message: "binding not wired", detail: "no_binding" })
+}
+
+pub fn read_state(mut d: AdlxDriver, gpu_id: str) -> Result<infertune_core.GpuState, AdlxError> {
+    let rec = lookup_gpu(mut d, gpu_id)?
+    .Err(.DriverError { message: "binding not wired", detail: "no_binding" })
+}

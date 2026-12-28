@@ -109,13 +109,17 @@ test "sums procfs VRAM for specific BDF" {
     }
 }
 
-test "mock driver initializes with 2 GPUs" {
+test "mock driver initializes with 3 GPUs (including runtime-suspended)" {
     let state = new_mock_state()
-    assert state.gpus.len() == 2
+    assert state.gpus.len() == 3
     assert state.gpus[0].card_name == "AMD Radeon AI PRO R9700"
     assert !state.gpus[0].is_igpu
+    assert !state.gpus[0].runtime_suspended
     assert state.gpus[1].card_name == "AMD Radeon 8060S Graphics"
     assert state.gpus[1].is_igpu
+    assert !state.gpus[1].runtime_suspended
+    assert state.gpus[2].card_name == "AMD Radeon AI PRO R9700 (sleeping)"
+    assert state.gpus[2].runtime_suspended
 }
 
 test "mock driver sets and validates power cap" {

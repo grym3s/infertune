@@ -2,7 +2,17 @@ Package {
     name: "infertune_web"
     version: "0.1.0"
     entry: "infertune_web.main"
-    ffi: Ffi {}
+    ffi: Ffi {
+        symbols: ["win_pipe_client_*"]
+        linux: Link {
+            c_sources: ["csrc/win_pipe_client.c"]
+            include_dirs: ["csrc"]
+        }
+        windows: Link {
+            c_sources: ["csrc/win_pipe_client.c"]
+            include_dirs: ["csrc"]
+        }
+    }
     caps: [.Fs, .Net, .Process, .Env, .Clock, .Scheduler, .Stdio]
     deps: [
         Dep { name: "infertune_core", source: .Path { path: "../infertune_core" }, caps: [] }

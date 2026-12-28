@@ -1,0 +1,71 @@
+name: Blood Windows
+
+on:
+  push:
+    paths:
+      - 'blood/**'
+      - 'web/**'
+      - 'packaging/windows/**'
+      - '.github/workflows/blood-windows.yml'
+  pull_request:
+    paths:
+      - 'blood/**'
+      - 'web/**'
+      - 'packaging/windows/**'
+      - '.github/workflows/blood-windows.yml'
+  workflow_dispatch:
+
+jobs:
+  blood-windows:
+    runs-on: windows-latest
+    env:
+      BLOOD_VERSION: '0.0.23'
+      PYTHON_VERSION: '3.12'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install uv
+        run: pip install uv
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        shell: pwsh
+        run: |
+          uv tool install "blood==${env:BLOOD_VERSION}"
+          blood --version
+
+      - name: Install locked Python dependencies
+        run: uv sync --locked
+
+      - name: Verify packaging scripts (PowerShell parse, YAML, bug patterns)
+        shell: pwsh
+        run: |
+          uv run --with pyyaml python blood/packaging/windows/verify_packaging.py
+
+      - name: Embed web assets
+        shell: pwsh
+        run: |
+          uv run --with pyyaml python blood/tools/embed_web_assets.py
+
+      - name: Build Blood Windows release
+        shell: pwsh
+        run: |
+          ./blood/packaging/windows/build_windows_blood.ps1 `
+            -Version "${{ github.run_number }}" `
+            -OutDir "${{ runner.temp }}\blood-out"
+
+      - name: Test Blood Windows package
+        shell: pwsh
+        run: |
+          ./blood/packaging/windows/Test-InferTuneBloodPackage.ps1 `
+            -PackageDir "${{ runner.temp }}\blood-out"
+
+      - name: Upload Windows Beta artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: radeon-tune-blood-windows-x64
+          path: ${{ runner.temp }}/blood-out/*.zip
+          if-no-files-found: error

@@ -1,6 +1,13 @@
 /// InferTune Blood CLI (read-only sysfs + UNIX socket JSON-RPC client).
 namespace infertune_cli
 
+extern service WinPipeClient {
+    fn win_pipe_client_open(path: [u8], timeout_ms: i32) -> std.ffi.Ptr<u8> = "win_pipe_client_open";
+    fn win_pipe_client_read(pipe: std.ffi.Ptr<u8>, mut buf: [u8], max: i32) -> i32 = "win_pipe_client_read";
+    fn win_pipe_client_write(pipe: std.ffi.Ptr<u8>, data: [u8], len: i32) -> i32 = "win_pipe_client_write";
+    fn win_pipe_client_close(pipe: std.ffi.Ptr<u8>) -> () = "win_pipe_client_close";
+}
+
 // Argument parsing result.
 @derive(std.Eq)
 pub enum ParsedArgs {
@@ -9,6 +16,7 @@ pub enum ParsedArgs {
     Capabilities { card: str, sysfs_root: str },
     Telemetry { card: str, watch: bool, sysfs_root: str },
     SocketCommand { socket_path: str, command: str, gpu: Option<str>, value: Option<str>, extra: Option<str> },
+    PipeCommand { pipe_path: str, command: str, gpu: Option<str>, value: Option<str>, extra: Option<str> },
 }
 
 // Parse argv[1..] into a structured command without accessing the environment.
@@ -16,10 +24,15 @@ pub fn parse_args(args: Vec<str>) -> ParsedArgs {
     if args.len() == 0 { return .None }
     let i: u64 = 0
     let socket_path: str = ""
+    let pipe_path: str = ""
     while i < args.len() {
         if args[i] == "--socket" {
             if i + 1 >= args.len() { return .None }
             socket_path = args[i + 1].clone()
+            i += 2
+        } else if args[i] == "--pipe" {
+            if i + 1 >= args.len() { return .None }
+            pipe_path = args[i + 1].clone()
             i += 2
         } else { break }
     }
@@ -55,6 +68,36 @@ pub fn parse_args(args: Vec<str>) -> ParsedArgs {
             if i + 1 >= args.len() || args[i].starts_with("--") || args[i + 1].starts_with("--") { return .None }
             let gpu = args[i].clone(); let pct = args[i + 1].clone()
             return .SocketCommand { socket_path: socket_path, command: cmd.clone(), gpu: .Some(gpu), value: .Some(pct), extra: .None }
+        }
+        return .None
+    }
+
+    if !pipe_path.is_empty() {
+        if cmd == "status" || cmd == "gpus" || cmd == "profiles" {
+            return .PipeCommand { pipe_path: pipe_path, command: cmd.clone(), gpu: .None, value: .None, extra: .None }
+        }
+        if cmd == "limits" || cmd == "state" || cmd == "telemetry" || cmd == "reset" {
+            if i >= args.len() || args[i].starts_with("--") { return .None }
+            let gpu = args[i].clone(); i += 1
+            return .PipeCommand { pipe_path: pipe_path, command: cmd.clone(), gpu: .Some(gpu), value: .None, extra: .None }
+        }
+        if cmd == "set-power-cap" {
+            if i + 1 >= args.len() || args[i].starts_with("--") || args[i + 1].starts_with("--") { return .None }
+            let gpu = args[i].clone(); let watts = args[i + 1].clone()
+            return .PipeCommand { pipe_path: pipe_path, command: cmd.clone(), gpu: .Some(gpu), value: .Some(watts), extra: .None }
+        }
+        if cmd == "set-fan-mode" {
+            if i + 1 >= args.len() || args[i].starts_with("--") || args[i + 1].starts_with("--") { return .None }
+            let gpu = args[i].clone(); let mode = args[i + 1].clone()
+            if mode != "auto" && mode != "manual" && mode != "curve" { return .None }
+            let pwm: Option<str> = .None
+            if i + 2 < args.len() && !args[i + 2].starts_with("--") { pwm = .Some(args[i + 2].clone()) }
+            return .PipeCommand { pipe_path: pipe_path, command: cmd.clone(), gpu: .Some(gpu), value: .Some(mode), extra: pwm }
+        }
+        if cmd == "mock-load" {
+            if i + 1 >= args.len() || args[i].starts_with("--") || args[i + 1].starts_with("--") { return .None }
+            let gpu = args[i].clone(); let pct = args[i + 1].clone()
+            return .PipeCommand { pipe_path: pipe_path, command: cmd.clone(), gpu: .Some(gpu), value: .Some(pct), extra: .None }
         }
         return .None
     }
@@ -377,6 +420,62 @@ pub fn run_socket_command(args: ParsedArgs) -> u8 needs { std.os.Libc, std.sys.S
     }} else { 2 }
 }
 
+// Windows Named Pipe IPC subcommands using win_pipe_client_open and newline JSON-RPC.
+pub fn run_pipe_command(args: ParsedArgs) -> u8 needs { std.os.Libc, std.sys.Stdio, std.Unsafe, WinPipeClient } {
+    if args is .PipeCommand { match args {
+        .PipeCommand { pipe_path: pipe, command: cmd, gpu, value, extra } => {
+            let path_bytes = std.bytes.of_str(pipe)
+            let h = WinPipeClient.win_pipe_client_open(path_bytes.view_of(), 5000)
+            if h.raw() == 0 {
+                std.sys.Stdio.eprintln("failed to open Windows named pipe '${pipe}'")
+                return 2
+            }
+            defer WinPipeClient.win_pipe_client_close(h)
+
+            let g = gpu.clone().unwrap_or("").clone()
+            let v = value.clone().unwrap_or("").clone()
+            let x: Option<str> = if extra is .Some(e) { .Some(e.clone()) } else { .None }
+
+            // Build the JSON-RPC request line.
+            let req = match cmd {
+                "status" => encode_rpc_request(1, "daemon_status", .None),
+                "gpus" => encode_rpc_request(2, "list_gpus", .None),
+                "limits" => encode_rpc_request(3, "get_limits", .Some("{\"gpu\":\"${g}\"}")),
+                "state" => encode_rpc_request(4, "get_state", .Some("{\"gpu\":\"${g}\"}")),
+                "telemetry" => encode_rpc_request(5, "get_telemetry", .Some("{\"gpu\":\"${g}\"}")),
+                "set-power-cap" => encode_rpc_request(6, "set_power_cap", .Some("{\"gpu\":\"${g}\",\"watts\":${v},\"power_w\":${v}}")),
+                "set-fan-mode" => encode_rpc_request(7, "set_fan_mode", build_fan_params(g, v, x)),
+                "profiles" => encode_rpc_request(8, "list_profiles", .None),
+                "reset" => encode_rpc_request(9, "reset_defaults", .Some("{\"gpu\":\"${g}\"}")),
+                "mock-load" => encode_rpc_request(10, "mock_load", build_mock_params(g, v)),
+                _ => { std.sys.Stdio.eprintln("unknown pipe command '${cmd}'"); return 2 },
+            }
+
+            // Write the request.
+            let req_bytes = std.bytes.of_str(req)
+            if WinPipeClient.win_pipe_client_write(h, req_bytes.view_of(), req.len().to_i32()) != 1 {
+                std.sys.Stdio.eprintln("failed to write to named pipe")
+                return 2
+            }
+
+            // Read the response (newline-delimited).
+            let read_buf: [u8; 16384] = [0u8; 16384]
+            let n = WinPipeClient.win_pipe_client_read(h, mut read_buf, 16384)
+            if n <= 0 {
+                std.sys.Stdio.eprintln("failed to read from named pipe")
+                return 2
+            }
+
+            let reply_line = try { std.text.from_utf8_slice(read_buf[0u64..n.to_u64()])? } catch { std.Malformed { .. } => "" }
+            match decode_reply(reply_line) {
+                .Result(result) => { try { std.sys.Stdio.write_out(result)?; std.sys.Stdio.write_out("\n")? } catch { std.sys.IoError { .. } => return 1 }; return 0 },
+                .Error(code, msg) => { std.sys.Stdio.eprintln("error [${std.text.show(code)}] ${msg}"); return 1 },
+            }
+        },
+        _ => 2,
+    }} else { 2 }
+}
+
 priv fn build_fan_params(gpu: str, mode: str, pwm: Option<str>) -> Option<str> { let p = "{\"gpu\":\"${gpu}\",\"mode\":\"${mode}\",\"wake\":true".clone(); if pwm is .Some(v) { p.push(",\"pwm_pct\":${v}") }; p.push("}"); .Some(p) }
 priv fn build_mock_params(gpu: str, pct: str) -> Option<str> { let on = pct != "off" && pct != "0" && pct != "false"; .Some("{\"gpu\":\"${gpu}\",\"on\":${if on {"true"} else {"false"}},\"percent\":${if on {pct} else {"0"}}}") }
 
@@ -391,6 +490,11 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Env 
     if parsed is .Capabilities { return run_sysfs_command(parsed) }
     if parsed is .Telemetry { return run_sysfs_command(parsed) }
     if parsed is .SocketCommand { return run_socket_command(parsed) }
-    std.sys.Stdio.eprintln("usage: infertune-cli-blood [--socket PATH] COMMAND [ARGS]")
+    if parsed is .PipeCommand {
+        provide { std.Unsafe, WinPipeClient } {
+            return run_pipe_command(parsed)
+        }
+    }
+    std.sys.Stdio.eprintln("usage: infertune-cli-blood [--socket PATH | --pipe PATH] COMMAND [ARGS]")
     2
 }

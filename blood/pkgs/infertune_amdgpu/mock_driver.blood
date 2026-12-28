@@ -81,9 +81,33 @@ pub fn new_mock_state() -> MockDriverState {
         mem_clock_mhz: 1600,
     }
     
+    let sleeping = MockGpuState {
+        pci_addr: "0000:ca:00.0".clone(),
+        card_name: "AMD Radeon AI PRO R9700 (sleeping)".clone(),
+        device_id: 0x7551,
+        is_igpu: false,
+        runtime_suspended: true,
+        power_cap_w: 250.0,
+        power_cap_min_w: 210.0,
+        power_cap_max_w: 330.0,
+        voltage_offset_mv: 0,
+        clock_offset_mhz: 0,
+        fan_mode: "auto".clone(),
+        fan_pwm_pct: 0,
+        fan_curve: Vec.new<Vec<f64>>(),
+        junction_c: 42.0,
+        edge_c: 38.0,
+        busy_pct: 0.0,
+        vram_used_mb: 0,
+        vram_total_mb: 32768,
+        gfx_clock_mhz: 0,
+        mem_clock_mhz: 0,
+    }
+
     let gpus = Vec.new<MockGpuState>()
     gpus.push(r9700)
     gpus.push(igpu)
+    gpus.push(sleeping)
     
     MockDriverState {
         gpus: gpus,

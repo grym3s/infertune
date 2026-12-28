@@ -3,10 +3,20 @@ Package {
     version: "0.1.0"
     entry: "infertuned.main"
     caps: [.Fs, .Net, .Process, .Env, .Clock, .Scheduler, .Stdio]
-    ffi: Ffi {}
+    ffi: Ffi {
+        symbols: ["win_pipe_*", "scm_*"]
+        linux: Link {
+            c_sources: ["csrc/win_pipe_scm.c"]
+            include_dirs: ["csrc"]
+        }
+        windows: Link {
+            c_sources: ["csrc/win_pipe_scm.c"]
+            include_dirs: ["csrc"]
+        }
+    }
     deps: [
-        Dep { name: "infertune_core", source: .Path { path: "../infertune_core" }, caps: [] }
-        Dep { name: "infertune_amdgpu", source: .Path { path: "../infertune_amdgpu" }, caps: [.Fs, .Clock] }
-        Dep { name: "jsonrpc", source: .Blood }
+        Dep { name: "infertune_core", source: .Path { path: "../infertune_core" }, caps: [], allow_ffi: true }
+        Dep { name: "infertune_amdgpu", source: .Path { path: "../infertune_amdgpu" }, caps: [.Fs, .Clock], allow_ffi: true }
+        Dep { name: "jsonrpc", source: .Blood, allow_ffi: true }
     ]
 }

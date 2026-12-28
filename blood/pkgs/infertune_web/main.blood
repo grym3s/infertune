@@ -10,6 +10,7 @@ pub enum WebArgs {
         bind_all: bool,
         sysfs_root: str,
         socket_path: Option<str>,
+        pipe_path: Option<str>,
         mock_mode: bool,
         interval_ms: u64,
         assets_dir: Option<str>,
@@ -21,6 +22,7 @@ pub fn parse_web_args(args: Vec<str>) -> WebArgs {
     let bind_all = false
     let sysfs_root = "/sys"
     let socket_path: Option<str> = .None
+    let pipe_path: Option<str> = .None
     let mock_mode = false
     let interval_ms: u64 = 500u64
     let assets_dir: Option<str> = .None
@@ -49,6 +51,9 @@ pub fn parse_web_args(args: Vec<str>) -> WebArgs {
         } else if a == "--socket" && i + 1u64 < args.len() {
             socket_path = .Some(args[i + 1u64].clone())
             i += 2u64
+        } else if a == "--pipe" && i + 1u64 < args.len() {
+            pipe_path = .Some(args[i + 1u64].clone())
+            i += 2u64
         } else if a == "--sysfs-root" && i + 1u64 < args.len() {
             sysfs_root = args[i + 1u64].clone()
             i += 2u64
@@ -76,6 +81,7 @@ pub fn parse_web_args(args: Vec<str>) -> WebArgs {
         bind_all: bind_all,
         sysfs_root: sysfs_root,
         socket_path: socket_path,
+        pipe_path: pipe_path,
         mock_mode: mock_mode,
         interval_ms: interval_ms,
         assets_dir: assets_dir,
@@ -85,7 +91,7 @@ pub fn parse_web_args(args: Vec<str>) -> WebArgs {
 pub fn main() -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Poll, std.sys.Signals } {
     match parse_web_args(std.os.args()) {
         .Help => {
-            std.sys.Stdio.eprintln("usage: infertune-web-blood [--port 7797] [--host 127.0.0.1] [--socket PATH | --mock | --sysfs-root /sys] [--interval-ms 500] [--assets-dir DIR]")
+            std.sys.Stdio.eprintln("usage: infertune-web-blood [--port 7797] [--host 127.0.0.1] [--socket PATH | --pipe PATH | --mock | --sysfs-root /sys] [--interval-ms 500] [--assets-dir DIR]")
             0u8
         },
         .Invalid => {

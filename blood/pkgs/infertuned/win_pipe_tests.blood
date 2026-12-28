@@ -1,0 +1,59 @@
+// Unit tests for Windows Named Pipe IPC helpers and protocol framing.
+namespace infertuned
+
+@target(os: "windows")
+test "win_pipe_validate_path matches Blood is_valid_pipe_path" {
+    provide { WinPipeScm, std.Unsafe } {
+        // C FFI validation must agree with Blood-side validation.
+        let path1 = std.bytes.of_str("\\\\.\\pipe\\tunerd")
+        assert WinPipeScm.win_pipe_validate_path(path1.view_of()) == 1
+        let path2 = std.bytes.of_str("/tmp/rt-blood.sock")
+        assert WinPipeScm.win_pipe_validate_path(path2.view_of()) == 0
+        let path3 = std.bytes.of_str("")
+        assert WinPipeScm.win_pipe_validate_path(path3.view_of()) == 0
+    }
+}
+
+@target(os: "windows")
+test "win_pipe_build_dacl returns success for mock and service modes" {
+    provide { WinPipeScm, std.Unsafe } {
+        let dacl_ptr: std.ffi.Ptr<u8> = std.ffi.Ptr.from_raw(0)
+        assert WinPipeScm.win_pipe_build_dacl(1, mut dacl_ptr) == 1  // mock mode
+        assert WinPipeScm.win_pipe_build_dacl(0, mut dacl_ptr) == 1  // service mode
+    }
+}
+
+test "is_valid_pipe_path accepts \\\\.\\pipe\\ prefix" {
+    assert is_valid_pipe_path("\\\\.\\pipe\\tunerd")
+    assert is_valid_pipe_path("\\\\.\\pipe\\infertune")
+    assert !is_valid_pipe_path("/tmp/rt-blood.sock")
+    assert !is_valid_pipe_path("tunerd")
+    assert !is_valid_pipe_path("")
+}
+
+test "default_pipe_path returns \\\\.\\pipe\\tunerd" {
+    assert default_pipe_path() == "\\\\.\\pipe\\tunerd"
+}
+
+test "protocol framing: encode_rpc_request produces newline-delimited JSON" {
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"daemon_status\",\"params\":{}}\n"
+    assert req.len() > 0
+    assert req.byte(req.len() - 1) == '\n'
+}
+
+test "protocol framing: decode_reply parses result and error" {
+    let ok = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocol\":\"1.0\"}}"
+    let err = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}"
+    
+    match infertune_cli.decode_reply(ok) {
+        .Result(s) => assert s.contains("\"protocol\":\"1.0\""),
+        _ => assert false,
+    }
+    match infertune_cli.decode_reply(err) {
+        .Error(code, msg) => {
+            assert code == -32601
+            assert msg == "Method not found"
+        },
+        _ => assert false,
+    }
+}

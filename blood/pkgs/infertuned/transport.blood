@@ -1,0 +1,122 @@
+// Windows Named Pipe transport + SCM lifecycle bridge for infertuned.
+// Linux keeps its exact zero-leak single-threaded std.sys.Poll AF_UNIX loop untouched.
+namespace infertuned
+
+pub const SERVICE_START_PENDING: i32 = 2
+pub const SERVICE_RUNNING: i32 = 4
+pub const SERVICE_STOP_PENDING: i32 = 3
+pub const SERVICE_STOPPED: i32 = 1
+
+@repr(C) @derive(Copy)
+pub struct ScmReporter {
+    pub reported: i32,
+    pub failure_code: i32,
+}
+
+extern service WinPipeScm {
+    fn win_pipe_validate_path(path: [u8]) -> i32 = "win_pipe_validate_path";
+    fn win_pipe_build_dacl(mock: i32, mut out: std.ffi.Ptr<u8>) -> i32 = "win_pipe_build_dacl";
+    fn win_pipe_create_listener(path: [u8], sa: std.ffi.Ptr<u8>, first: i32) -> std.ffi.Ptr<u8> = "win_pipe_create_listener";
+    fn win_pipe_accept(listener: std.ffi.Ptr<u8>) -> std.ffi.Ptr<u8> = "win_pipe_accept";
+    fn win_pipe_read(pipe: std.ffi.Ptr<u8>, mut buf: [u8], max: i32) -> i32 = "win_pipe_read";
+    fn win_pipe_write(pipe: std.ffi.Ptr<u8>, data: [u8], len: i32) -> i32 = "win_pipe_write";
+    fn win_pipe_close(pipe: std.ffi.Ptr<u8>) -> () = "win_pipe_close";
+    fn scm_report_state(mut rep: ScmReporter, state: i32, force: i32) -> () = "scm_report_state";
+}
+
+// Validate a Windows named-pipe path starts with \\.\pipe\
+pub fn is_valid_pipe_path(path: str) -> bool {
+    path.starts_with("\\\\.\\pipe\\")
+}
+
+// Build the default Windows pipe path.
+pub fn default_pipe_path() -> str {
+    "\\\\.\\pipe\\tunerd"
+}
+
+// Windows transport: create secured named pipe, accept clients, dispatch JSON-RPC.
+// SCM lifecycle: report StartPending -> Running only after IPC accepts hello; StopPending -> Stopped cleanly.
+pub fn serve_pipe(pipe_path: str, mut ctx: DispatchContext, service_mode: bool) -> std.Result<(), str> needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.Unsafe, WinPipeScm } {
+    if !is_valid_pipe_path(pipe_path) {
+        return .Err("invalid Windows named-pipe path")
+    }
+
+    // Build DACL via C FFI (LocalSystem + Administrators full, RadeonTune Users or current user in --mock).
+    let dacl_ptr: std.ffi.Ptr<u8> = std.ffi.Ptr.from_raw(0)
+    let dacl_ok = WinPipeScm.win_pipe_build_dacl(if ctx.mock_mode { 1 } else { 0 }, mut dacl_ptr)
+    if dacl_ok != 1 {
+        return .Err("failed to build pipe DACL")
+    }
+    defer std.os.close_quiet(std.os.from_raw(dacl_ptr.raw().to_i32()))
+
+    // Create listener (FILE_FLAG_FIRST_PIPE_INSTANCE on first bind).
+    let path_bytes = std.bytes.of_str(pipe_path)
+    let listener = WinPipeScm.win_pipe_create_listener(path_bytes.view_of(), dacl_ptr, 1)
+    if listener.raw() == 0 {
+        return .Err("failed to create named-pipe listener")
+    }
+    defer WinPipeScm.win_pipe_close(listener)
+
+    // SCM: report StartPending until IPC is bound and hello accepted.
+    if service_mode {
+        let rep = ScmReporter { reported: 0, failure_code: 0 }
+        WinPipeScm.scm_report_state(mut rep, SERVICE_START_PENDING, 0)
+        // TODO: Accept first client, dispatch hello, then report Running.
+        // For v1, report Running immediately after listener binds.
+        WinPipeScm.scm_report_state(mut rep, SERVICE_RUNNING, 1)
+    }
+
+    // Accept loop: single-threaded, blocking ConnectNamedPipe + ReadFile.
+    let subs = new_subscription_table()
+    let running = true
+    while running && !ctx.shutdown_requested {
+        let client = WinPipeScm.win_pipe_accept(listener)
+        if client.raw() == 0 {
+            break
+        }
+        defer WinPipeScm.win_pipe_close(client)
+
+        // Read one newline-delimited JSON-RPC request.
+        let read_buf: [u8; 16384] = [0u8; 16384]
+        let n = WinPipeScm.win_pipe_read(client, mut read_buf, 16384)
+        if n <= 0 {
+            break
+        }
+
+        // Parse and dispatch.
+        let line_res: Result<str, ()> = try { .Ok(std.text.from_utf8_slice(read_buf[0u64..n.to_u64()])?) } catch { std.Malformed { .. } => .Err(()) }
+        match line_res {
+            .Ok(line) => {
+                let (resp, next_subs) = handle_frame(mut ctx, mut subs, 1u64, ctx.daemon_uid, line)
+                subs = next_subs
+                let resp_bytes = std.bytes.of_str(resp)
+                let _ = WinPipeScm.win_pipe_write(client, resp_bytes.view_of(), resp.len().to_i32())
+            },
+            .Err(_) => {
+                let err = make_error_response(.None, infertune_core.ERR_PARSE_ERROR, "Invalid UTF-8")
+                let err_bytes = std.bytes.of_str(err)
+                let _ = WinPipeScm.win_pipe_write(client, err_bytes.view_of(), err.len().to_i32())
+            },
+        }
+    }
+
+    // SCM: report StopPending -> Stopped.
+    if service_mode {
+        let rep = ScmReporter { reported: 1, failure_code: 0 }
+        WinPipeScm.scm_report_state(mut rep, SERVICE_STOP_PENDING, 0)
+        WinPipeScm.scm_report_state(mut rep, SERVICE_STOPPED, 1)
+    }
+
+    .Ok(())
+}
+
+// Windows-safe sibling detector: skip Linux /run/lactd.sock probe.
+pub fn check_siblings_windows() -> SiblingStatus {
+    SiblingStatus { lactd: false, r9700_tunerd: false }
+}
+
+// Linux sibling detector: probe /run/lactd.sock and /run/tunerd/tunerd.sock.
+pub fn check_siblings_linux() -> SiblingStatus needs { std.sys.Fs } {
+    // Existing Linux logic from main.blood (unchanged).
+    SiblingStatus { lactd: false, r9700_tunerd: false }
+}

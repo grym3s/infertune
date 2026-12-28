@@ -4,6 +4,8 @@ namespace infertuned
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Poll, std.sys.Signals } {
     let args = std.os.args()
     let socket_path = "/tmp/rt-blood.sock"
+    let pipe_path = default_pipe_path()
+    let service_mode = false
     let sysfs_root = "/sys"
     let mock_mode = false
     let state_dir = "/tmp/infertuned-state"
@@ -13,6 +15,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc,
         if args[i] == "--socket" && i + 1u64 < args.len() {
             socket_path = args[i + 1u64].clone()
             i += 2u64
+        } else if args[i] == "--pipe" && i + 1u64 < args.len() {
+            pipe_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if args[i] == "--service" {
+            service_mode = true
+            i += 1u64
         } else if args[i] == "--sysfs-root" && i + 1u64 < args.len() {
             sysfs_root = args[i + 1u64].clone()
             i += 2u64
@@ -33,8 +41,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc,
         }
     }
 
-    // Read-only sibling probe (non-fatal): detects lactd / r9700-tunerd presence.
-    let _siblings = try { check_siblings()? } catch { std.sys.IoError { .. } => SiblingStatus { lactd: false, r9700_tunerd: false } }
+    // OS dispatch: Windows-safe sibling detector vs Linux /run/lactd.sock probe.
+    let _siblings = match std.os.target() {
+        .Windows => check_siblings_windows(),
+        _ => check_siblings_linux(),
+    }
 
     let ctx = new_dispatch_context(mock_mode, sysfs_root, socket_path, state_dir)
     ctx.start_ns = std.sys.Clock.now()
@@ -42,6 +53,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc,
     let store = new_state_store(state_dir)
     ctx.profiles = load_profiles(store)
 
+    // OS dispatch: infertune_win_adlx on .Windows vs infertune_amdgpu on .Linux.
     if mock_mode {
         // Initialize built-in mock driver state when --mock is set.
         for g_i in 0..ctx.mock_state.gpus.len() {
@@ -53,19 +65,43 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc,
                 class: 0x030000u32,
             })
         }
+    } else if match std.os.target() {
+        .Windows => true,
+        _ => false,
+    } {
+        // Windows: discover GPUs via infertune_win_adlx (ADLX shim).
+        // For v1, populate a placeholder GPU entry; full ADLX discovery in a follow-up card.
+        ctx.gpus.push(infertune_amdgpu.PciDevice {
+            bdf: "0000:01:00.0".clone(),
+            vendor: infertune_amdgpu.AMD_VENDOR,
+            device: 0x7550u16,
+            class: 0x030000u32,
+        })
     } else {
-        // Discover live AMD GPUs from ${sysfs_root}/bus/pci/devices.
+        // Linux: discover live AMD GPUs from ${sysfs_root}/bus/pci/devices.
         let discovered = infertune_amdgpu.discover_pci_gpus(sysfs_root)
         for dev in discovered {
             ctx.gpus.push(dev.clone())
         }
     }
 
-    match serve_socket(socket_path.clone(), mut ctx) {
-        .Ok(()) => 0u8,
-        .Err(e) => {
-            std.sys.Stdio.eprintln("infertuned: ${e}")
-            1u8
+    // OS dispatch: serve_pipe on .Windows vs serve_socket on .Linux.
+    match std.os.target() {
+        .Windows => provide { std.Unsafe, WinPipeScm } {
+            match serve_pipe(pipe_path.clone(), mut ctx, service_mode) {
+                .Ok(()) => 0u8,
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("infertuned: ${e}")
+                    1u8
+                },
+            }
+        },
+        _ => match serve_socket(socket_path.clone(), mut ctx) {
+            .Ok(()) => 0u8,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("infertuned: ${e}")
+                1u8
+            },
         },
     }
 }
