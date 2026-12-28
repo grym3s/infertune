@@ -12,6 +12,7 @@ Package {
         windows: Link {
             c_sources: ["csrc/win_pipe_scm.c"]
             include_dirs: ["csrc"]
+            libs: ["advapi32"]
         }
     }
     deps: [

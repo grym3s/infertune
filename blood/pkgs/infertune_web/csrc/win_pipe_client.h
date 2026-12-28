@@ -7,11 +7,21 @@
 
 #include <windows.h>
 
+#ifndef LOCAL_PIPE_PREFIX
 #define LOCAL_PIPE_PREFIX "\\\\.\\pipe\\"
-#define PIPE_CLIENT_ACCESS 0x0001 | 0x0002 | 0x0080 | 0x0100 | 0x00020000 | 0x00100000
+#endif
+#ifndef PIPE_CLIENT_ACCESS
+#define PIPE_CLIENT_ACCESS (0x0001 | 0x0002 | 0x0080 | 0x0100 | 0x00020000 | 0x00100000)
+#endif
+#ifndef ERROR_PIPE_BUSY
 #define ERROR_PIPE_BUSY 231
+#endif
+#ifndef ERROR_FILE_NOT_FOUND
 #define ERROR_FILE_NOT_FOUND 2
+#endif
+#ifndef ERROR_PIPE_NOT_AVAILABLE
 #define ERROR_PIPE_NOT_AVAILABLE 121
+#endif
 
 // Validate a Windows named-pipe path starts with \\.\pipe\
 int win_pipe_client_validate_path(const char *path);

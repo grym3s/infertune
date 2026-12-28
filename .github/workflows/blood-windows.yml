@@ -4,14 +4,10 @@ on:
   push:
     paths:
       - 'blood/**'
-      - 'web/**'
-      - 'packaging/windows/**'
       - '.github/workflows/blood-windows.yml'
   pull_request:
     paths:
       - 'blood/**'
-      - 'web/**'
-      - 'packaging/windows/**'
       - '.github/workflows/blood-windows.yml'
   workflow_dispatch:
 
@@ -28,44 +24,70 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
-      - name: Install uv
-        run: pip install uv
-
-      - name: Install Blood ${{ env.BLOOD_VERSION }}
+      - name: Install Blood v${{ env.BLOOD_VERSION }} (official Windows x64 release)
         shell: pwsh
         run: |
-          uv tool install "blood==${env:BLOOD_VERSION}"
+          $ver = $env:BLOOD_VERSION
+          $zipName = "blood-$ver-windows-x86_64.zip"
+          $baseUrl = "https://github.com/anomalyco/blood/releases/download/v$ver"
+          $tmpDir = Join-Path $env:RUNNER_TEMP "blood-dl"
+          New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+          $zipPath = Join-Path $tmpDir $zipName
+          $sumsPath = Join-Path $tmpDir "SHA256SUMS.txt"
+          Invoke-WebRequest -Uri "$baseUrl/$zipName" -OutFile $zipPath
+          Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS.txt" -OutFile $sumsPath
+          $expectedLine = Get-Content $sumsPath | Where-Object { $_ -match [regex]::Escape($zipName) } | Select-Object -First 1
+          if (-not $expectedLine) { throw "Missing $zipName in SHA256SUMS.txt" }
+          $expected = ($expectedLine -split '\s+')[0].ToLowerInvariant()
+          $actual = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "Blood ZIP SHA256 mismatch: expected=$expected actual=$actual" }
+          $installDir = Join-Path $env:RUNNER_TEMP "blood-toolchain"
+          Expand-Archive -Path $zipPath -DestinationPath $installDir -Force
+          $bloodExe = Get-ChildItem -Path $installDir -Recurse -Filter "blood.exe" | Select-Object -First 1
+          if (-not $bloodExe) { throw "blood.exe not found inside $zipName" }
+          $bloodBin = $bloodExe.Directory.FullName
+          Add-Content -Path $env:GITHUB_PATH -Value $bloodBin
+          $env:PATH = "$bloodBin;$env:PATH"
           blood --version
 
-      - name: Install locked Python dependencies
-        run: uv sync --locked
-
-      - name: Verify packaging scripts (PowerShell parse, YAML, bug patterns)
+      - name: Verify packaging scripts and workflow YAML
         shell: pwsh
         run: |
-          uv run --with pyyaml python blood/packaging/windows/verify_packaging.py
+          python -m pip install --quiet pyyaml
+          python blood/packaging/windows/verify_packaging.py
 
-      - name: Embed web assets
+      - name: Build Windows .exe binaries and InferTuneStudio-Setup-x64.exe
         shell: pwsh
         run: |
-          uv run --with pyyaml python blood/tools/embed_web_assets.py
-
-      - name: Build Blood Windows release
-        shell: pwsh
-        run: |
+          $outDir = Join-Path $env:RUNNER_TEMP "blood-out"
           ./blood/packaging/windows/build_windows_blood.ps1 `
-            -Version "${{ github.run_number }}" `
-            -OutDir "${{ runner.temp }}\blood-out"
+            -Version "$env:BLOOD_VERSION" `
+            -OutDir "$outDir" `
+            -PythonExe "python"
 
-      - name: Test Blood Windows package
+      - name: Verify built .exe package and PE headers
         shell: pwsh
         run: |
-          ./blood/packaging/windows/Test-InferTuneBloodPackage.ps1 `
-            -PackageDir "${{ runner.temp }}\blood-out"
+          $pkgDir = Join-Path $env:RUNNER_TEMP "blood-out\infertune-studio-$env:BLOOD_VERSION-windows-x64"
+          ./blood/packaging/windows/Test-InferTuneBloodPackage.ps1 -PackageDir "$pkgDir"
+          $setupExe = Join-Path $env:RUNNER_TEMP "blood-out\InferTuneStudio-Setup-x64.exe"
+          if (-not (Test-Path -LiteralPath $setupExe -PathType Leaf)) {
+            throw "Expected single-file installer missing: $setupExe"
+          }
+          Write-Host "PASS | Single-file Windows installer built: $((Get-Item $setupExe).Length) bytes"
 
-      - name: Upload Windows Beta artifact
+      - name: Upload InferTuneStudio-Setup-x64.exe (Single-File Installer)
         uses: actions/upload-artifact@v4
         with:
-          name: radeon-tune-blood-windows-x64
+          name: InferTuneStudio-Setup-x64
+          path: |
+            ${{ runner.temp }}/blood-out/InferTuneStudio-Setup-x64.exe
+            ${{ runner.temp }}/blood-out/InferTuneStudio-Setup-x64.exe.sha256
+          if-no-files-found: error
+
+      - name: Upload InferTune Studio Portable Windows x64 (.exe ZIP)
+        uses: actions/upload-artifact@v4
+        with:
+          name: infertune-studio-windows-x64-portable
           path: ${{ runner.temp }}/blood-out/*.zip
           if-no-files-found: error

@@ -8,20 +8,44 @@
 #include <windows.h>
 
 // Pipe constants matching daemon/windows_pipe.py
+#ifndef LOCAL_PIPE_PREFIX
 #define LOCAL_PIPE_PREFIX "\\\\.\\pipe\\"
+#endif
+#ifndef PIPE_USER_GROUP
 #define PIPE_USER_GROUP "RadeonTune Users"
-#define PIPE_CLIENT_ACCESS 0x0001 | 0x0002 | 0x0080 | 0x0100 | 0x00020000 | 0x00100000
+#endif
+#ifndef PIPE_CLIENT_ACCESS
+#define PIPE_CLIENT_ACCESS (0x0001 | 0x0002 | 0x0080 | 0x0100 | 0x00020000 | 0x00100000)
+#endif
+#ifndef PIPE_FULL_ACCESS
 #define PIPE_FULL_ACCESS 0x001F01FF
+#endif
+#ifndef ERROR_PIPE_CONNECTED
 #define ERROR_PIPE_CONNECTED 535
+#endif
+#ifndef ERROR_BROKEN_PIPE
 #define ERROR_BROKEN_PIPE 109
+#endif
+#ifndef ERROR_NO_DATA
 #define ERROR_NO_DATA 232
+#endif
+#ifndef ERROR_OPERATION_ABORTED
 #define ERROR_OPERATION_ABORTED 995
+#endif
 
 // SCM status codes matching daemon/windows_service.py
+#ifndef SERVICE_START_PENDING
 #define SERVICE_START_PENDING 2
+#endif
+#ifndef SERVICE_RUNNING
 #define SERVICE_RUNNING 4
+#endif
+#ifndef SERVICE_STOP_PENDING
 #define SERVICE_STOP_PENDING 3
+#endif
+#ifndef SERVICE_STOPPED
 #define SERVICE_STOPPED 1
+#endif
 
 typedef struct WinPipeServer {
     HANDLE listener;
