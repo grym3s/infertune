@@ -1,9 +1,11 @@
-/* InferTune Forged Silicon Mission Deck — 60fps Animated Die + Vernier Faders + Multi-Lane Phosphor Scope + ⌘K */
+/* InferTune Studio — 2.5D Isometric GPU Silicon Visualizer + CNC Rotary Dials + Cubic Bezier Fan Spline + Obsidian/Titanium */
 (() => {
   const $ = (s) => document.querySelector(s);
   const $$ = (s) => Array.from(document.querySelectorAll(s));
 
   const state = {
+    theme: localStorage.getItem("infertune_theme") || "obsidian",
+    view: "cockpit",
     mode: "boot",
     writable: false,
     siblings: { lactd: false, r9700_tunerd: false },
@@ -16,18 +18,20 @@
     selectedGpu: null,
     frozen: false,
     simLoadOn: false,
-    laneMode: "split",
+    laneMode: "ribbon",
     windowSamples: 120,
     history: {},
     hoverIdx: null,
-    // Draft fader values
+    fullHoverIdx: null,
+    hoverZone: null,
+    hoverScreen: { x: 0, y: 0 },
     draft: { power: 300, volt: 0, clock: 0 },
     bounds: { pMin: 210, pMax: 330, vMin: -200, vMax: 0, cMin: -500, cMax: 1000 },
     fanMode: "auto",
     fanPoints: [[35, 25], [55, 45], [72, 70], [85, 92], [92, 100]],
     dragKnot: null,
-    // 60fps animated spring targets for smooth rolling numerals & spinning fans
-    anim: { junc: 38, power: 15, rpm: 1500, busy: 0, vramPct: 0, fanAngle: 0, flowPhase: 0 },
+    anim: { junc: 38, power: 10, rpm: 1400, busy: 0, vramPct: 0, sclk: 0, fanAngle: 0, flowPhase: 0 },
+    isoZones: [],
     events: [],
   };
 
@@ -36,6 +40,21 @@
   function fmt(v, d = 1, fb = "--") {
     if (v === null || v === undefined || Number.isNaN(Number(v))) return fb;
     return Number(v).toFixed(d);
+  }
+
+  function cssVar(name) {
+    return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  }
+
+  function applyTheme(t) {
+    state.theme = t === "titanium" ? "titanium" : "obsidian";
+    document.documentElement.dataset.theme = state.theme;
+    localStorage.setItem("infertune_theme", state.theme);
+    $("#theme-label").textContent = state.theme === "titanium" ? "Titanium" : "Obsidian";
+    renderDials();
+    renderFanSpline();
+    drawScope();
+    if (state.view === "telemetry") drawFullScope();
   }
 
   function toast(msg, kind = "ok") {
@@ -49,7 +68,7 @@
   function pushLog(tag, text, kind = "") {
     const ts = new Date().toTimeString().slice(0, 8);
     state.events.unshift({ ts, tag, text, kind });
-    if (state.events.length > 50) state.events.pop();
+    if (state.events.length > 60) state.events.pop();
     renderLog();
   }
 
@@ -65,7 +84,7 @@
       pushLog("ERR", `${method} ${msg}`, "err");
       throw new Error(msg);
     }
-    pushLog("OK", `${method} → ${JSON.stringify(data.result).slice(0, 72)}`, "ok");
+    pushLog("OK", `${method} → ${JSON.stringify(data.result).slice(0, 84)}`, "ok");
     return data.result;
   }
 
@@ -85,13 +104,13 @@
   }
 
   /* =========================================================================
-     1. 60FPS ANIMATED SILICON DIE BLUEPRINT + SPINNING FANS + ENERGY RAILS
+     1. 60FPS INTERACTIVE 2.5D ISOMETRIC GPU SILICON & THERMAL CUTAWAY
      ========================================================================= */
-  function drawSiliconBlueprint(dt) {
-    const canvas = $("#silicon-canvas");
-    if (!canvas) return;
+  function drawIsometricGpu(dt) {
+    const canvas = $("#iso-canvas");
+    if (!canvas || state.view !== "cockpit") return;
     const rect = canvas.getBoundingClientRect();
-    if (rect.width < 20 || rect.height < 20) return;
+    if (rect.width < 40 || rect.height < 40) return;
     const dpr = window.devicePixelRatio || 1;
     const w = rect.width;
     const h = rect.height;
@@ -104,208 +123,647 @@
     const g = state.gpus.find((x) => x.id === gid);
     const t = state.telemetry[gid];
     const s = state.gpuStates[gid];
+    const lim = state.limits[gid];
     const awake = t ? t.awake !== false : false;
+    const isLight = state.theme === "titanium";
 
-    const tgtJunc = awake ? (t?.temp_c?.junction ?? t?.temp_c?.edge ?? 35) : 28;
-    const tgtPower = awake ? (t?.power_w ?? 5) : 0;
+    const tgtJunc = awake ? (t?.temp_c?.junction ?? t?.temp_c?.edge ?? 35) : 26;
+    const tgtPower = awake ? (t?.power_w ?? 4) : 0;
     const tgtRpm = awake ? (t?.fan_rpm ?? (g?.is_igpu ? 0 : 1200)) : 0;
     const tgtBusy = awake ? (t?.busy_pct ?? 0) : 0;
+    const tgtSclk = awake ? (t?.clock_mhz?.gfx ?? 0) : 0;
     const vUsed = awake ? (t?.vram_used_mb ?? 0) : 0;
     const vTot = g?.vram_mb || 1;
     const tgtVram = Math.min(1, vUsed / vTot);
 
-    // Smooth exponential spring lerp at 60fps
     const k = Math.min(1, dt * 7);
     state.anim.junc += (tgtJunc - state.anim.junc) * k;
     state.anim.power += (tgtPower - state.anim.power) * k;
     state.anim.rpm += (tgtRpm - state.anim.rpm) * k;
     state.anim.busy += (tgtBusy - state.anim.busy) * k;
     state.anim.vramPct += (tgtVram - state.anim.vramPct) * k;
+    state.anim.sclk += (tgtSclk - state.anim.sclk) * k;
 
-    // Spin fans proportionally to live RPM (visually legible angular speed)
-    const omega = awake ? (state.anim.rpm > 50 ? 1.8 + (state.anim.rpm / 3200) * 11.5 : 0.35) : 0;
+    const omega = awake ? (state.anim.rpm > 40 ? 1.5 + (state.anim.rpm / 3000) * 10.5 : 0.4) : 0;
     state.anim.fanAngle = (state.anim.fanAngle + omega * dt) % (Math.PI * 2);
-    const flowSpeed = awake ? (0.4 + Math.min(2.6, state.anim.power / 110)) : 0.05;
-    state.anim.flowPhase = (state.anim.flowPhase + flowSpeed * dt) % 1;
+    const flowRate = awake ? 0.35 + Math.min(2.4, state.anim.power / 100) : 0.04;
+    state.anim.flowPhase = (state.anim.flowPhase + flowRate * dt) % 1;
 
-    // Smoothly update overlaid hero digits without layout jitter
-    if (awake) {
-      $("#hero-junc").textContent = state.anim.junc.toFixed(1);
-      $("#hero-power").textContent = state.anim.power.toFixed(1);
-    } else {
-      $("#hero-junc").textContent = "--";
-      $("#hero-power").textContent = "--";
-    }
+    // Smooth hero digits
+    $("#hero-junc").textContent = awake ? state.anim.junc.toFixed(1) : "--";
+    $("#hero-power").textContent = awake ? state.anim.power.toFixed(1) : "--";
 
     const ctx = canvas.getContext("2d");
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
 
-    const cx = w * 0.5;
-    const cy = h * 0.52;
-    const radius = Math.min(w, h) * 0.31;
+    // Isometric projection anchored cleanly in center-stage with generous margins around corner readouts
+    const cx = w * 0.525;
+    const cy = (h - 56) * 0.56;
+    const sc = Math.min((w - 260) / 385, (h - 135) / 225, 1.24);
+    const cos30 = 0.8660254;
+    const sin30 = 0.48;
+    const iso = (x, y, z = 0) => [
+      cx + (x - y) * cos30 * sc,
+      cy + (x + y) * sin30 * sc - z * sc,
+    ];
 
-    // Thermal color gradient from live junction temp
-    const tempNorm = Math.max(0, Math.min(1, (state.anim.junc - 30) / 65));
-    const coreColor = tempNorm < 0.42
-      ? `rgba(34, 211, 238, ${0.35 + tempNorm * 0.5})`
-      : tempNorm < 0.78
-      ? `rgba(255, 95, 15, ${0.42 + tempNorm * 0.45})`
-      : `rgba(251, 113, 133, 0.85)`;
-    const coreSolid = tempNorm < 0.42 ? "#22d3ee" : tempNorm < 0.78 ? "#ff5e0a" : "#fb7185";
-
-    // Subtle PCB trace grid around die
-    ctx.strokeStyle = "rgba(255, 255, 255, 0.045)";
-    ctx.lineWidth = 1;
-    const dieSize = radius * 0.92;
-    for (let i = -3; i <= 3; i++) {
-      const off = i * (dieSize * 0.24);
-      // Left/right PCB power traces
+    const poly = (pts, fill, stroke = null, lw = 1) => {
       ctx.beginPath();
-      ctx.moveTo(cx - radius * 1.48, cy + off);
-      ctx.lineTo(cx - dieSize * 0.55, cy + off);
-      ctx.moveTo(cx + dieSize * 0.55, cy + off);
-      ctx.lineTo(cx + radius * 1.48, cy + off);
-      ctx.stroke();
+      ctx.moveTo(pts[0][0], pts[0][1]);
+      for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+      ctx.closePath();
+      if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+      if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = lw; ctx.stroke(); }
+    };
+
+    // Draw an extruded 3D isometric box from (x0..x1, y0..y1, z0..z1)
+    const isoBox = (x0, y0, x1, y1, z0, z1, topF, leftF, rightF, edgeS = null) => {
+      const t0 = iso(x0, y0, z1), t1 = iso(x1, y0, z1), t2 = iso(x1, y1, z1), t3 = iso(x0, y1, z1);
+      const b1 = iso(x1, y0, z0), b2 = iso(x1, y1, z0), b3 = iso(x0, y1, z0);
+      poly([t3, t2, b2, b3], leftF, edgeS, 0.7);
+      poly([t1, t2, b2, b1], rightF, edgeS, 0.7);
+      poly([t0, t1, t2, t3], topF, edgeS, 0.8);
+    };
+
+    const tempNorm = Math.max(0, Math.min(1, (state.anim.junc - 30) / 60));
+    const pCap = s?.power_cap_w ?? lim?.power_cap_w?.default ?? 300;
+    const pwrNorm = Math.max(0, Math.min(1, state.anim.power / Math.max(40, pCap)));
+
+    // Subtle CAD floor grid lines under the board
+    ctx.strokeStyle = isLight ? "rgba(15, 23, 42, 0.055)" : "rgba(255, 255, 255, 0.032)";
+    ctx.lineWidth = 1;
+    for (let gx = -180; gx <= 180; gx += 36) {
+      const a = iso(gx, -110, -14), b = iso(gx, 110, -14);
+      ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+    }
+    for (let gy = -108; gy <= 108; gy += 36) {
+      const a = iso(-180, gy, -14), b = iso(180, gy, -14);
+      ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
     }
 
-    // Animated energy flow pulses along horizontal power rails
+    // Soft grounded studio drop-shadow beneath PCB
+    ctx.save();
+    ctx.filter = "blur(16px)";
+    poly(
+      [iso(-152, -78, -12), iso(152, -78, -12), iso(152, 78, -12), iso(-152, 78, -12)],
+      isLight ? "rgba(15, 23, 42, 0.22)" : "rgba(0, 0, 0, 0.78)"
+    );
+    ctx.restore();
+
+    // 1. ANODIZED MATTE GPU PCB CHASSIS (x: -148..148, y: -74..74, z: 0..6)
+    const pcbTop = ctx.createLinearGradient(...iso(-148, -74, 6), ...iso(148, 74, 6));
+    if (isLight) {
+      pcbTop.addColorStop(0, "#2c313c");
+      pcbTop.addColorStop(0.55, "#1f232c");
+      pcbTop.addColorStop(1, "#161920");
+    } else {
+      pcbTop.addColorStop(0, "#1d212b");
+      pcbTop.addColorStop(0.55, "#14171f");
+      pcbTop.addColorStop(1, "#0d0f15");
+    }
+    isoBox(-148, -74, 148, 74, 0, 6, pcbTop, "#0d1016", "#080a0e", "rgba(255,255,255,0.12)");
+
+    // Brushed metallic PCIe I/O bracket on left edge (-152..-148)
+    isoBox(-153, -72, -148, 72, -3, 24, "#525a69", "#373d49", "#272c36", "rgba(255,255,255,0.22)");
+
+    // Gold PCIe x16 edge connector pins along front-left edge (y: 74..82)
+    isoBox(-118, 74, -22, 82, 1, 4, "#252933", "#151820", "#101218");
+    for (let px = -114; px <= -26; px += 4.5) {
+      poly(
+        [iso(px, 75, 4.3), iso(px + 2.3, 75, 4.3), iso(px + 2.3, 81.5, 4.3), iso(px, 81.5, 4.3)],
+        "#d4a44a"
+      );
+    }
+
+    // Subtle etched PCB bus traces connecting VRM -> Die -> Turbine
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.065)";
+    ctx.lineWidth = 1;
+    for (let ty = -36; ty <= 36; ty += 12) {
+      const a = iso(-92, ty, 6.2), b = iso(-40, ty, 6.2);
+      ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+    }
+
+    // 2. 10-PHASE VRM POWER DELIVERY ARRAY (x: -124..-96, y: -56..56)
+    const vrmHot = awake ? (0.15 + pwrNorm * 0.85) : 0.05;
+    for (let i = 0; i < 6; i++) {
+      const y0 = -54 + i * 18.5;
+      const lit = awake && (i / 6) <= Math.max(0.18, pwrNorm);
+      const topC = lit ? `rgba(255, ${Math.round(135 - pwrNorm * 55)}, 28, ${0.28 + vrmHot * 0.45})` : "#232834";
+      isoBox(-124, y0, -104, y0 + 13, 6, 13, "#2a303d", "#181c24", "#11141a", "rgba(255,255,255,0.14)");
+      // Glowing phase indicator slit atop each choke
+      poly(
+        [iso(-120, y0 + 3, 13.3), iso(-108, y0 + 3, 13.3), iso(-108, y0 + 10, 13.3), iso(-120, y0 + 10, 13.3)],
+        topC
+      );
+    }
+
+    // Animated power-rail pulses flowing from VRM chokes into the GPU package
     if (awake) {
-      const pCount = 4;
-      for (let i = 0; i < pCount; i++) {
-        const p = (state.anim.flowPhase + i / pCount) % 1;
-        const lx = cx - radius * 1.45 + p * (radius * 1.45 - dieSize * 0.56);
-        const rx = cx + radius * 1.45 - p * (radius * 1.45 - dieSize * 0.56);
-        const railY = cy + ((i % 2 === 0 ? -1 : 1) * dieSize * 0.24);
-        ctx.fillStyle = "#ff6a00";
-        ctx.shadowColor = "#ff6a00";
-        ctx.shadowBlur = 8;
-        ctx.beginPath(); ctx.arc(lx, railY, 2.2, 0, Math.PI * 2); ctx.fill();
-        ctx.beginPath(); ctx.arc(rx, railY, 2.2, 0, Math.PI * 2); ctx.fill();
+      for (let i = 0; i < 4; i++) {
+        const ph = (state.anim.flowPhase + i * 0.25) % 1;
+        const px = -100 + ph * 64;
+        const py = -30 + (i % 4) * 20;
+        const [sx, sy] = iso(px, py, 6.6);
+        ctx.fillStyle = "#ff5a1f";
+        ctx.shadowColor = "#ff4f18";
+        ctx.shadowBlur = 9;
+        ctx.beginPath(); ctx.arc(sx, sy, 2.2 * sc, 0, Math.PI * 2); ctx.fill();
         ctx.shadowBlur = 0;
       }
     }
 
-    // Outer segmented VRAM Ring
-    const ringR = radius * 1.06;
-    const segments = 32;
-    const filledSegs = Math.round(state.anim.vramPct * segments);
-    for (let i = 0; i < segments; i++) {
-      const a0 = -Math.PI / 2 + (i / segments) * Math.PI * 2 + 0.035;
-      const a1 = -Math.PI / 2 + ((i + 1) / segments) * Math.PI * 2 - 0.035;
+    // 3. 8 GDDR6 MEMORY MODULES AROUND SILICON PACKAGE (live VRAM allocation fill!)
+    const memCoords = [
+      [-46, -62], [-18, -62], [10, -62], // top row (3)
+      [-46, 46],  [-18, 46],  [10, 46],  // bottom row (3)
+      [-64, -26], [-64, 10],             // left flank (2)
+    ];
+    const litMem = state.anim.vramPct * memCoords.length;
+    memCoords.forEach(([mx, my], idx) => {
+      const fillFrac = Math.max(0, Math.min(1, litMem - idx));
+      const mw = idx >= 6 ? 14 : 21;
+      const mh = idx >= 6 ? 21 : 14;
+      isoBox(mx, my, mx + mw, my + mh, 6, 10.5, "#1b202a", "#10131a", "#0b0d12", "rgba(255,255,255,0.12)");
+      if (fillFrac > 0.02 && awake) {
+        const glowA = 0.35 + fillFrac * 0.6;
+        poly(
+          [iso(mx + 2, my + 2, 10.8), iso(mx + mw - 2, my + 2, 10.8), iso(mx + mw - 2, my + mh - 2, 10.8), iso(mx + 2, my + mh - 2, 10.8)],
+          `rgba(255, 79, 24, ${glowA * 0.55})`,
+          `rgba(255, 122, 60, ${glowA})`,
+          0.9
+        );
+      }
+    });
+
+    // 4. CENTRAL SILICON SUBSTRATE + MIRROR GPU DIE (x: -44..28, y: -38..34)
+    isoBox(-44, -38, 28, 34, 6, 11, "#162028", "#0f171e", "#0a1015", "rgba(56, 189, 248, 0.28)");
+
+    // Physically radiating live thermal plume across the package
+    const [dieCx, dieCy] = iso(-8, -2, 15);
+    const plumeR = 64 * sc;
+    const plume = ctx.createRadialGradient(dieCx, dieCy, 6 * sc, dieCx, dieCy, plumeR);
+    if (!awake) {
+      plume.addColorStop(0, "rgba(100, 116, 139, 0.14)");
+      plume.addColorStop(1, "rgba(0,0,0,0)");
+    } else if (tempNorm < 0.35) {
+      plume.addColorStop(0, `rgba(56, 189, 248, ${0.38 + tempNorm * 0.3})`);
+      plume.addColorStop(0.55, "rgba(56, 189, 248, 0.1)");
+      plume.addColorStop(1, "rgba(0,0,0,0)");
+    } else {
+      plume.addColorStop(0, `rgba(255, 79, 24, ${0.42 + tempNorm * 0.45})`);
+      plume.addColorStop(0.5, `rgba(245, 158, 11, ${0.18 + tempNorm * 0.18})`);
+      plume.addColorStop(1, "rgba(0,0,0,0)");
+    }
+    ctx.fillStyle = plume;
+    ctx.beginPath(); ctx.arc(dieCx, dieCy, plumeR, 0, Math.PI * 2); ctx.fill();
+
+    // Raised Silicon Die with specular mirror gradient + etched CU micro-cells
+    const dieTop = ctx.createLinearGradient(...iso(-30, -24, 15), ...iso(14, 20, 15));
+    const coreAccent = !awake ? "#475569" : tempNorm < 0.35 ? "#38bdf8" : tempNorm < 0.72 ? "#ff4f18" : "#f43f5e";
+    dieTop.addColorStop(0, "#2f3848");
+    dieTop.addColorStop(0.42, "#131720");
+    dieTop.addColorStop(0.65, "#1f2533");
+    dieTop.addColorStop(1, "#0d1017");
+    isoBox(-30, -24, 14, 20, 11, 15.5, dieTop, "#0d1016", "#090b10", coreAccent);
+
+    // Micro CU shader-engine grid etched inside the silicon die
+    const busyCells = Math.round((state.anim.busy / 100) * 16);
+    for (let r = 0; r < 4; r++) {
+      for (let c = 0; c < 4; c++) {
+        const idx = r * 4 + c;
+        const cx0 = -26 + c * 9.5;
+        const cy0 = -20 + r * 9.5;
+        const lit = awake && idx < Math.max(busyCells, state.anim.power > 25 ? 2 : 0);
+        poly(
+          [iso(cx0, cy0, 15.8), iso(cx0 + 7.2, cy0, 15.8), iso(cx0 + 7.2, cy0 + 7.2, 15.8), iso(cx0, cy0 + 7.2, 15.8)],
+          lit ? (tempNorm < 0.35 ? "rgba(56, 189, 248, 0.38)" : "rgba(255, 79, 24, 0.44)") : "rgba(255, 255, 255, 0.04)",
+          lit ? coreAccent : "rgba(255, 255, 255, 0.08)",
+          0.6
+        );
+      }
+    }
+
+    // Twin copper heatpipes running from Die into right heatsink fin stack (x: 20..136)
+    [-16, 12].forEach((hy) => {
+      const pipeG = ctx.createLinearGradient(...iso(22, hy, 12), ...iso(134, hy, 12));
+      pipeG.addColorStop(0, awake && tempNorm >= 0.35 ? "#ff6e3d" : "#c07d52");
+      pipeG.addColorStop(1, "#7c5238");
+      isoBox(22, hy - 3.5, 134, hy + 3.5, 8, 12, pipeG, "#6b422b", "#4f301e");
+    });
+
+    // 5. ANODIZED HEATSINK FIN STACK + SCULPTED 9-BLADE COOLING TURBINE (x: 42..138, y: -62..62)
+    // Translucent fin array along top & bottom edges of turbine housing
+    for (let fx = 44; fx <= 136; fx += 7.5) {
+      poly(
+        [iso(fx, -60, 7), iso(fx + 2, -60, 7), iso(fx + 2, -46, 17), iso(fx, -46, 17)],
+        "rgba(180, 192, 210, 0.16)"
+      );
+      poly(
+        [iso(fx, 46, 7), iso(fx + 2, 46, 7), iso(fx + 2, 60, 17), iso(fx, 60, 17)],
+        "rgba(180, 192, 210, 0.16)"
+      );
+    }
+
+    // Turbine circular shroud (projected isometric ellipse at x=90, y=0, z=12)
+    const [tx, ty] = iso(90, 0, 12);
+    const fanRx = 46 * cos30 * sc;
+    const fanRy = 46 * sin30 * sc;
+    ctx.save();
+    ctx.translate(tx, ty);
+
+    // Outer recessed shroud well
+    ctx.beginPath();
+    ctx.ellipse(0, 3 * sc, fanRx * 1.04, fanRy * 1.04, 0, 0, Math.PI * 2);
+    ctx.fillStyle = "#080a0e";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(255,255,255,0.16)";
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+
+    // Subtle RPM motion-blur ring
+    if (awake && state.anim.rpm > 300) {
+      const blurA = Math.min(0.28, (state.anim.rpm / 3500) * 0.3);
       ctx.beginPath();
-      ctx.arc(cx, cy, ringR, a0, a1);
-      ctx.lineWidth = 4.5;
-      ctx.strokeStyle = i < filledSegs ? "#ff6a00" : "rgba(255,255,255,0.07)";
+      ctx.ellipse(0, 0, fanRx * 0.9, fanRy * 0.9, 0, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(148, 163, 184, ${blurA})`;
+      ctx.lineWidth = 7 * sc;
       ctx.stroke();
     }
 
-    // Dual subtle spinning fan turbines flanking the die (dGPU) or single APU fan ring
-    const drawTurbine = (fx, fy, fr) => {
-      ctx.save();
-      ctx.translate(fx, fy);
-      ctx.strokeStyle = "rgba(255,255,255,0.1)";
-      ctx.lineWidth = 1.2;
-      ctx.beginPath(); ctx.arc(0, 0, fr, 0, Math.PI * 2); ctx.stroke();
-      ctx.rotate(state.anim.fanAngle);
-      const blades = 7;
-      for (let b = 0; b < blades; b++) {
-        ctx.rotate((Math.PI * 2) / blades);
-        ctx.beginPath();
-        ctx.moveTo(4, 0);
-        ctx.quadraticCurveTo(fr * 0.55, -fr * 0.34, fr * 0.88, -fr * 0.06);
-        ctx.strokeStyle = awake ? "rgba(149, 158, 174, 0.42)" : "rgba(149, 158, 174, 0.14)";
-        ctx.lineWidth = 2.1;
-        ctx.stroke();
-      }
-      ctx.beginPath(); ctx.arc(0, 0, 4, 0, Math.PI * 2);
-      ctx.fillStyle = awake ? "#34d399" : "#586171";
-      ctx.fill();
-      ctx.restore();
+    // 9 curved swept turbine blades projected in isometric plane
+    const blades = 9;
+    for (let b = 0; b < blades; b++) {
+      const a0 = state.anim.fanAngle + (b / blades) * Math.PI * 2;
+      const a1 = a0 + 0.44;
+      const rIn = 11;
+      const rOut = 41;
+      const p0 = [Math.cos(a0) * rIn * cos30 * sc, Math.sin(a0) * rIn * sin30 * sc];
+      const p1 = [Math.cos(a0 + 0.18) * rOut * cos30 * sc, Math.sin(a0 + 0.18) * rOut * sin30 * sc];
+      const p2 = [Math.cos(a1 + 0.12) * rOut * cos30 * sc, Math.sin(a1 + 0.12) * rOut * sin30 * sc];
+      const p3 = [Math.cos(a1) * rIn * cos30 * sc, Math.sin(a1) * rIn * sin30 * sc];
+      const shade = 0.24 + (Math.sin(a0) + 1) * 0.18;
+      poly([p0, p1, p2, p3], `rgba(198, 208, 224, ${awake ? shade : shade * 0.45})`, "rgba(255,255,255,0.12)", 0.6);
+    }
+
+    // Brushed aluminum turbine center hub with subtle accent ring
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 12 * cos30 * sc, 12 * sin30 * sc, 0, 0, Math.PI * 2);
+    const hubG = ctx.createLinearGradient(-10, -6, 10, 6);
+    hubG.addColorStop(0, "#4b5563");
+    hubG.addColorStop(1, "#11141b");
+    ctx.fillStyle = hubG;
+    ctx.fill();
+    ctx.strokeStyle = awake ? coreAccent : "rgba(255,255,255,0.2)";
+    ctx.lineWidth = 1.3;
+    ctx.stroke();
+    ctx.restore();
+
+    // Crisp frosted architectural callout badges routed into clean studio margins (100% contrast in both themes)
+    const drawPin = (px, py, ex, ey, align, label, val) => {
+      const kneeX = ex + (align === "left" ? -10 : 10);
+      ctx.strokeStyle = isLight ? "rgba(15,23,42,0.3)" : "rgba(255,255,255,0.24)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(px, py);
+      ctx.lineTo(kneeX, ey);
+      ctx.lineTo(ex, ey);
+      ctx.stroke();
+      ctx.fillStyle = coreAccent;
+      ctx.beginPath(); ctx.arc(px, py, 2.5, 0, Math.PI * 2); ctx.fill();
+
+      ctx.font = "700 8.5px JetBrains Mono, monospace";
+      const lw1 = ctx.measureText(label).width;
+      ctx.font = "700 10px JetBrains Mono, monospace";
+      const lw2 = ctx.measureText(val).width;
+      const bw = Math.max(lw1, lw2) + 14;
+      const bh = 28;
+      const bx = align === "left" ? ex : ex - bw;
+      const by = ey - bh * 0.5;
+
+      ctx.fillStyle = isLight ? "rgba(255,255,255,0.92)" : "rgba(14,16,22,0.88)";
+      ctx.strokeStyle = isLight ? "rgba(15,23,42,0.14)" : "rgba(255,255,255,0.12)";
+      ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.roundRect(bx, by, bw, bh, 6); ctx.fill(); ctx.stroke();
+
+      ctx.textAlign = "left";
+      ctx.fillStyle = isLight ? "#64748b" : "#7c8596";
+      ctx.font = "700 8.5px JetBrains Mono, monospace";
+      ctx.fillText(label, bx + 7, by + 11);
+      ctx.fillStyle = isLight ? "#11141a" : "#f1f5f9";
+      ctx.font = "700 10px JetBrains Mono, monospace";
+      ctx.fillText(val, bx + 7, by + 23);
     };
-    const fanR = Math.min(24, radius * 0.26);
-    if (!g?.is_igpu) {
-      drawTurbine(cx - ringR - fanR * 0.95, cy, fanR);
-      drawTurbine(cx + ringR + fanR * 0.95, cy, fanR);
-    }
 
-    // Thermal aura behind silicon package
-    const glow = ctx.createRadialGradient(cx, cy, dieSize * 0.1, cx, cy, ringR * 0.96);
-    glow.addColorStop(0, coreColor);
-    glow.addColorStop(1, "rgba(0,0,0,0)");
-    ctx.fillStyle = glow;
-    ctx.beginPath();
-    ctx.arc(cx, cy, ringR * 0.96, 0, Math.PI * 2);
-    ctx.fill();
+    const [dieTopX, dieTopY] = iso(-10, -24, 16);
+    const [vrmX, vrmY] = iso(-116, 26, 13);
+    const [vramX, vramY] = iso(-10, 56, 11);
+    const [fanPinX, fanPinY] = iso(114, -22, 15);
 
-    // Machined Silicon Substrate + Compute Units Grid
-    const half = dieSize * 0.52;
-    ctx.fillStyle = "#0a0d13";
-    ctx.strokeStyle = coreSolid;
-    ctx.lineWidth = 1.6;
-    ctx.beginPath();
-    ctx.roundRect(cx - half, cy - half, half * 2, half * 2, 10);
-    ctx.fill();
-    ctx.stroke();
+    drawPin(dieTopX, dieTopY, dieTopX + 26, Math.max(30, dieTopY - 52), "left", g?.is_igpu ? "GFX1151 DIE" : "GFX1201 DIE", awake ? `${Math.round(state.anim.busy)}% LOAD` : "D3COLD");
+    drawPin(vrmX, vrmY, Math.max(18, vrmX - 38), Math.min(h - 76, vrmY + 52), "right", "VRM STAGE", `${fmt(state.anim.power, 0)} W`);
+    drawPin(vramX, vramY, vramX - 24, Math.min(h - 74, vramY + 42), "right", "GDDR6 ARRAY", `${Math.round(state.anim.vramPct * 100)}% USED`);
+    drawPin(fanPinX, fanPinY, Math.min(w - 110, fanPinX + 38), fanPinY - 8, "left", "TURBINE", awake ? `${Math.round(state.anim.rpm)} RPM` : "STOP");
 
-    // Internal Compute Unit (CU) die tiles pulsing softly with GPU busy %
-    const cols = 4;
-    const rows = 4;
-    const pad = 10;
-    const cellW = (half * 2 - pad * 2 - (cols - 1) * 4) / cols;
-    const cellH = (half * 2 - pad * 2 - (rows - 1) * 4) / rows;
-    const activeCells = Math.round((state.anim.busy / 100) * (cols * rows));
-    for (let r = 0; r < rows; r++) {
-      for (let c = 0; c < cols; c++) {
-        const idx = r * cols + c;
-        const x = cx - half + pad + c * (cellW + 4);
-        const y = cy - half + pad + r * (cellH + 4);
-        const lit = awake && idx < Math.max(activeCells, state.anim.power > 20 ? 2 : 0);
-        ctx.fillStyle = lit ? `${coreSolid}44` : "rgba(255,255,255,0.035)";
-        ctx.strokeStyle = lit ? `${coreSolid}99` : "rgba(255,255,255,0.07)";
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.roundRect(x, y, cellW, cellH, 3);
-        ctx.fill();
-        ctx.stroke();
-      }
-    }
-
-    // Center silicon etch badge
-    ctx.fillStyle = "rgba(6,7,10,0.88)";
-    ctx.beginPath();
-    ctx.roundRect(cx - 38, cy - 15, 76, 30, 6);
-    ctx.fill();
-    ctx.strokeStyle = awake && state.anim.busy >= 20 ? `${coreSolid}66` : "rgba(255,255,255,0.14)";
-    ctx.lineWidth = 1;
-    ctx.stroke();
-    ctx.fillStyle = "#f1f5f9";
-    ctx.font = "700 10px JetBrains Mono, monospace";
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    ctx.fillText(g?.is_igpu ? "GFX1151" : "GFX1201", cx, cy - 4);
-    ctx.fillStyle = awake && state.anim.busy >= 20 ? coreSolid : "#64748b";
-    ctx.font = "600 8.5px JetBrains Mono, monospace";
-    ctx.fillText(awake ? `${Math.round(state.anim.busy)}% LOAD` : "D3COLD", cx, cy + 7);
+    // Store interactive hit zones for hover callout
+    state.isoZones = [
+      { id: "die", x: dieCx, y: dieCy, r: 34 * sc, title: g?.is_igpu ? "RDNA 3.5 Compute Die (GFX1151)" : "RDNA 4 Compute Die (GFX1201)", detail: `Junc ${fmt(t?.temp_c?.junction, 1)}°C · SCLK ${fmt(t?.clock_mhz?.gfx, 0)} MHz · ${fmt(t?.voltage_mv, 0)} mV` },
+      { id: "vrm", x: vrmX, y: vrmY, r: 28 * sc, title: "Multi-Phase VRM Power Delivery", detail: `Live ${fmt(t?.power_w, 1)} W / ${fmt(pCap, 0)} W PPT Cap` },
+      { id: "vram", x: vramX, y: vramY, r: 28 * sc, title: "GDDR6 / Unified VRAM Array", detail: `${(vUsed / 1024).toFixed(1)} / ${(vTot / 1024).toFixed(1)} GiB (${Math.round(state.anim.vramPct * 100)}%) · Mem ${fmt(t?.temp_c?.memory, 1)}°C` },
+      { id: "fan", x: tx, y: ty, r: 36 * sc, title: "Axial Cooling Turbine", detail: `${fmt(t?.fan_rpm, 0)} RPM · ${fmt(t?.fan_pwm_pct, 0)}% Duty · ${(t?.fan_control || s?.fan?.mode || "AUTO").toUpperCase()}` },
+    ];
   }
 
   let lastRaf = performance.now();
   function animLoop(now) {
     const dt = Math.min(0.1, (now - lastRaf) / 1000);
     lastRaf = now;
-    drawSiliconBlueprint(dt);
+    drawIsometricGpu(dt);
     requestAnimationFrame(animLoop);
   }
 
   /* =========================================================================
-     2. SYNCHRONIZED MULTI-LANE PHOSPHOR OSCILLOSCOPE (TRUE PHYSICAL UNITS!)
+     2. TWIN CNC MACHINED 270° ROTARY HARDWARE DIALS (SVG)
      ========================================================================= */
-  function drawScope() {
-    const canvas = $("#scope-canvas");
-    const wrap = $("#scope-wrap");
+  function polar(cx, cy, r, deg) {
+    const rad = (deg * Math.PI) / 180;
+    return [cx + r * Math.cos(rad), cy + r * Math.sin(rad)];
+  }
+
+  function arcPath(cx, cy, r, a0, a1) {
+    const [x0, y0] = polar(cx, cy, r, a0);
+    const [x1, y1] = polar(cx, cy, r, a1);
+    const large = Math.abs(a1 - a0) > 180 ? 1 : 0;
+    const sweep = a1 >= a0 ? 1 : 0;
+    return `M ${x0.toFixed(2)} ${y0.toFixed(2)} A ${r} ${r} 0 ${large} ${sweep} ${x1.toFixed(2)} ${y1.toFixed(2)}`;
+  }
+
+  function renderRotaryDial({ svgId, frac, liveFrac, valueText, subText, accent, liveAccent }) {
+    const svg = $(svgId);
+    if (!svg) return;
+    const cx = 100, cy = 94, rOut = 68, rIn = 57, rKnob = 46;
+    const aStart = 135;
+    const aSpan = 270;
+    const aVal = aStart + Math.max(0, Math.min(1, frac)) * aSpan;
+    const aLive = liveFrac !== null ? aStart + Math.max(0, Math.min(1, liveFrac)) * aSpan : null;
+
+    const trackCol = cssVar("--dial-track");
+    const tickCol = cssVar("--dial-tick");
+    const face1 = cssVar("--dial-face-1");
+    const face2 = cssVar("--dial-face-2");
+    const ink = cssVar("--ink");
+    const ink3 = cssVar("--ink-3");
+    const gid = svgId.replace("#", "");
+
+    // Precision 27-notch CNC tick bezel
+    let ticks = "";
+    for (let i = 0; i <= 26; i++) {
+      const a = aStart + (i / 26) * aSpan;
+      const major = i % 13 === 0 || i % 6 === 0;
+      const [x0, y0] = polar(cx, cy, rOut + (major ? 4 : 5), a);
+      const [x1, y1] = polar(cx, cy, rOut + 10, a);
+      ticks += `<line x1="${x0.toFixed(1)}" y1="${y0.toFixed(1)}" x2="${x1.toFixed(1)}" y2="${y1.toFixed(1)}" stroke="${tickCol}" stroke-width="${major ? 1.5 : 0.9}" stroke-linecap="round"/>`;
+    }
+
+    const [n0x, n0y] = polar(cx, cy, rKnob - 6, aVal);
+    const [n1x, n1y] = polar(cx, cy, rKnob - 1.5, aVal);
+    const [dotX, dotY] = polar(cx, cy, rOut, aVal);
+
+    const liveArc = aLive !== null && liveFrac > 0.008
+      ? `<path d="${arcPath(cx, cy, rIn, aStart, aLive)}" fill="none" stroke="${liveAccent}" stroke-width="4" stroke-linecap="round" opacity="0.92"/>`
+      : "";
+
+    const valArc = frac > 0.005
+      ? `<path d="${arcPath(cx, cy, rOut, aStart, aVal)}" fill="none" stroke="${accent}" stroke-width="5.5" stroke-linecap="round"/>`
+      : "";
+
+    svg.innerHTML = `
+      <defs>
+        <linearGradient id="knob-${gid}" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="${face1}"/>
+          <stop offset="100%" stop-color="${face2}"/>
+        </linearGradient>
+        <filter id="sh-${gid}" x="-20%" y="-20%" width="140%" height="140%">
+          <feDropShadow dx="0" dy="4" stdDeviation="4" flood-opacity="0.32"/>
+        </filter>
+      </defs>
+      ${ticks}
+      <path d="${arcPath(cx, cy, rOut, aStart, aStart + aSpan)}" fill="none" stroke="${trackCol}" stroke-width="5.5" stroke-linecap="round"/>
+      ${liveFrac !== null ? `<path d="${arcPath(cx, cy, rIn, aStart, aStart + aSpan)}" fill="none" stroke="${trackCol}" stroke-width="3.5" stroke-linecap="round" opacity="0.55"/>` : ""}
+      ${liveArc}
+      ${valArc}
+      <circle cx="${dotX.toFixed(1)}" cy="${dotY.toFixed(1)}" r="4.5" fill="${ink}" stroke="${accent}" stroke-width="2"/>
+      <circle cx="${cx}" cy="${cy}" r="${rKnob}" fill="url(#knob-${gid})" stroke="${trackCol}" stroke-width="1.2" filter="url(#sh-${gid})"/>
+      <circle cx="${cx}" cy="${cy}" r="${rKnob - 4}" fill="none" stroke="${tickCol}" stroke-width="0.6" opacity="0.4"/>
+      <line x1="${n0x.toFixed(1)}" y1="${n0y.toFixed(1)}" x2="${n1x.toFixed(1)}" y2="${n1y.toFixed(1)}" stroke="${accent}" stroke-width="2.4" stroke-linecap="round"/>
+      <text x="${cx}" y="${cy + 2}" text-anchor="middle" fill="${ink}" font-family="Inter,system-ui,sans-serif" font-size="18.5" font-weight="700" letter-spacing="-0.5">${valueText}</text>
+      <text x="${cx}" y="${cy + 17}" text-anchor="middle" fill="${ink3}" font-family="JetBrains Mono,monospace" font-size="8.8" font-weight="600">${subText}</text>
+    `;
+  }
+
+  function renderDials() {
+    const { pMin, pMax, vMin, vMax, cMin, cMax } = state.bounds;
+    const t = state.telemetry[state.selectedGpu];
+    const liveW = t?.awake ? (t.power_w ?? 0) : 0;
+    const liveVdd = t?.awake ? (t.voltage_mv ?? null) : null;
+
+    const pFrac = (state.draft.power - pMin) / Math.max(1, pMax - pMin);
+    const liveWFrac = (liveW - pMin) / Math.max(1, pMax - pMin);
+    const vFrac = (state.draft.volt - vMin) / Math.max(1, vMax - vMin);
+
+    $("#dial-power-bounds").textContent = `${Math.round(pMin)}–${Math.round(pMax)} W`;
+    $("#dial-volt-bounds").textContent = `${vMin}..${vMax} mV`;
+
+    renderRotaryDial({
+      svgId: "#svg-dial-power",
+      frac: pFrac,
+      liveFrac: Math.max(0, Math.min(1, liveWFrac)),
+      valueText: `${Math.round(state.draft.power)}W`,
+      subText: `LIVE ${Math.round(liveW)}W`,
+      accent: cssVar("--signal"),
+      liveAccent: cssVar("--amber"),
+    });
+
+    renderRotaryDial({
+      svgId: "#svg-dial-volt",
+      frac: vFrac,
+      liveFrac: null,
+      valueText: `${Math.round(state.draft.volt)}mV`,
+      subText: liveVdd != null ? `VDD ${Math.round(liveVdd)}mV` : "VDD --",
+      accent: cssVar("--ice"),
+      liveAccent: cssVar("--ice"),
+    });
+
+    // Bidirectional zero-centered core clock ruler
+    const c = Math.round(state.draft.clock);
+    const cSpan = Math.max(1, cMax - cMin);
+    const zeroPct = ((0 - cMin) / cSpan) * 100;
+    const valPct = ((c - cMin) / cSpan) * 100;
+    $("#val-fader-clock").textContent = `${c >= 0 ? "+" : ""}${c} MHz`;
+    $("#fader-clock-bounds").textContent = `${cMin} .. +${cMax} MHz`;
+    $("#clock-zero-mark").style.left = `${zeroPct.toFixed(1)}%`;
+    $("#fill-clock").style.left = `${Math.min(zeroPct, valPct).toFixed(1)}%`;
+    $("#fill-clock").style.width = `${Math.abs(valPct - zeroPct).toFixed(1)}%`;
+    $("#thumb-clock").style.left = `${valPct.toFixed(1)}%`;
+  }
+
+  function wireRotary(wrapId, key, step) {
+    const el = $(wrapId);
+    let dragging = false;
+    let startY = 0;
+    let startVal = 0;
+    const clampSet = (val) => {
+      const [lo, hi] = key === "power" ? [state.bounds.pMin, state.bounds.pMax] : [state.bounds.vMin, state.bounds.vMax];
+      state.draft[key] = Math.max(lo, Math.min(hi, Math.round(val / step) * step));
+      renderDials();
+    };
+    el.addEventListener("pointerdown", (e) => {
+      dragging = true;
+      startY = e.clientY;
+      startVal = state.draft[key];
+      el.setPointerCapture(e.pointerId);
+    });
+    el.addEventListener("pointermove", (e) => {
+      if (!dragging) return;
+      const [lo, hi] = key === "power" ? [state.bounds.pMin, state.bounds.pMax] : [state.bounds.vMin, state.bounds.vMax];
+      const deltaPx = startY - e.clientY;
+      clampSet(startVal + (deltaPx / 150) * (hi - lo));
+    });
+    el.addEventListener("pointerup", () => { dragging = false; });
+    el.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      nudgeControl(key, (e.deltaY < 0 ? 1 : -1) * step);
+    }, { passive: false });
+  }
+
+  function wireClockRuler() {
+    const el = $("#track-clock");
+    const setFromX = (clientX) => {
+      const r = el.getBoundingClientRect();
+      const frac = Math.max(0, Math.min(1, (clientX - r.left) / Math.max(1, r.width)));
+      const raw = state.bounds.cMin + frac * (state.bounds.cMax - state.bounds.cMin);
+      state.draft.clock = Math.max(state.bounds.cMin, Math.min(state.bounds.cMax, Math.round(raw / 25) * 25));
+      renderDials();
+    };
+    let active = false;
+    el.addEventListener("pointerdown", (e) => { active = true; el.setPointerCapture(e.pointerId); setFromX(e.clientX); });
+    el.addEventListener("pointermove", (e) => { if (active) setFromX(e.clientX); });
+    el.addEventListener("pointerup", () => { active = false; });
+    el.addEventListener("wheel", (e) => { e.preventDefault(); nudgeControl("clock", (e.deltaY < 0 ? 1 : -1) * 25); }, { passive: false });
+  }
+
+  function nudgeControl(key, delta) {
+    const [lo, hi] = key === "power" ? [state.bounds.pMin, state.bounds.pMax]
+      : key === "volt" ? [state.bounds.vMin, state.bounds.vMax]
+      : [state.bounds.cMin, state.bounds.cMax];
+    state.draft[key] = Math.max(lo, Math.min(hi, state.draft[key] + delta));
+    renderDials();
+  }
+
+  /* =========================================================================
+     3. SMOOTH CATMULL-ROM CUBIC BEZIER INTERACTIVE FAN SPLINE
+     ========================================================================= */
+  const FPAD = { l: 34, r: 16, t: 14, b: 24 };
+  const FW = 460, FH = 198;
+  const FPW = FW - FPAD.l - FPAD.r;
+  const FPH = FH - FPAD.t - FPAD.b;
+  const t2x = (t) => FPAD.l + ((t - 20) / 80) * FPW;
+  const p2y = (p) => FPAD.t + (1 - p / 100) * FPH;
+  const x2t = (x) => Math.round(Math.max(20, Math.min(100, 20 + ((x - FPAD.l) / FPW) * 80)));
+  const y2p = (y) => Math.round(Math.max(0, Math.min(100, (1 - (y - FPAD.t) / FPH) * 100)));
+
+  function catmullRomPath(ptsXY) {
+    if (ptsXY.length < 2) return "";
+    let d = `M ${ptsXY[0][0].toFixed(1)} ${ptsXY[0][1].toFixed(1)}`;
+    for (let i = 0; i < ptsXY.length - 1; i++) {
+      const p0 = ptsXY[Math.max(0, i - 1)];
+      const p1 = ptsXY[i];
+      const p2 = ptsXY[i + 1];
+      const p3 = ptsXY[Math.min(ptsXY.length - 1, i + 2)];
+      const cp1x = p1[0] + (p2[0] - p0[0]) / 6;
+      const cp1y = Math.max(FPAD.t, Math.min(FPAD.t + FPH, p1[1] + (p2[1] - p0[1]) / 6));
+      const cp2x = p2[0] - (p3[0] - p1[0]) / 6;
+      const cp2y = Math.max(FPAD.t, Math.min(FPAD.t + FPH, p2[1] - (p3[1] - p1[1]) / 6));
+      d += ` C ${cp1x.toFixed(1)} ${cp1y.toFixed(1)}, ${cp2x.toFixed(1)} ${cp2y.toFixed(1)}, ${p2[0].toFixed(1)} ${p2[1].toFixed(1)}`;
+    }
+    return d;
+  }
+
+  function renderFanSpline() {
+    $("#fan-mode-lbl").textContent = state.fanMode.toUpperCase();
+    $$("#fan-mode-pills .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.fm === state.fanMode));
+    const svg = $("#fan-svg");
+    const pts = state.fanPoints;
+    const t = state.telemetry[state.selectedGpu];
+    const lt = t?.awake ? (t.temp_c?.junction ?? t.temp_c?.edge ?? null) : null;
+    const lp = t?.awake ? (t.fan_pwm_pct ?? null) : null;
+    const rpm = t?.awake ? (t.fan_rpm ?? null) : null;
+    $("#fan-live-readout").textContent = rpm != null ? `${Math.round(rpm)} RPM · Drag knots` : "Drag knots directly";
+
+    const gridCol = cssVar("--chart-grid");
+    const axisCol = cssVar("--chart-axis");
+    const sig = cssVar("--signal");
+    const mint = cssVar("--mint");
+    const ink = cssVar("--ink");
+
+    let grid = "";
+    for (let tp = 20; tp <= 100; tp += 20) {
+      const x = t2x(tp);
+      grid += `<line x1="${x}" y1="${FPAD.t}" x2="${x}" y2="${FPAD.t + FPH}" stroke="${gridCol}"/>`;
+      grid += `<text x="${x}" y="${FH - 7}" text-anchor="middle" fill="${axisCol}" font-family="JetBrains Mono,monospace" font-size="9.5">${tp}°</text>`;
+    }
+    for (let pw = 0; pw <= 100; pw += 25) {
+      const y = p2y(pw);
+      grid += `<line x1="${FPAD.l}" y1="${y}" x2="${FPAD.l + FPW}" y2="${y}" stroke="${gridCol}"/>`;
+      if (pw % 50 === 0) {
+        grid += `<text x="${FPAD.l - 6}" y="${y + 3}" text-anchor="end" fill="${axisCol}" font-family="JetBrains Mono,monospace" font-size="9.5">${pw}%</text>`;
+      }
+    }
+
+    const emX = t2x(90);
+    const emZone = `<rect x="${emX}" y="${FPAD.t}" width="${FPAD.l + FPW - emX}" height="${FPH}" fill="rgba(244,63,94,0.09)"/>
+      <line x1="${emX}" y1="${FPAD.t}" x2="${emX}" y2="${FPAD.t + FPH}" stroke="rgba(244,63,94,0.35)" stroke-dasharray="3 3"/>
+      <text x="${emX + 5}" y="${FPAD.t + FPH - 6}" fill="#f43f5e" font-family="JetBrains Mono,monospace" font-size="8.5" font-weight="700">≥90°</text>`;
+
+    const xy = pts.map(([a, b]) => [t2x(a), p2y(b)]);
+    const curveD = catmullRomPath(xy);
+    const areaD = `${curveD} L ${xy[xy.length - 1][0].toFixed(1)} ${p2y(0).toFixed(1)} L ${xy[0][0].toFixed(1)} ${p2y(0).toFixed(1)} Z`;
+
+    let live = "";
+    if (lt !== null && lp !== null) {
+      const lx = t2x(Math.max(20, Math.min(100, lt)));
+      const ly = p2y(Math.max(0, Math.min(100, lp)));
+      live = `<line x1="${lx}" y1="${FPAD.t}" x2="${lx}" y2="${FPAD.t + FPH}" stroke="${mint}" stroke-opacity="0.45" stroke-dasharray="3 3"/>
+        <line x1="${FPAD.l}" y1="${ly}" x2="${FPAD.l + FPW}" y2="${ly}" stroke="${mint}" stroke-opacity="0.45" stroke-dasharray="3 3"/>
+        <circle cx="${lx}" cy="${ly}" r="8" fill="${mint}" fill-opacity="0.16"/>
+        <circle cx="${lx}" cy="${ly}" r="4.2" fill="${mint}" stroke="${ink}" stroke-width="1.5"/>`;
+    }
+
+    const knots = xy.map(([x, y], i) => `<g class="fknot" data-k="${i}" style="cursor:grab">
+      <circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="10" fill="${sig}" fill-opacity="0.12"/>
+      <circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="4.8" fill="${sig}" stroke="${ink}" stroke-width="1.7"/>
+    </g>`).join("");
+
+    svg.innerHTML = `<defs><linearGradient id="fan-area-g" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="${sig}" stop-opacity="0.32"/>
+        <stop offset="100%" stop-color="${sig}" stop-opacity="0.01"/>
+      </linearGradient></defs>
+      ${emZone}${grid}
+      <path d="${areaD}" fill="url(#fan-area-g)"/>
+      <path d="${curveD}" fill="none" stroke="${sig}" stroke-width="2.4" stroke-linecap="round"/>
+      ${live}${knots}`;
+  }
+
+  /* =========================================================================
+     4. STUDIO TELEMETRY HORIZON (SMOOTH RIBBON + 4-LANE SPLIT SCOPE)
+     ========================================================================= */
+  function renderScopeOnCanvas(canvasId, wrapId, hudId, mode, hoverIndex) {
+    const canvas = $(canvasId);
+    const wrap = $(wrapId);
+    const hud = $(hudId);
     if (!canvas || !wrap) return;
-    const w = wrap.clientWidth || 500;
-    const h = wrap.clientHeight || 320;
+    const w = wrap.clientWidth || 560;
+    const h = wrap.clientHeight || 220;
     const dpr = window.devicePixelRatio || 1;
     if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
       canvas.width = Math.round(w * dpr);
@@ -320,24 +778,30 @@
     const lim = state.limits[gid];
     const pCapMax = lim?.power_cap_w?.max || 350;
 
+    const sig = cssVar("--signal");
+    const amb = cssVar("--amber");
+    const ice = cssVar("--ice");
+    const mnt = cssVar("--mint");
+    const gridCol = cssVar("--chart-grid");
+    const axisCol = cssVar("--chart-axis");
+
     const lanes = [
-      { key: "temp", label: "THERMAL", unit: "°C", color: "#ff5500", max: 105 },
-      { key: "power", label: "POWER", unit: "W", color: "#fbbf24", max: pCapMax },
-      { key: "clk", label: "SCLK", unit: "MHz", color: "#22d3ee", max: 3200 },
-      { key: "fan", label: "FAN DUTY", unit: "%", color: "#34d399", max: 100 },
+      { key: "temp", label: "THERMAL", unit: "°C", color: sig, max: 105 },
+      { key: "power", label: "POWER", unit: "W", color: amb, max: pCapMax },
+      { key: "clk", label: "SCLK", unit: "MHz", color: ice, max: 3200 },
+      { key: "fan", label: "FAN", unit: "%", color: mnt, max: 100 },
     ];
 
-    const padL = 56;
-    const padR = 54;
+    const padL = mode === "split" ? 56 : 42;
+    const padR = mode === "split" ? 58 : 16;
     const padT = 12;
     const padB = 24;
     const pw = Math.max(40, w - padL - padR);
-    const ph = Math.max(60, h - padT - padB);
+    const ph = Math.max(50, h - padT - padB);
 
-    // Time axis footer
     const winS = Math.round(state.windowSamples / 2);
-    ctx.font = "10px JetBrains Mono, monospace";
-    ctx.fillStyle = "#586171";
+    ctx.font = "9.5px JetBrains Mono, monospace";
+    ctx.fillStyle = axisCol;
     ctx.textAlign = "left";
     ctx.fillText(`-${winS}s`, padL, h - 7);
     ctx.textAlign = "center";
@@ -346,71 +810,59 @@
     ctx.fillText("LIVE", padL + pw, h - 7);
 
     if (samples.length < 2) {
-      ctx.fillStyle = "#586171";
+      ctx.fillStyle = axisCol;
       ctx.textAlign = "left";
-      ctx.fillText("Acquiring live SSE telemetry frames…", padL + 8, padT + 24);
+      ctx.fillText("Streaming telemetry frames…", padL + 8, padT + 22);
       return;
     }
 
-    const drawSmoothTrace = (ptsXY, color, yBottom) => {
+    const drawRibbon = (ptsXY, color, yBot, alphaTop = 0.24) => {
       if (ptsXY.length < 2) return;
       ctx.beginPath();
       ctx.moveTo(ptsXY[0][0], ptsXY[0][1]);
       for (let i = 1; i < ptsXY.length; i++) {
-        const prev = ptsXY[i - 1];
-        const cur = ptsXY[i];
+        const prev = ptsXY[i - 1], cur = ptsXY[i];
         const mx = (prev[0] + cur[0]) * 0.5;
         ctx.quadraticCurveTo(prev[0], prev[1], mx, (prev[1] + cur[1]) * 0.5);
       }
       const last = ptsXY[ptsXY.length - 1];
       ctx.lineTo(last[0], last[1]);
       ctx.strokeStyle = color;
-      ctx.lineWidth = 2;
-      ctx.shadowColor = color;
-      ctx.shadowBlur = 7;
+      ctx.lineWidth = 2.1;
       ctx.stroke();
-      ctx.shadowBlur = 0;
 
-      ctx.lineTo(last[0], yBottom);
-      ctx.lineTo(ptsXY[0][0], yBottom);
+      // Close and fill the exact area UNDER the waveform BEFORE drawing the endpoint beacon!
+      ctx.lineTo(last[0], yBot);
+      ctx.lineTo(ptsXY[0][0], yBot);
       ctx.closePath();
-      const g = ctx.createLinearGradient(0, yBottom - 70, 0, yBottom);
-      g.addColorStop(0, color + "28");
-      g.addColorStop(1, color + "00");
-      ctx.fillStyle = g;
+      const grad = ctx.createLinearGradient(0, yBot - Math.max(48, ph * 0.65), 0, yBot);
+      grad.addColorStop(0, color + Math.round(alphaTop * 255).toString(16).padStart(2, "0"));
+      grad.addColorStop(1, color + "00");
+      ctx.fillStyle = grad;
       ctx.fill();
+
+      // Subtle glowing endpoint beacon
+      ctx.fillStyle = color;
+      ctx.beginPath(); ctx.arc(last[0], last[1], 3, 0, Math.PI * 2); ctx.fill();
     };
 
-    if (state.laneMode === "split") {
-      const gap = 8;
+    if (mode === "split") {
+      const gap = 7;
       const laneH = (ph - gap * (lanes.length - 1)) / lanes.length;
       lanes.forEach((ln, li) => {
         const top = padT + li * (laneH + gap);
         const bot = top + laneH;
-        // Subtle lane well
-        ctx.fillStyle = "rgba(255,255,255,0.018)";
-        ctx.beginPath();
-        ctx.roundRect(padL, top, pw, laneH, 6);
-        ctx.fill();
-        ctx.strokeStyle = "rgba(255,255,255,0.055)";
-        ctx.lineWidth = 1;
-        ctx.stroke();
+        ctx.fillStyle = state.theme === "titanium" ? "rgba(15,23,42,0.025)" : "rgba(255,255,255,0.018)";
+        ctx.beginPath(); ctx.roundRect(padL, top, pw, laneH, 6); ctx.fill();
+        ctx.strokeStyle = gridCol; ctx.lineWidth = 1; ctx.stroke();
 
-        // Mid dashed guide
-        ctx.strokeStyle = "rgba(255,255,255,0.045)";
-        ctx.setLineDash([2, 4]);
-        ctx.beginPath(); ctx.moveTo(padL, top + laneH * 0.5); ctx.lineTo(padL + pw, top + laneH * 0.5); ctx.stroke();
-        ctx.setLineDash([]);
-
-        // Left lane label + scale
         ctx.fillStyle = ln.color;
-        ctx.font = "700 9.5px JetBrains Mono, monospace";
+        ctx.font = "700 9px JetBrains Mono, monospace";
         ctx.textAlign = "right";
-        ctx.fillText(ln.label, padL - 7, top + 13);
-        ctx.fillStyle = "#586171";
-        ctx.font = "9.5px JetBrains Mono, monospace";
-        ctx.fillText(`${Math.round(ln.max)}`, padL - 7, top + 25);
-        ctx.fillText("0", padL - 7, bot - 4);
+        ctx.fillText(ln.label, padL - 7, top + 12);
+        ctx.fillStyle = axisCol;
+        ctx.font = "9px JetBrains Mono, monospace";
+        ctx.fillText(`${Math.round(ln.max)}`, padL - 7, top + 23);
 
         const xy = [];
         samples.forEach((pt, idx) => {
@@ -420,26 +872,25 @@
           const y = bot - 3 - Math.max(0, Math.min(1, v / ln.max)) * (laneH - 8);
           xy.push([x, y]);
         });
-        drawSmoothTrace(xy, ln.color, bot - 1);
+        drawRibbon(xy, ln.color, bot - 1, 0.22);
 
-        // Live right-edge pill value
-        const lastVal = samples[samples.length - 1]?.[ln.key];
+        const lv = samples[samples.length - 1]?.[ln.key];
         ctx.fillStyle = ln.color;
-        ctx.font = "700 11px JetBrains Mono, monospace";
+        ctx.font = "700 10.5px JetBrains Mono, monospace";
         ctx.textAlign = "left";
-        ctx.fillText(lastVal != null ? `${Math.round(lastVal)}${ln.unit}` : "--", padL + pw + 6, top + laneH * 0.5 + 4);
+        ctx.fillText(lv != null ? `${Math.round(lv)}${ln.unit}` : "--", padL + pw + 7, top + laneH * 0.5 + 4);
       });
     } else {
-      // Unified Normalized Overlay mode
-      ctx.strokeStyle = "rgba(255,255,255,0.05)";
-      ctx.setLineDash([3, 4]);
+      // Unified Studio Ribbon Mode (silky normalized telemetry horizon)
+      ctx.strokeStyle = gridCol;
+      ctx.lineWidth = 1;
       for (let i = 0; i <= 4; i++) {
         const y = padT + (ph * i) / 4;
         ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + pw, y); ctx.stroke();
-        ctx.fillStyle = "#586171"; ctx.textAlign = "right";
-        ctx.fillText(`${100 - i * 25}%`, padL - 8, y + 3);
+        ctx.fillStyle = axisCol;
+        ctx.textAlign = "right";
+        ctx.fillText(`${100 - i * 25}%`, padL - 7, y + 3);
       }
-      ctx.setLineDash([]);
       lanes.forEach((ln) => {
         const xy = [];
         samples.forEach((pt, idx) => {
@@ -449,208 +900,99 @@
           const y = padT + ph - Math.max(0, Math.min(1, v / ln.max)) * ph;
           xy.push([x, y]);
         });
-        drawSmoothTrace(xy, ln.color, padT + ph);
+        drawRibbon(xy, ln.color, padT + ph, 0.16);
       });
     }
 
-    // Linked vertical inspection cursor
-    const hud = $("#scope-hud");
-    if (state.hoverIdx !== null && samples[state.hoverIdx]) {
-      const idx = state.hoverIdx;
-      const pt = samples[idx];
-      const x = padL + (idx / Math.max(1, samples.length - 1)) * pw;
-      ctx.strokeStyle = "rgba(255,255,255,0.34)";
+    // Interactive scrubbed crosshair HUD
+    if (hoverIndex !== null && samples[hoverIndex]) {
+      const pt = samples[hoverIndex];
+      const x = padL + (hoverIndex / Math.max(1, samples.length - 1)) * pw;
+      ctx.strokeStyle = state.theme === "titanium" ? "rgba(15,23,42,0.3)" : "rgba(255,255,255,0.32)";
       ctx.lineWidth = 1;
       ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, padT + ph); ctx.stroke();
-
       const tStr = new Date(pt.ts * 1000).toTimeString().slice(0, 8);
       hud.innerHTML = `
-        <div style="color:#959eae;margin-bottom:2px">${tStr}</div>
-        <div><span style="color:#ff5500">JUNC</span> ${fmt(pt.temp, 1)} °C</div>
-        <div><span style="color:#fbbf24">PWR </span> ${fmt(pt.power, 1)} W</div>
-        <div><span style="color:#22d3ee">SCLK</span> ${fmt(pt.clk, 0)} MHz</div>
-        <div><span style="color:#34d399">FAN </span> ${fmt(pt.fan, 0)} % (${fmt(pt.rpm, 0)} rpm)</div>
+        <div style="color:var(--ink-3);margin-bottom:2px">${tStr}</div>
+        <div><span style="color:${sig}">JUNC</span> ${fmt(pt.temp, 1)} °C</div>
+        <div><span style="color:${amb}">PWR </span> ${fmt(pt.power, 1)} W</div>
+        <div><span style="color:${ice}">SCLK</span> ${fmt(pt.clk, 0)} MHz</div>
+        <div><span style="color:${mnt}">FAN </span> ${fmt(pt.fan, 0)} % (${fmt(pt.rpm, 0)} rpm)</div>
       `;
       hud.classList.remove("hidden");
       hud.style.left = `${x + 150 > w ? Math.max(8, x - 154) : x + 12}px`;
-    } else {
+    } else if (hud) {
       hud.classList.add("hidden");
     }
 
-    // Update Peak/Current ticker strip
     const peak = (k) => {
       const vals = samples.map((p) => p[k]).filter((v) => v !== null && v !== undefined);
       return vals.length ? Math.max(...vals) : null;
     };
+    const avg = (k) => {
+      const vals = samples.map((p) => p[k]).filter((v) => v !== null && v !== undefined);
+      return vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null;
+    };
     const last = samples[samples.length - 1];
     $("#st-temp").textContent = last?.temp != null ? `${fmt(last.temp, 1)}°C` : "--";
-    $("#st-temp-pk").textContent = `pk ${fmt(peak("temp"), 1)}°C`;
+    $("#st-temp-pk").textContent = `pk ${fmt(peak("temp"), 1)}°`;
     $("#st-pwr").textContent = last?.power != null ? `${fmt(last.power, 1)}W` : "--";
-    $("#st-pwr-pk").textContent = `pk ${fmt(peak("power"), 1)}W`;
+    $("#st-pwr-pk").textContent = `pk ${fmt(peak("power"), 0)}W`;
     $("#st-clk").textContent = last?.clk != null ? `${fmt(last.clk, 0)}MHz` : "--";
     $("#st-clk-pk").textContent = `pk ${fmt(peak("clk"), 0)}`;
     $("#st-fan").textContent = last?.rpm != null ? `${fmt(last.rpm, 0)}rpm` : "--";
     $("#st-fan-pk").textContent = `pk ${fmt(peak("fan"), 0)}%`;
+
+    if (state.view === "telemetry") {
+      $("#analytics-strip").innerHTML = [
+        ["JUNCTION TEMP", `${fmt(last?.temp, 1)} °C`, `avg ${fmt(avg("temp"), 1)}° · pk ${fmt(peak("temp"), 1)}°`],
+        ["PACKAGE POWER", `${fmt(last?.power, 1)} W`, `avg ${fmt(avg("power"), 1)}W · pk ${fmt(peak("power"), 1)}W`],
+        ["CORE CLOCK", `${fmt(last?.clk, 0)} MHz`, `avg ${fmt(avg("clk"), 0)} · pk ${fmt(peak("clk"), 0)} MHz`],
+        ["COOLING TURBINE", `${fmt(last?.rpm, 0)} RPM`, `duty ${fmt(last?.fan, 0)}% · pk ${fmt(peak("fan"), 0)}%`],
+      ].map(([k, v, s]) => `<div class="acell"><span>${k}</span><strong>${v}</strong><small>${s}</small></div>`).join("");
+    }
   }
+
+  function drawScope() { renderScopeOnCanvas("#scope-canvas", "#scope-wrap", "#scope-hud", state.laneMode, state.hoverIdx); }
+  function drawFullScope() { renderScopeOnCanvas("#full-scope-canvas", "#full-scope-wrap", "#full-scope-hud", "split", state.fullHoverIdx); }
 
   /* =========================================================================
-     3. CUSTOM MACHINED VERNIER FADERS (LIVE VALUE PULSES INSIDE CEILING!)
+     5. DECK RENDERING, VIEWS & COMMAND PALETTE
      ========================================================================= */
-  function renderFaders() {
-    const { pMin, pMax, vMin, vMax, cMin, cMax } = state.bounds;
-    const pFrac = Math.max(0, Math.min(1, (state.draft.power - pMin) / Math.max(1, pMax - pMin)));
-    const vFrac = Math.max(0, Math.min(1, (state.draft.volt - vMin) / Math.max(1, vMax - vMin)));
-    const cFrac = Math.max(0, Math.min(1, (state.draft.clock - cMin) / Math.max(1, cMax - cMin)));
-
-    $("#val-fader-power").textContent = `${Math.round(state.draft.power)} W`;
-    $("#fill-power").style.width = `${(pFrac * 100).toFixed(1)}%`;
-    $("#thumb-power").style.left = `${(pFrac * 100).toFixed(1)}%`;
-
-    // Live draw bar inside Power Cap fader!
-    const t = state.telemetry[state.selectedGpu];
-    const liveW = t?.awake ? (t.power_w ?? 0) : 0;
-    const liveFrac = Math.max(0, Math.min(1, (liveW - pMin) / Math.max(1, pMax - pMin)));
-    const liveBar = $("#live-bar-power");
-    liveBar.style.width = `${(liveFrac * 100).toFixed(1)}%`;
-    liveBar.classList.toggle("zero", liveFrac <= 0.005);
-    $("#fader-power-bounds").textContent = `${Math.round(pMin)}–${Math.round(pMax)} W · Live ${Math.round(liveW)} W`;
-
-    $("#val-fader-volt").textContent = `${Math.round(state.draft.volt)} mV`;
-    $("#fill-volt").style.width = `${(vFrac * 100).toFixed(1)}%`;
-    $("#thumb-volt").style.left = `${(vFrac * 100).toFixed(1)}%`;
-    $("#fader-volt-bounds").textContent = `${vMin} .. ${vMax} mV`;
-
-    const c = Math.round(state.draft.clock);
-    $("#val-fader-clock").textContent = `${c >= 0 ? "+" : ""}${c} MHz`;
-    $("#fill-clock").style.width = `${(cFrac * 100).toFixed(1)}%`;
-    $("#thumb-clock").style.left = `${(cFrac * 100).toFixed(1)}%`;
-    $("#fader-clock-bounds").textContent = `${cMin} .. +${cMax} MHz`;
-  }
-
-  function wireVernier(trackId, key, step) {
-    const el = $(trackId);
-    const setFromClientX = (clientX) => {
-      const r = el.getBoundingClientRect();
-      const frac = Math.max(0, Math.min(1, (clientX - r.left) / Math.max(1, r.width)));
-      const [lo, hi] = key === "power" ? [state.bounds.pMin, state.bounds.pMax]
-        : key === "volt" ? [state.bounds.vMin, state.bounds.vMax]
-        : [state.bounds.cMin, state.bounds.cMax];
-      const raw = lo + frac * (hi - lo);
-      state.draft[key] = Math.max(lo, Math.min(hi, Math.round(raw / step) * step));
-      renderFaders();
-    };
-    let active = false;
-    el.addEventListener("pointerdown", (e) => { active = true; el.setPointerCapture(e.pointerId); setFromClientX(e.clientX); });
-    el.addEventListener("pointermove", (e) => { if (active) setFromClientX(e.clientX); });
-    el.addEventListener("pointerup", () => { active = false; });
-    el.addEventListener("wheel", (e) => {
-      e.preventDefault();
-      const dir = e.deltaY < 0 ? 1 : -1;
-      nudgeFader(key, dir * step);
-    }, { passive: false });
-  }
-
-  function nudgeFader(key, delta) {
-    const [lo, hi] = key === "power" ? [state.bounds.pMin, state.bounds.pMax]
-      : key === "volt" ? [state.bounds.vMin, state.bounds.vMax]
-      : [state.bounds.cMin, state.bounds.cMax];
-    state.draft[key] = Math.max(lo, Math.min(hi, state.draft[key] + delta));
-    renderFaders();
-  }
-
-  /* =========================================================================
-     4. INLINE INTERACTIVE SVG FAN SPLINE EDITOR
-     ========================================================================= */
-  const FPAD = { l: 30, r: 12, t: 10, b: 22 };
-  const FW = 360, FH = 156;
-  const FPW = FW - FPAD.l - FPAD.r;
-  const FPH = FH - FPAD.t - FPAD.b;
-  const t2x = (t) => FPAD.l + ((t - 20) / 80) * FPW;
-  const p2y = (p) => FPAD.t + (1 - p / 100) * FPH;
-  const x2t = (x) => Math.round(Math.max(20, Math.min(100, 20 + ((x - FPAD.l) / FPW) * 80)));
-  const y2p = (y) => Math.round(Math.max(0, Math.min(100, (1 - (y - FPAD.t) / FPH) * 100)));
-
-  function renderFanSpline() {
-    $("#fan-mode-lbl").textContent = state.fanMode.toUpperCase();
-    $$("#fan-mode-pills .seg-pill").forEach((b) => b.classList.toggle("active", b.dataset.fm === state.fanMode));
-    const svg = $("#fan-svg");
-    const pts = state.fanPoints;
-    const t = state.telemetry[state.selectedGpu];
-    const lt = t?.awake ? (t.temp_c?.junction ?? t.temp_c?.edge ?? null) : null;
-    const lp = t?.awake ? (t.fan_pwm_pct ?? null) : null;
-
-    let grid = "";
-    for (let tp = 20; tp <= 100; tp += 20) {
-      const x = t2x(tp);
-      grid += `<line x1="${x}" y1="${FPAD.t}" x2="${x}" y2="${FPAD.t + FPH}" stroke="rgba(255,255,255,0.055)" stroke-dasharray="2 3"/>`;
-      grid += `<text x="${x}" y="${FH - 6}" text-anchor="middle" fill="#586171" font-family="JetBrains Mono,monospace" font-size="9">${tp}°</text>`;
-    }
-    for (let pw = 0; pw <= 100; pw += 50) {
-      const y = p2y(pw);
-      grid += `<line x1="${FPAD.l}" y1="${y}" x2="${FPAD.l + FPW}" y2="${y}" stroke="rgba(255,255,255,0.055)" stroke-dasharray="2 3"/>`;
-      grid += `<text x="${FPAD.l - 5}" y="${y + 3}" text-anchor="end" fill="#586171" font-family="JetBrains Mono,monospace" font-size="9">${pw}%</text>`;
-    }
-
-    const emX = t2x(90);
-    const emZone = `<rect x="${emX}" y="${FPAD.t}" width="${FPAD.l + FPW - emX}" height="${FPH}" fill="rgba(251,113,133,0.1)"/>
-      <text x="${emX + 4}" y="${FPAD.t + FPH - 5}" fill="#fb7185" font-family="JetBrains Mono,monospace" font-size="8" font-weight="700">≥90°</text>`;
-
-    const poly = pts.map(([a, b]) => `${t2x(a)},${p2y(b)}`).join(" ");
-    const area = `${t2x(pts[0][0])},${p2y(0)} ${poly} ${t2x(pts[pts.length - 1][0])},${p2y(0)}`;
-
-    let live = "";
-    if (lt !== null && lp !== null) {
-      const lx = t2x(Math.max(20, Math.min(100, lt)));
-      const ly = p2y(Math.max(0, Math.min(100, lp)));
-      live = `<line x1="${lx}" y1="${FPAD.t}" x2="${lx}" y2="${FPAD.t + FPH}" stroke="rgba(52,211,153,0.45)" stroke-dasharray="3 2"/>
-        <line x1="${FPAD.l}" y1="${ly}" x2="${FPAD.l + FPW}" y2="${ly}" stroke="rgba(52,211,153,0.45)" stroke-dasharray="3 2"/>
-        <circle cx="${lx}" cy="${ly}" r="4.5" fill="rgba(52,211,153,0.28)" stroke="#34d399" stroke-width="1.6"/>`;
-    }
-
-    const knots = pts.map(([a, b], i) => `<g class="fknot" data-k="${i}" style="cursor:grab">
-      <circle cx="${t2x(a)}" cy="${p2y(b)}" r="9" fill="rgba(255,85,0,0.14)"/>
-      <circle cx="${t2x(a)}" cy="${p2y(b)}" r="4.8" fill="#ff5500" stroke="#fff3e6" stroke-width="1.6"/>
-    </g>`).join("");
-
-    svg.innerHTML = `<defs><linearGradient id="fg" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#ff5500" stop-opacity="0.34"/><stop offset="100%" stop-color="#ff5500" stop-opacity="0.02"/></linearGradient></defs>
-      ${emZone}${grid}<polygon points="${area}" fill="url(#fg)"/>
-      <polyline points="${poly}" fill="none" stroke="#ff5500" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>
-      ${live}${knots}`;
-  }
-
-  /* =========================================================================
-     5. DECK RENDERERS + DRAWERS + SPOTLIGHT ⌘K COMMAND PALETTE
-     ========================================================================= */
-  function renderGpuBay() {
-    const bay = $("#gpu-bay");
-    bay.innerHTML = "";
+  function renderGpuCapsule() {
+    const cap = $("#gpu-capsule");
+    cap.innerHTML = "";
+    let totalW = 0;
     for (const g of state.gpus) {
       const t = state.telemetry[g.id];
       const awake = t ? t.awake !== false : true;
       const junc = awake && t ? fmt(t.temp_c?.junction ?? t.temp_c?.edge, 0) : "--";
-      const pwr = awake && t ? fmt(t.power_w, 0) : "--";
-      const short = g.name.replace(/^AMD Radeon\s*/i, "").replace(/\s*\([^)]*\)/g, "").slice(0, 20);
+      const pwr = awake && t && t.power_w != null ? Number(t.power_w) : null;
+      if (pwr !== null) totalW += pwr;
+      const short = g.name.replace(/^AMD Radeon\s*/i, "").replace(/\s*Graphics$/i, "").slice(0, 16);
       const b = document.createElement("button");
-      b.className = `gpu-card-tab ${g.id === state.selectedGpu ? "active" : ""}`;
+      b.className = `gpu-seg ${g.id === state.selectedGpu ? "active" : ""}`;
       b.innerHTML = `
-        <div class="gt-left">
-          <span class="gt-dot ${awake ? "" : "asleep"}"></span>
-          <div>
-            <div class="gt-name">${short}</div>
-            <div class="gt-tag">${g.card || g.id.slice(-7)} · ${g.is_igpu ? "iGPU" : "dGPU"}</div>
-          </div>
-        </div>
-        <div class="gt-metrics">
-          <span class="${Number(junc) >= 75 ? "hot" : ""}">${junc}°C</span>
-          <span>${pwr}W</span>
-        </div>
+        <span class="gs-led ${awake ? "" : "asleep"}"></span>
+        <span class="gs-name">${short}</span>
+        <span class="gs-role">${g.is_igpu ? "iGPU" : "dGPU"}</span>
+        <span class="gs-live">
+          <span class="${Number(junc) >= 75 ? "hot" : ""}">${junc}°</span>
+          <span>${pwr !== null ? `${Math.round(pwr)}W` : "--"}</span>
+        </span>
       `;
       b.addEventListener("click", () => selectGpu(g.id));
-      bay.appendChild(b);
+      cap.appendChild(b);
+    }
+    if (state.gpus.length > 1) {
+      const tot = document.createElement("div");
+      tot.className = "sys-total-pill";
+      tot.innerHTML = `SYS <strong>${Math.round(totalW)}W</strong>`;
+      cap.appendChild(tot);
     }
   }
 
-  function renderDeckReadouts() {
+  function renderReadouts() {
     const gid = state.selectedGpu;
     const g = state.gpus.find((x) => x.id === gid);
     const t = state.telemetry[gid];
@@ -659,101 +1001,155 @@
     if (!g) return;
 
     const awake = t ? t.awake !== false : false;
-    $("#active-gpu-name").textContent = g.name;
+    $("#active-gpu-name").textContent = g.name.replace(/^AMD Radeon\s*/i, "");
     $("#active-gpu-id").textContent = `${g.card || "drm"} · ${g.id}`;
-    $("#gpu-awake-dot").className = `tag-dot ${awake ? "" : "asleep"}`;
+    $("#gpu-awake-dot").className = `state-led ${awake ? "" : "asleep"}`;
 
     const junc = awake ? (t?.temp_c?.junction ?? t?.temp_c?.edge ?? null) : null;
-    if (!awake || junc === null || junc < 54) document.body.dataset.thermal = "cool";
-    else if (junc < 80) document.body.dataset.thermal = "warm";
+    if (!awake || junc === null || junc < 52) document.body.dataset.thermal = "cool";
+    else if (junc < 78) document.body.dataset.thermal = "warm";
     else document.body.dataset.thermal = "hot";
 
     const safeMax = lim?.temp_c?.max_safe ?? 90;
-    $("#hero-headroom").textContent = junc !== null ? `${fmt(Math.max(0, safeMax - junc), 0)}°C HEADROOM` : "D3COLD ASLEEP";
-    const cap = s?.power_cap_w ?? lim?.power_cap_w?.default ?? null;
-    $("#hero-cap-ref").textContent = cap !== null ? `${fmt(cap, 0)} W CAP` : "FIXED PPT";
+    $("#hero-headroom").textContent = junc !== null ? `${fmt(Math.max(0, safeMax - junc), 0)}°C MARGIN` : "D3COLD";
+    $("#hero-temp-bar").style.width = `${junc !== null ? Math.min(100, (junc / 100) * 100).toFixed(1) : 0}%`;
 
-    $("#sub-edge").textContent = awake && t?.temp_c?.edge != null ? `${fmt(t.temp_c.edge, 1)}°C` : "--°C";
-    $("#sub-mem").textContent = awake && t?.temp_c?.memory != null ? `${fmt(t.temp_c.memory, 1)}°C` : "--°C";
+    const cap = s?.power_cap_w ?? lim?.power_cap_w?.default ?? 300;
+    const liveW = awake && t?.power_w != null ? Number(t.power_w) : 0;
+    $("#hero-cap-ref").textContent = cap ? `/ ${fmt(cap, 0)} W CAP` : "FIXED PPT";
+    $("#hero-power-bar").style.width = `${Math.min(100, (liveW / Math.max(1, cap)) * 100).toFixed(1)}%`;
+
+    const sclk = awake ? (t?.clock_mhz?.gfx ?? null) : null;
+    $("#eff-badge").textContent = sclk && liveW >= 15 ? `${(sclk / liveW).toFixed(1)} MHz/W` : (awake ? "IDLE STANDBY" : "D3COLD");
+
+    $("#sub-edge").textContent = awake && t?.temp_c?.edge != null ? `${fmt(t.temp_c.edge, 0)}°` : "--°";
+    $("#sub-mem").textContent = awake && t?.temp_c?.memory != null ? `${fmt(t.temp_c.memory, 0)}°` : "--°";
     $("#sub-volt").textContent = awake && t?.voltage_mv != null ? `${fmt(t.voltage_mv, 0)} mV` : "-- mV";
-    $("#sub-sclk").textContent = awake && t?.clock_mhz?.gfx != null ? `${fmt(t.clock_mhz.gfx, 0)} MHz` : "-- MHz";
-    $("#sub-mclk").textContent = awake && t?.clock_mhz?.mem != null ? `${fmt(t.clock_mhz.mem, 0)} MHz` : "-- MHz";
-    $("#sub-rpm").textContent = awake && t?.fan_rpm != null ? `${fmt(t.fan_rpm, 0)} RPM` : "-- RPM";
+    $("#sub-busy").textContent = awake && t?.busy_pct != null ? `${fmt(t.busy_pct, 0)}%` : "--%";
+    $("#sub-pwm").textContent = awake && t?.fan_pwm_pct != null ? `${fmt(t.fan_pwm_pct, 0)}%` : "--%";
 
+    $("#rail-sclk").textContent = sclk != null ? `${fmt(sclk, 0)} MHz` : "-- MHz";
+    $("#rail-mclk").textContent = awake && t?.clock_mhz?.mem != null ? `${fmt(t.clock_mhz.mem, 0)} MHz` : "-- MHz";
     const vUsed = awake ? (t?.vram_used_mb ?? null) : null;
     const vTot = g.vram_mb ?? null;
     const vPct = vUsed !== null && vTot ? Math.min(100, (vUsed / vTot) * 100) : 0;
-    $("#vram-text").textContent = vUsed !== null && vTot ? `${(vUsed / 1024).toFixed(1)} / ${(vTot / 1024).toFixed(1)} GiB (${vPct.toFixed(0)}%)` : "-- / -- GiB";
-    $("#vram-fill").style.width = `${vPct.toFixed(1)}%`;
+    $("#rail-vram").textContent = vUsed !== null && vTot ? `${(vUsed / 1024).toFixed(1)} / ${(vTot / 1024).toFixed(1)} GiB (${vPct.toFixed(0)}%)` : "-- / -- GiB";
+    $("#rail-vram-bar").style.width = `${vPct.toFixed(1)}%`;
+    $("#rail-fan").textContent = awake && t?.fan_rpm != null ? `${fmt(t.fan_rpm, 0)} RPM` : "-- RPM";
 
-    const busy = awake ? (t?.busy_pct ?? 0) : 0;
-    $("#busy-text").textContent = awake && t?.busy_pct != null ? `${fmt(busy, 0)}%` : "--%";
-    $("#busy-fill").style.width = `${Math.min(100, busy).toFixed(1)}%`;
-
-    const pwm = awake ? (t?.fan_pwm_pct ?? 0) : 0;
-    $("#pwm-text").textContent = awake && t?.fan_pwm_pct != null ? `${fmt(pwm, 0)}%` : "--%";
-    $("#pwm-fill").style.width = `${Math.min(100, pwm).toFixed(1)}%`;
-    $("#fan-owner-tag").textContent = (t?.fan_control || s?.fan?.mode || "AUTO").toUpperCase();
-
-    // Capabilities & safety micro-pills
-    const sup = g.supports || {};
-    const caps = [
-      ["PPT CAP", sup.power_cap],
-      ["UNDERVOLT", sup.voltage_offset],
-      ["SCLK OD", sup.clock_offset],
-      ["FAN CURVE", sup.fan_control],
-      ["PM AUTO", sup.runtime_pm],
-    ];
-    let capHtml = caps.map(([lbl, on]) => `<span class="cap-tag ${on ? "on" : ""}">${lbl}</span>`).join("");
     const isMock = state.mode === "mock" || state.mode === "daemon_mock";
-    if (isMock) capHtml += `<span class="cap-tag on">MOCK SANDBOX · RW</span>`;
-    else if (state.siblings.lactd) capHtml += `<span class="cap-tag warn">lactd ACTIVE · RO</span>`;
-    $("#cap-strip").innerHTML = capHtml;
-
-    // Write mode chip + read-only guard tone
-    const wc = $("#write-mode-chip");
+    const sup = g.supports || {};
     const canWrite = state.writable && sup.power_cap !== false;
+    const gb = $("#cap-guard-badge");
+    if (isMock) { gb.textContent = "MOCK SANDBOX"; gb.className = "guard-badge rw"; }
+    else if (state.siblings.lactd) { gb.textContent = "lactd · RO"; gb.className = "guard-badge ro"; }
+    else { gb.textContent = canWrite ? "WRITABLE" : "READ-ONLY"; gb.className = `guard-badge ${canWrite ? "rw" : "ro"}`; }
+
+    const wc = $("#write-mode-chip");
     wc.textContent = canWrite ? (s?.stock ? "VERIFIED · STOCK" : "VERIFIED · TUNED") : (!state.writable ? "READ-ONLY GUARD" : "iGPU LOCKED");
-    wc.className = `verify-chip ${canWrite ? "ok" : "ro"}`;
-    $(".tune-panel").classList.toggle("ro-guard", !canWrite);
+    wc.className = `status-pill ${canWrite ? "ok" : "ro"}`;
+    $("#tune-console").classList.toggle("ro-guard", !canWrite);
 
-    // Top bar mode + sim load visibility
-    const mp = $("#mode-pill");
-    if (state.mode === "mock" || state.mode === "daemon_mock") {
-      mp.textContent = "MOCK SANDBOX";
-      $("#btn-sim-load").classList.remove("hidden");
-    } else if (state.mode === "daemon_live") {
-      mp.textContent = "DAEMON · LIVE RO";
-      $("#btn-sim-load").classList.add("hidden");
-    } else {
-      mp.textContent = "LIVE SYSFS · RO";
-      $("#btn-sim-load").classList.add("hidden");
-    }
+    const ml = $("#mode-label");
+    if (isMock) { ml.textContent = "MOCK SANDBOX"; $("#btn-sim-load").classList.remove("hidden"); }
+    else if (state.mode === "daemon_live") { ml.textContent = "DAEMON LIVE"; $("#btn-sim-load").classList.add("hidden"); }
+    else { ml.textContent = "LIVE SYSFS"; $("#btn-sim-load").classList.add("hidden"); }
 
-    renderProfilePills();
-    renderFaders();
+    renderProfiles();
+    renderDials();
     renderFanSpline();
     drawScope();
+    if (state.view === "telemetry") drawFullScope();
+    if (state.view === "hardware") renderHardwareMatrix();
+    if (state.view === "console") renderConsole();
   }
 
-  function renderProfilePills() {
+  function renderProfiles() {
     const host = $("#profile-pills");
     const curProf = state.gpuStates[state.selectedGpu]?.profile;
     host.innerHTML = "";
     for (const p of state.profiles) {
       const b = document.createElement("button");
-      b.className = `prof-pill ${curProf === p.name ? "active" : ""}`;
-      b.textContent = p.name;
-      b.title = `${p.description || ""} (${p.power_cap_w ?? "--"}W, ${p.voltage_offset_mv ?? 0}mV)`;
+      b.className = `prof-btn ${curProf === p.name ? "active" : ""}`;
+      b.textContent = p.name.replace(/\s+(Inference|Stock|Throughput)$/i, "");
+      b.title = `${p.name} (${p.power_cap_w ?? "--"}W, ${p.voltage_offset_mv ?? 0}mV)`;
       b.addEventListener("click", async () => {
         try {
           await rpc("apply_profile", { gpu: state.selectedGpu, name: p.name });
-          toast(`✓ Applied "${p.name}"`);
+          toast(`✓ Applied ${p.name}`);
           await refreshBootstrap(false);
         } catch (e) { toast(e.message, "err"); }
       });
       host.appendChild(b);
     }
+  }
+
+  function renderHardwareMatrix() {
+    const cards = state.gpus.map((g) => {
+      const lim = state.limits[g.id];
+      const st = state.gpuStates[g.id];
+      const sup = g.supports || {};
+      const caps = Object.entries(sup).filter(([, v]) => v).map(([k]) => `<span class="hw-cap">${k}</span>`).join("") || `<span class="hw-cap ro">read-only</span>`;
+      return `<div class="hw-card">
+        <div class="hw-top">
+          <div><div class="hw-name">${g.name}</div><div class="hw-sub">${g.id} · ${g.card || "drm"} · ${g.is_igpu ? "Integrated APU" : "Discrete GPU"}</div></div>
+          <span class="status-pill ${st?.runtime_pm?.status === "active" ? "ok" : ""}">${(st?.runtime_pm?.status || "--").toUpperCase()}</span>
+        </div>
+        <div class="hw-rows">
+          <div class="hw-row"><span>Vendor / Device ID</span><strong>${g.vendor_id} / ${g.device_id}</strong></div>
+          <div class="hw-row"><span>VRAM Allocation Capacity</span><strong>${g.vram_mb != null ? `${(g.vram_mb / 1024).toFixed(1)} GiB (${g.vram_mb} MiB)` : "--"}</strong></div>
+          <div class="hw-row"><span>PPT Power Cap Range</span><strong>${lim?.power_cap_w?.min != null ? `${lim.power_cap_w.min} – ${lim.power_cap_w.max} W` : "Not exposed"}</strong></div>
+          <div class="hw-row"><span>VDDGFX Offset Bounds</span><strong>${lim?.voltage_offset_mv?.min != null ? `${lim.voltage_offset_mv.min} .. ${lim.voltage_offset_mv.max} mV` : "Not exposed"}</strong></div>
+          <div class="hw-row"><span>SCLK Offset Bounds</span><strong>${lim?.clock_offset_mhz?.min != null ? `${lim.clock_offset_mhz.min} .. +${lim.clock_offset_mhz.max} MHz` : "Not exposed"}</strong></div>
+          <div class="hw-row"><span>Active Capabilities</span><div class="hw-caps">${caps}</div></div>
+        </div>
+      </div>`;
+    }).join("");
+
+    const totVram = state.gpus.reduce((a, g) => a + (g.vram_mb || 0), 0);
+    const totW = state.gpus.reduce((a, g) => a + (state.telemetry[g.id]?.awake ? (state.telemetry[g.id]?.power_w || 0) : 0), 0);
+    const summary = `<div class="hw-card" style="grid-column: 1 / -1;">
+      <div class="hw-top">
+        <div><div class="hw-name">System Safety &amp; Runtime Guard Summary</div><div class="hw-sub">Single-binary Blood v0.0.23 telemetry engine · Zero /dev/dri opens</div></div>
+        <span class="status-pill ${state.writable ? "ok" : "ro"}">${state.writable ? "WRITABLE SANDBOX" : "READ-ONLY GUARD"}</span>
+      </div>
+      <div class="diag-kpis" style="grid-template-columns: repeat(4, 1fr);">
+        <div class="dkpi"><span>Combined VRAM</span><strong>${(totVram / 1024).toFixed(1)} GiB</strong></div>
+        <div class="dkpi"><span>Combined Live Draw</span><strong>${totW.toFixed(1)} W</strong></div>
+        <div class="dkpi"><span>lactd Sibling Guard</span><strong>${state.siblings.lactd ? "ACTIVE · PROTECTED" : "Inactive"}</strong></div>
+        <div class="dkpi"><span>Backend Mode</span><strong>${state.mode.toUpperCase()}</strong></div>
+      </div>
+    </div>`;
+    $("#hw-grid").innerHTML = cards + summary;
+  }
+
+  function renderConsole() {
+    const d = state.daemonStatus || {};
+    $("#diag-grid").innerHTML = [
+      ["Mode", state.mode.toUpperCase()],
+      ["Uptime", d.uptime_s != null ? `${fmt(d.uptime_s, 1)}s` : "--"],
+      ["Streams", String(d.connections ?? 0)],
+      ["Driver", d.driver || "--"],
+      ["lactd Guard", state.siblings.lactd ? "ACTIVE" : "Inactive"],
+      ["Watchdog", d.watchdog?.armed ? "ARMED" : "Standby"],
+    ].map(([k, v]) => `<div class="dkpi"><span>${k}</span><strong>${v}</strong></div>`).join("");
+    renderLog();
+  }
+
+  function renderLog() {
+    const el = $("#log-list");
+    if (!el) return;
+    el.innerHTML = state.events.map((e) => `<div class="log-row"><span class="t">${e.ts}</span><span class="${e.kind}">${e.tag}</span><span>${e.text}</span></div>`).join("");
+  }
+
+  function switchView(v) {
+    state.view = v;
+    $$("#view-tabs .vtab").forEach((b) => b.classList.toggle("active", b.dataset.view === v));
+    $$(".view-stage").forEach((s) => s.classList.toggle("active", s.id === `view-${v}`));
+    if (v === "cockpit") setTimeout(drawScope, 30);
+    if (v === "telemetry") setTimeout(drawFullScope, 30);
+    if (v === "hardware") renderHardwareMatrix();
+    if (v === "console") renderConsole();
   }
 
   function syncDraftFromState() {
@@ -778,93 +1174,32 @@
   function selectGpu(gid) {
     state.selectedGpu = gid;
     syncDraftFromState();
-    renderGpuBay();
-    renderDeckReadouts();
-  }
-
-  function renderDrawerContent() {
-    const hw = $("#dview-hw");
-    hw.innerHTML = state.gpus.map((g) => {
-      const lim = state.limits[g.id];
-      const st = state.gpuStates[g.id];
-      const sup = g.supports || {};
-      return `<div class="hw-card">
-        <div class="hw-card-top">
-          <div><div class="hw-name">${g.name}</div><div class="hw-sub">${g.id} · ${g.card || "drm"} · ${g.is_igpu ? "iGPU" : "dGPU"}</div></div>
-          <span class="verify-chip ${st?.runtime_pm?.status === "active" ? "ok" : ""}">${(st?.runtime_pm?.status || "--").toUpperCase()}</span>
-        </div>
-        <div class="hw-rows">
-          <div class="hw-row"><span>Vendor / Device</span><strong>${g.vendor_id} / ${g.device_id}</strong></div>
-          <div class="hw-row"><span>VRAM Total</span><strong>${g.vram_mb != null ? `${(g.vram_mb / 1024).toFixed(1)} GiB (${g.vram_mb} MiB)` : "--"}</strong></div>
-          <div class="hw-row"><span>Power Cap Range</span><strong>${lim?.power_cap_w?.min != null ? `${lim.power_cap_w.min}–${lim.power_cap_w.max} W` : "Not exposed"}</strong></div>
-          <div class="hw-row"><span>Voltage Offset</span><strong>${lim?.voltage_offset_mv?.min != null ? `${lim.voltage_offset_mv.min}..${lim.voltage_offset_mv.max} mV` : "Not exposed"}</strong></div>
-          <div class="hw-row"><span>Clock Offset</span><strong>${lim?.clock_offset_mhz?.min != null ? `${lim.clock_offset_mhz.min}..+${lim.clock_offset_mhz.max} MHz` : "Not exposed"}</strong></div>
-          <div class="hw-row"><span>Capabilities</span><div class="hw-caps">${Object.entries(sup).filter(([,v]) => v).map(([k]) => `<span class="hw-cap-pill">${k}</span>`).join("") || `<span class="hw-cap-pill ro">read-only</span>`}</div></div>
-        </div>
-      </div>`;
-    }).join("");
-
-    const d = state.daemonStatus || {};
-    $("#diag-grid").innerHTML = [
-      ["Mode", state.mode.toUpperCase()],
-      ["Uptime", d.uptime_s != null ? `${fmt(d.uptime_s, 1)}s` : "--"],
-      ["Streams", String(d.connections ?? 0)],
-      ["Driver", d.driver || "--"],
-      ["lactd", state.siblings.lactd ? "ACTIVE" : "Off"],
-      ["Watchdog", d.watchdog?.armed ? "ARMED" : "Standby"],
-    ].map(([k, v]) => `<div class="dkpi"><span>${k}</span><strong>${v}</strong></div>`).join("");
-    renderLog();
-  }
-
-  function renderLog() {
-    const el = $("#log-list");
-    if (!el) return;
-    el.innerHTML = state.events.map((e) => `<div class="log-line"><span class="t">${e.ts}</span><span class="${e.kind}">${e.tag}</span><span>${e.text}</span></div>`).join("");
-  }
-
-  function openDrawer(tab = "hw") {
-    $("#drawer-backdrop").classList.remove("hidden");
-    $("#inspector-drawer").classList.remove("hidden");
-    $$(".dtab").forEach((b) => b.classList.toggle("active", b.dataset.dtab === tab));
-    $$(".dview").forEach((v) => v.classList.toggle("active", v.id === `dview-${tab}`));
-    renderDrawerContent();
-  }
-  function closeDrawer() {
-    $("#drawer-backdrop").classList.add("hidden");
-    $("#inspector-drawer").classList.add("hidden");
+    renderGpuCapsule();
+    renderReadouts();
   }
 
   /* Command Palette */
   function buildCommands() {
     const cmds = [];
-    for (const g of state.gpus) {
-      cmds.push({ label: `Switch GPU → ${g.name}`, hint: g.card || g.id, run: () => selectGpu(g.id) });
-    }
+    for (const g of state.gpus) cmds.push({ label: `Switch GPU → ${g.name}`, hint: g.card || g.id, run: () => selectGpu(g.id) });
     for (const p of state.profiles) {
       cmds.push({ label: `Apply Profile → ${p.name}`, hint: `${p.power_cap_w ?? "--"}W`, run: async () => {
         try { await rpc("apply_profile", { gpu: state.selectedGpu, name: p.name }); toast(`✓ Applied ${p.name}`); await refreshBootstrap(false); }
         catch (e) { toast(e.message, "err"); }
       }});
     }
-    for (const w of [210, 250, 300, 330]) {
+    cmds.push({ label: "Switch Theme → Obsidian / Titanium", hint: "T", run: () => applyTheme(state.theme === "obsidian" ? "titanium" : "obsidian") });
+    for (const w of [210, 265, 300, 330]) {
       cmds.push({ label: `Set Power Cap → ${w} W`, hint: "PPT", run: async () => {
-        state.draft.power = w; renderFaders();
+        state.draft.power = w; renderDials();
         try { await rpc("set_power_cap", { gpu: state.selectedGpu, watts: w }); toast(`✓ Power cap ${w} W`); await refreshBootstrap(false); }
         catch (e) { toast(e.message, "err"); }
       }});
     }
-    if (state.writable) {
-      cmds.push({ label: "Toggle 85% Simulated Inference Load", hint: "L", run: () => $("#btn-sim-load").click() });
-    }
-    cmds.push({ label: "Toggle Split / Overlay Oscilloscope", hint: "Scope", run: () => {
-      state.laneMode = state.laneMode === "split" ? "overlay" : "split";
-      $$("#lane-mode-segs .seg-pill").forEach((b) => b.classList.toggle("active", b.dataset.lmode === state.laneMode));
-      drawScope();
-    }});
-    cmds.push({ label: "Toggle Zen Fullscreen Oscilloscope", hint: "F", run: () => $("#btn-zen").click() });
-    cmds.push({ label: "Open Hardware Capabilities Drawer", hint: "H", run: () => openDrawer("hw") });
-    cmds.push({ label: "Open Daemon & JSON-RPC Console", hint: "D", run: () => openDrawer("rpc") });
-    cmds.push({ label: "Reset GPU Tuning to Stock Defaults", hint: "Reset", run: () => $("#btn-reset").click() });
+    if (state.writable) cmds.push({ label: "Toggle 85% Simulated Inference Load", hint: "L", run: () => $("#btn-sim-load").click() });
+    cmds.push({ label: "Open 4-Lane Telemetry Studio", hint: "F", run: () => switchView("telemetry") });
+    cmds.push({ label: "Open Hardware Matrix", hint: "H", run: () => switchView("hardware") });
+    cmds.push({ label: "Open Daemon & JSON-RPC Console", hint: "D", run: () => switchView("console") });
     return cmds;
   }
 
@@ -873,7 +1208,7 @@
     const list = $("#cmdk-list");
     const items = buildCommands().filter((c) => !q || c.label.toLowerCase().includes(q) || c.hint.toLowerCase().includes(q));
     list.innerHTML = "";
-    items.slice(0, 10).forEach((c, idx) => {
+    items.slice(0, 9).forEach((c, idx) => {
       const b = document.createElement("button");
       b.className = `cmdk-item ${idx === 0 ? "sel" : ""}`;
       b.innerHTML = `<span>${c.label}</span><small>${c.hint}</small>`;
@@ -901,23 +1236,21 @@
     if (state.writable && selTel && typeof selTel.busy_pct === "number") {
       state.simLoadOn = selTel.busy_pct >= 50;
       $("#btn-sim-load").classList.toggle("active", state.simLoadOn);
-      $("#sim-load-label").textContent = state.simLoadOn ? "Sim Load: 85%" : "Sim Load";
+      $("#sim-load-label").textContent = state.simLoadOn ? "Load 85%" : "Sim 85%";
     }
     if (seed) {
-      for (const [gid, t] of Object.entries(state.telemetry)) {
-        if (t) pushHist(gid, t);
-      }
+      for (const [gid, t] of Object.entries(state.telemetry)) if (t) pushHist(gid, t);
     }
     syncDraftFromState();
-    renderGpuBay();
-    renderDeckReadouts();
+    renderGpuCapsule();
+    renderReadouts();
   }
 
   function connectSse() {
     const es = new EventSource("/api/stream");
     es.addEventListener("snapshot", (ev) => {
-      $("#stream-dot").className = state.frozen ? "live-dot paused" : "live-dot";
-      $("#stream-label").textContent = state.frozen ? "PAUSED" : "SSE 2.0 Hz";
+      $("#stream-dot").className = state.frozen ? "pulse-dot paused" : "pulse-dot";
+      $("#stream-label").textContent = state.frozen ? "PAUSED" : "2.0 Hz";
       if (state.frozen) return;
       try {
         const snap = JSON.parse(ev.data);
@@ -925,54 +1258,63 @@
         if (snap.states) state.gpuStates = { ...state.gpuStates, ...snap.states };
         if (snap.telemetry) {
           state.telemetry = { ...state.telemetry, ...snap.telemetry };
-          for (const [gid, t] of Object.entries(snap.telemetry)) {
-            if (t) pushHist(gid, t);
-          }
+          for (const [gid, t] of Object.entries(snap.telemetry)) if (t) pushHist(gid, t);
         }
-        renderGpuBay();
-        renderDeckReadouts();
+        renderGpuCapsule();
+        renderReadouts();
       } catch (e) { pushLog("PARSE", String(e), "err"); }
     });
     es.onerror = () => {
-      $("#stream-dot").className = "live-dot err";
-      $("#stream-label").textContent = "RECONNECT";
+      $("#stream-dot").className = "pulse-dot err";
+      $("#stream-label").textContent = "RETRY";
     };
   }
 
   function wire() {
-    wireVernier("#track-power", "power", 1);
-    wireVernier("#track-volt", "volt", 5);
-    wireVernier("#track-clock", "clock", 25);
+    wireRotary("#dial-wrap-power", "power", 1);
+    wireRotary("#dial-wrap-volt", "volt", 5);
+    wireClockRuler();
 
-    $$(".nudger").forEach((b) => b.addEventListener("click", () => nudgeFader(b.dataset.nudge, Number(b.dataset.delta))));
+    $$(".step-btn").forEach((b) => b.addEventListener("click", () => nudgeControl(b.dataset.nudge, Number(b.dataset.delta))));
+    $$("#view-tabs .vtab").forEach((b) => b.addEventListener("click", () => switchView(b.dataset.view)));
+    $("#btn-back-cockpit").addEventListener("click", () => switchView("cockpit"));
+    $("#btn-hw-refresh").addEventListener("click", () => refreshBootstrap(false));
+    $("#btn-theme").addEventListener("click", () => applyTheme(state.theme === "obsidian" ? "titanium" : "obsidian"));
 
+    // Interactive hover on isometric GPU hardware zones
+    const isoCanvas = $("#iso-canvas");
+    isoCanvas.addEventListener("mousemove", (e) => {
+      const r = isoCanvas.getBoundingClientRect();
+      const mx = e.clientX - r.left, my = e.clientY - r.top;
+      const hit = state.isoZones.find((z) => Math.hypot(mx - z.x, my - z.y) <= z.r);
+      const box = $("#iso-callout");
+      if (hit) {
+        box.innerHTML = `<strong>${hit.title}</strong><small>${hit.detail}</small>`;
+        box.style.left = `${Math.min(r.width - 260, Math.max(12, mx + 14))}px`;
+        box.style.top = `${Math.max(12, my - 46)}px`;
+        box.classList.remove("hidden");
+      } else {
+        box.classList.add("hidden");
+      }
+    });
+    isoCanvas.addEventListener("mouseleave", () => $("#iso-callout").classList.add("hidden"));
+
+    // Apply tuning controls
     $("#apply-power").addEventListener("click", async () => {
-      try {
-        const r = await rpc("set_power_cap", { gpu: state.selectedGpu, watts: state.draft.power });
-        toast(`✓ Power cap verified: ${r.readback_power_w ?? state.draft.power} W`);
-        await refreshBootstrap(false);
-      } catch (e) { toast(e.message, "err"); }
+      try { const r = await rpc("set_power_cap", { gpu: state.selectedGpu, watts: state.draft.power }); toast(`✓ Power cap: ${r.readback_power_w ?? state.draft.power} W`); await refreshBootstrap(false); }
+      catch (e) { toast(e.message, "err"); }
     });
     $("#apply-volt").addEventListener("click", async () => {
-      try {
-        await rpc("set_voltage_offset", { gpu: state.selectedGpu, mv: state.draft.volt });
-        toast(`✓ Undervolt verified: ${state.draft.volt} mV`);
-        await refreshBootstrap(false);
-      } catch (e) { toast(e.message, "err"); }
+      try { await rpc("set_voltage_offset", { gpu: state.selectedGpu, mv: state.draft.volt }); toast(`✓ Undervolt: ${state.draft.volt} mV`); await refreshBootstrap(false); }
+      catch (e) { toast(e.message, "err"); }
     });
     $("#apply-clock").addEventListener("click", async () => {
-      try {
-        await rpc("set_clock_offset", { gpu: state.selectedGpu, mhz: state.draft.clock });
-        toast(`✓ Core offset verified: ${state.draft.clock >= 0 ? "+" : ""}${state.draft.clock} MHz`);
-        await refreshBootstrap(false);
-      } catch (e) { toast(e.message, "err"); }
+      try { await rpc("set_clock_offset", { gpu: state.selectedGpu, mhz: state.draft.clock }); toast(`✓ SCLK offset: ${state.draft.clock >= 0 ? "+" : ""}${state.draft.clock} MHz`); await refreshBootstrap(false); }
+      catch (e) { toast(e.message, "err"); }
     });
     $("#btn-reset").addEventListener("click", async () => {
-      try {
-        await rpc("reset_defaults", { gpu: state.selectedGpu });
-        toast("✓ Reset to factory defaults");
-        await refreshBootstrap(false);
-      } catch (e) { toast(e.message, "err"); }
+      try { await rpc("reset_defaults", { gpu: state.selectedGpu }); toast("✓ Stock defaults restored"); await refreshBootstrap(false); }
+      catch (e) { toast(e.message, "err"); }
     });
 
     // Save profile modal
@@ -993,8 +1335,8 @@
       } catch (err) { toast(err.message, "err"); }
     });
 
-    // Fan spline controls & direct knot drag
-    $$("#fan-mode-pills .seg-pill").forEach((b) => b.addEventListener("click", async () => {
+    // Fan spline controls & direct drag
+    $$("#fan-mode-pills .seg-btn").forEach((b) => b.addEventListener("click", async () => {
       state.fanMode = b.dataset.fm;
       renderFanSpline();
       if (state.writable) {
@@ -1013,12 +1355,8 @@
       renderFanSpline();
     }));
     $("#btn-commit-fan").addEventListener("click", async () => {
-      try {
-        await rpc("set_fan_curve", { gpu: state.selectedGpu, curve: state.fanPoints });
-        state.fanMode = "curve";
-        toast(`✓ Fan spline committed (${state.fanPoints.length} knots)`);
-        await refreshBootstrap(false);
-      } catch (e) { toast(e.message, "err"); }
+      try { await rpc("set_fan_curve", { gpu: state.selectedGpu, curve: state.fanPoints }); state.fanMode = "curve"; toast("✓ Fan spline committed"); await refreshBootstrap(false); }
+      catch (e) { toast(e.message, "err"); }
     });
 
     const fsvg = $("#fan-svg");
@@ -1050,55 +1388,64 @@
     fsvg.addEventListener("pointerup", endFanDrag);
     fsvg.addEventListener("pointercancel", endFanDrag);
 
-    // Oscilloscope controls & hover
-    $$("#lane-mode-segs .seg-pill").forEach((b) => b.addEventListener("click", () => {
+    // Scope & Telemetry controls
+    $$("#lane-mode-segs .seg-btn").forEach((b) => b.addEventListener("click", () => {
       state.laneMode = b.dataset.lmode;
-      $$("#lane-mode-segs .seg-pill").forEach((x) => x.classList.toggle("active", x === b));
+      $$("#lane-mode-segs .seg-btn").forEach((x) => x.classList.toggle("active", x === b));
       drawScope();
     }));
-    $$("#win-segs .seg-pill").forEach((b) => b.addEventListener("click", () => {
-      state.windowSamples = Number(b.dataset.win);
-      $$("#win-segs .seg-pill").forEach((x) => x.classList.toggle("active", x === b));
-      $("#scope-cadence").textContent = `2Hz · ${Math.round(state.windowSamples / 2)}s`;
+    const setWin = (w) => {
+      state.windowSamples = Number(w);
+      $$("#win-segs .seg-btn").forEach((x) => x.classList.toggle("active", Number(x.dataset.win) === state.windowSamples));
+      $$("#full-win-segs .seg-btn").forEach((x) => x.classList.toggle("active", Number(x.dataset.fwin) === state.windowSamples));
+      $("#scope-cadence").textContent = `2.0 Hz · ${Math.round(state.windowSamples / 2)}s`;
       drawScope();
-    }));
-    const sc = $("#scope-canvas");
-    sc.addEventListener("mousemove", (e) => {
-      const r = sc.getBoundingClientRect();
-      const samples = ((state.selectedGpu && state.history[state.selectedGpu]) || []).slice(-state.windowSamples);
-      if (samples.length < 2) return;
-      const frac = Math.max(0, Math.min(1, (e.clientX - r.left - 56) / Math.max(1, r.width - 110)));
-      state.hoverIdx = Math.round(frac * (samples.length - 1));
-      drawScope();
-    });
-    sc.addEventListener("mouseleave", () => { state.hoverIdx = null; drawScope(); });
+      if (state.view === "telemetry") drawFullScope();
+    };
+    $$("#win-segs .seg-btn").forEach((b) => b.addEventListener("click", () => setWin(b.dataset.win)));
+    $$("#full-win-segs .seg-btn").forEach((b) => b.addEventListener("click", () => setWin(b.dataset.fwin)));
 
-    // Topbar actions
-    $("#btn-freeze").addEventListener("click", () => {
+    const toggleFreeze = () => {
       state.frozen = !state.frozen;
       $("#btn-freeze").classList.toggle("active", state.frozen);
-      $("#freeze-label").textContent = state.frozen ? "Paused" : "Live";
-    });
-    $("#btn-zen").addEventListener("click", () => {
-      $("#mission-grid").classList.toggle("zen");
-      setTimeout(drawScope, 40);
-    });
+      $("#btn-freeze").textContent = state.frozen ? "Paused" : "Live";
+      $("#btn-full-freeze").classList.toggle("active", state.frozen);
+      $("#btn-full-freeze").textContent = state.frozen ? "Paused" : "Live";
+    };
+    $("#btn-freeze").addEventListener("click", toggleFreeze);
+    $("#btn-full-freeze").addEventListener("click", toggleFreeze);
+    $("#btn-zen").addEventListener("click", () => switchView("telemetry"));
+
+    const wireScopeHover = (cid, isFull) => {
+      const c = $(cid);
+      c.addEventListener("mousemove", (e) => {
+        const r = c.getBoundingClientRect();
+        const samples = ((state.selectedGpu && state.history[state.selectedGpu]) || []).slice(-state.windowSamples);
+        if (samples.length < 2) return;
+        const frac = Math.max(0, Math.min(1, (e.clientX - r.left - 50) / Math.max(1, r.width - 100)));
+        const idx = Math.round(frac * (samples.length - 1));
+        if (isFull) { state.fullHoverIdx = idx; drawFullScope(); }
+        else { state.hoverIdx = idx; drawScope(); }
+      });
+      c.addEventListener("mouseleave", () => {
+        if (isFull) { state.fullHoverIdx = null; drawFullScope(); }
+        else { state.hoverIdx = null; drawScope(); }
+      });
+    };
+    wireScopeHover("#scope-canvas", false);
+    wireScopeHover("#full-scope-canvas", true);
+
     $("#btn-sim-load").addEventListener("click", async () => {
       state.simLoadOn = !state.simLoadOn;
       try {
         await rpc("mock_load", { gpu: state.selectedGpu, pinned: state.simLoadOn });
         $("#btn-sim-load").classList.toggle("active", state.simLoadOn);
-        $("#sim-load-label").textContent = state.simLoadOn ? "Sim Load: 85%" : "Sim Load";
-        toast(state.simLoadOn ? "⚡ Simulated 85% inference load pinned" : "Simulated load released");
+        $("#sim-load-label").textContent = state.simLoadOn ? "Load 85%" : "Sim 85%";
+        toast(state.simLoadOn ? "⚡ Simulated 85% inference load active" : "Simulated load released");
       } catch (e) { state.simLoadOn = !state.simLoadOn; toast(e.message, "err"); }
     });
 
-    // Drawers & RPC console
-    $("#btn-drawer-hw").addEventListener("click", () => openDrawer("hw"));
-    $("#btn-drawer-rpc").addEventListener("click", () => openDrawer("rpc"));
-    $("#btn-close-drawer").addEventListener("click", closeDrawer);
-    $("#drawer-backdrop").addEventListener("click", closeDrawer);
-    $$(".dtab").forEach((b) => b.addEventListener("click", () => openDrawer(b.dataset.dtab)));
+    // Console RPC
     $$("[data-rpc]").forEach((b) => b.addEventListener("click", () => {
       const m = b.dataset.rpc;
       $("#rpc-method").value = m;
@@ -1106,10 +1453,8 @@
     }));
     $("#form-rpc").addEventListener("submit", async (e) => {
       e.preventDefault();
-      try {
-        const res = await rpc($("#rpc-method").value.trim(), JSON.parse($("#rpc-params").value || "{}"));
-        $("#rpc-out").textContent = JSON.stringify(res, null, 2);
-      } catch (err) { $("#rpc-out").textContent = `ERROR: ${err.message}`; }
+      try { const res = await rpc($("#rpc-method").value.trim(), JSON.parse($("#rpc-params").value || "{}")); $("#rpc-out").textContent = JSON.stringify(res, null, 2); }
+      catch (err) { $("#rpc-out").textContent = `ERROR: ${err.message}`; }
     });
     $("#btn-clear-log").addEventListener("click", () => { state.events = []; renderLog(); });
 
@@ -1122,21 +1467,14 @@
       const items = $$("#cmdk-list .cmdk-item");
       if (!items.length) return;
       const cur = Math.max(0, items.findIndex((x) => x.classList.contains("sel")));
-      if (e.key === "ArrowDown") {
-        e.preventDefault();
-        items.forEach((x, idx) => x.classList.toggle("sel", idx === (cur + 1) % items.length));
-      } else if (e.key === "ArrowUp") {
-        e.preventDefault();
-        items.forEach((x, idx) => x.classList.toggle("sel", idx === (cur - 1 + items.length) % items.length));
-      } else if (e.key === "Enter") {
-        e.preventDefault();
-        (items[cur] || items[0]).click();
-      }
+      if (e.key === "ArrowDown") { e.preventDefault(); items.forEach((x, i) => x.classList.toggle("sel", i === (cur + 1) % items.length)); }
+      else if (e.key === "ArrowUp") { e.preventDefault(); items.forEach((x, i) => x.classList.toggle("sel", i === (cur - 1 + items.length) % items.length)); }
+      else if (e.key === "Enter") { e.preventDefault(); (items[cur] || items[0]).click(); }
     });
 
     window.addEventListener("keydown", (e) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); openCmdk(); return; }
-      if (e.key === "Escape") { closeCmdk(); closeDrawer(); $("#save-prof-backdrop").classList.add("hidden"); return; }
+      if (e.key === "Escape") { closeCmdk(); $("#save-prof-backdrop").classList.add("hidden"); return; }
       if (["INPUT", "TEXTAREA"].includes(document.activeElement?.tagName)) return;
       if (e.key === "/") { e.preventDefault(); openCmdk(); return; }
       if (e.key === "Tab" && state.gpus.length > 1) {
@@ -1145,22 +1483,24 @@
         selectGpu(state.gpus[(i + 1) % state.gpus.length].id);
         return;
       }
-      if (e.key === " ") { e.preventDefault(); $("#btn-freeze").click(); return; }
-      if (e.key === "f" || e.key === "F") { $("#btn-zen").click(); return; }
-      if (e.key === "h" || e.key === "H") { openDrawer("hw"); return; }
-      if (e.key === "d" || e.key === "D") { openDrawer("rpc"); return; }
-      if ((e.key === "l" || e.key === "L") && !$("#btn-sim-load").classList.contains("hidden")) { $("#btn-sim-load").click(); }
+      if (e.key === " ") { e.preventDefault(); toggleFreeze(); return; }
+      if (e.key === "t" || e.key === "T") { applyTheme(state.theme === "obsidian" ? "titanium" : "obsidian"); return; }
+      if (e.key === "f" || e.key === "F") { switchView(state.view === "telemetry" ? "cockpit" : "telemetry"); return; }
+      if (e.key === "h" || e.key === "H") { switchView(state.view === "hardware" ? "cockpit" : "hardware"); return; }
+      if (e.key === "d" || e.key === "D") { switchView(state.view === "console" ? "cockpit" : "console"); return; }
+      if ((e.key === "l" || e.key === "L") && !$("#btn-sim-load").classList.contains("hidden")) $("#btn-sim-load").click();
     });
 
-    window.addEventListener("resize", () => { drawScope(); });
+    window.addEventListener("resize", () => { drawScope(); if (state.view === "telemetry") drawFullScope(); });
   }
 
   async function boot() {
+    applyTheme(state.theme);
     wire();
     requestAnimationFrame(animLoop);
     try {
       await refreshBootstrap(true);
-      pushLog("BOOT", `Deck online (${state.mode})`, "ok");
+      pushLog("BOOT", `InferTune Studio online (${state.mode})`, "ok");
       connectSse();
     } catch (e) {
       toast(`Bootstrap failed: ${e.message}`, "err");

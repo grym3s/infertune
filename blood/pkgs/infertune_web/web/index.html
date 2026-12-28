@@ -1,332 +1,395 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="obsidian">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>InferTune · Silicon Mission Deck</title>
+  <title>InferTune Studio · Anodized Silicon Instrument</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body data-thermal="cool">
-  <div class="bg-grid" aria-hidden="true"></div>
-  <div class="thermal-aura" aria-hidden="true"></div>
+  <div class="grain-layer" aria-hidden="true"></div>
+  <div class="ambient-glow" aria-hidden="true"></div>
 
-  <div class="deck-shell">
-    <!-- FULL-BLEED PIT-WALL COMMAND BAR (NO SIDEBAR!) -->
-    <header class="pit-bar">
-      <div class="pit-brand">
-        <div class="brand-emblem" aria-hidden="true">
-          <svg viewBox="0 0 28 28" width="22" height="22" fill="none">
-            <polygon points="14,2 25,8.5 25,19.5 14,26 3,19.5 3,8.5" stroke="#ff5500" stroke-width="1.7" fill="rgba(255,85,0,0.08)"/>
-            <path d="M8.5 17.5L12 11.5L15 15L19.5 9.5" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <div class="studio-shell">
+    <!-- FLOATING INSTRUMENT HEADER -->
+    <header class="top-bar">
+      <div class="brand-cluster">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 28 28" width="18" height="18" fill="none">
+            <rect x="3" y="3" width="22" height="22" rx="6" stroke="currentColor" stroke-width="1.6" opacity="0.35"/>
+            <path d="M8.5 18.5L13 9.5L16.5 14.5L20 9.5" stroke="#ff4f18" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+            <circle cx="20" cy="9.5" r="2" fill="#ff4f18"/>
           </svg>
         </div>
-        <div>
-          <div class="brand-title">INFERTUNE <span class="brand-ver">BLOOD</span></div>
-          <div class="brand-stream">
-            <span class="live-dot" id="stream-dot"></span>
-            <span id="stream-label">CONNECTING</span>
-            <span class="sep">·</span>
-            <span id="mode-pill">BOOT</span>
+        <div class="brand-meta">
+          <div class="brand-name">INFERTUNE <span class="brand-chip">STUDIO</span></div>
+          <div class="stream-status">
+            <span class="pulse-dot" id="stream-dot"></span>
+            <span id="stream-label">LINKING</span>
+            <span class="dot-sep">·</span>
+            <span id="mode-label">BOOT</span>
           </div>
         </div>
       </div>
 
-      <!-- Dual-GPU Live Hardware Switcher Cards -->
-      <div class="gpu-bay" id="gpu-bay" role="tablist" aria-label="Detected GPUs"></div>
+      <!-- UNIFIED DUAL-GPU HARDWARE SWITCHER CAPSULE -->
+      <div class="gpu-capsule" id="gpu-capsule" role="tablist" aria-label="Detected GPUs"></div>
 
-      <!-- Command Actions -->
-      <div class="pit-controls">
-        <button class="cmd-trigger" id="btn-cmdk" title="Command Palette (Ctrl+K / /)">
-          <svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="8" cy="8" r="5.5"/><path d="M12.2 12.2L16 16" stroke-linecap="round"/></svg>
-          <span>Command</span>
+      <!-- NAVIGATION & INSTRUMENT CONTROLS -->
+      <div class="top-actions">
+        <nav class="view-tabs" id="view-tabs" aria-label="Workspace Views">
+          <button class="vtab active" data-view="cockpit">Cockpit</button>
+          <button class="vtab" data-view="telemetry">Telemetry</button>
+          <button class="vtab" data-view="hardware">Hardware</button>
+          <button class="vtab" data-view="console">Console</button>
+        </nav>
+
+        <button class="sim-pill hidden" id="btn-sim-load" title="Toggle 85% simulated inference workload (L)">
+          <span class="sim-led"></span>
+          <span id="sim-load-label">Sim 85%</span>
+        </button>
+
+        <button class="tool-btn" id="btn-theme" title="Toggle Obsidian / Titanium Studio Theme (T)">
+          <span class="theme-swatch" id="theme-swatch"></span>
+          <span id="theme-label">Obsidian</span>
+        </button>
+
+        <button class="tool-btn cmd-btn" id="btn-cmdk" title="Command Palette (Ctrl+K / /)">
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="7" cy="7" r="4.8"/><path d="M10.8 10.8L14 14" stroke-linecap="round"/></svg>
           <kbd>⌘K</kbd>
         </button>
-        <button class="pill-action hidden" id="btn-sim-load" title="Toggle 85% simulated inference workload (L)">
-          <span class="act-dot"></span>
-          <span id="sim-load-label">Sim Load</span>
-        </button>
-        <button class="pill-action" id="btn-freeze" title="Freeze / Resume oscilloscope (Space)">
-          <span id="freeze-label">Live</span>
-        </button>
-        <button class="icon-btn" id="btn-zen" title="Toggle Zen Oscilloscope Focus (F)">
-          <svg viewBox="0 0 18 18" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2.5 6.5V3h3.5M15.5 6.5V3H12M2.5 11.5V15h3.5M15.5 11.5V15H12" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        </button>
-        <button class="pill-action" id="btn-drawer-hw" title="Hardware Matrix & Limits (H)">Hardware</button>
-        <button class="pill-action" id="btn-drawer-rpc" title="Daemon & JSON-RPC Console (D)">Console</button>
       </div>
     </header>
 
-    <!-- UNIFIED ZERO-SCROLL MISSION DECK -->
-    <main class="mission-grid" id="mission-grid">
-      <!-- LEFT WING: LIVE ANIMATED SILICON DIE BLUEPRINT + HERO VITALS -->
-      <section class="deck-panel silicon-panel">
-        <div class="panel-bar">
-          <div class="panel-tag">
-            <span class="tag-dot" id="gpu-awake-dot"></span>
-            <span id="active-gpu-name">Loading GPU…</span>
-          </div>
-          <span class="mono-chip" id="active-gpu-id">--</span>
-        </div>
+    <!-- VIEW 1: COCKPIT (ASYMMETRIC HERO SILICON STAGE + TACTILE HARDWARE CONSOLE) -->
+    <main class="view-stage active" id="view-cockpit">
+      <div class="cockpit-grid" id="cockpit-grid">
+        <!-- LEFT HERO COLUMN (62%) -->
+        <div class="hero-column">
+          <!-- TOP: 60FPS INTERACTIVE 2.5D ISOMETRIC GPU SILICON & THERMAL STAGE -->
+          <section class="instrument-card iso-card">
+            <div class="iso-stage" id="iso-stage">
+              <canvas id="iso-canvas"></canvas>
 
-        <!-- 60fps Live Animated Silicon Blueprint (Die Heatmap + Spinning Fans + VRAM Ring + Power Flow) -->
-        <div class="silicon-stage">
-          <canvas id="silicon-canvas"></canvas>
-          <div class="silicon-overlay-tl">
-            <div class="big-stat">
-              <span class="big-num" id="hero-junc">--</span>
-              <span class="big-unit">°C</span>
+              <!-- Top-Left Sculpted Junction Thermal Readout -->
+              <div class="iso-corner-tl">
+                <div class="eyebrow-row">
+                  <span class="state-led" id="gpu-awake-dot"></span>
+                  <span class="eyebrow-name" id="active-gpu-name">Loading GPU…</span>
+                  <span class="eyebrow-id" id="active-gpu-id">--</span>
+                </div>
+                <div class="hero-figure-row">
+                  <span class="hero-figure" id="hero-junc">--</span>
+                  <span class="hero-unit">°C</span>
+                </div>
+                <div class="headroom-wrap">
+                  <div class="headroom-meta">
+                    <span>JUNCTION THERMAL</span>
+                    <strong id="hero-headroom">--°C MARGIN</strong>
+                  </div>
+                  <div class="hair-bar"><div class="hair-fill thermal" id="hero-temp-bar"></div></div>
+                </div>
+                <div class="sub-specs">
+                  <span>EDGE <strong id="sub-edge">--°</strong></span>
+                  <span>MEM <strong id="sub-mem">--°</strong></span>
+                  <span>VDD <strong id="sub-volt">-- mV</strong></span>
+                </div>
+              </div>
+
+              <!-- Top-Right Sculpted Power & Efficiency Readout -->
+              <div class="iso-corner-tr">
+                <div class="eyebrow-row right">
+                  <span class="eff-badge" id="eff-badge">-- MHz/W</span>
+                  <span class="guard-badge" id="cap-guard-badge">CHECKING</span>
+                </div>
+                <div class="hero-figure-row right">
+                  <span class="hero-figure accent" id="hero-power">--</span>
+                  <span class="hero-unit">W</span>
+                </div>
+                <div class="headroom-wrap">
+                  <div class="headroom-meta">
+                    <span>PACKAGE PPT</span>
+                    <strong id="hero-cap-ref">/ -- W CAP</strong>
+                  </div>
+                  <div class="hair-bar"><div class="hair-fill power" id="hero-power-bar"></div></div>
+                </div>
+                <div class="sub-specs right">
+                  <span>BUSY <strong id="sub-busy">--%</strong></span>
+                  <span>FAN <strong id="sub-pwm">--%</strong></span>
+                </div>
+              </div>
+
+              <!-- Interactive Component Hover Callout -->
+              <div class="iso-callout hidden" id="iso-callout"></div>
+
+              <!-- Flush Bottom Architectural Metric Rail -->
+              <div class="iso-rail">
+                <div class="rail-cell">
+                  <span class="rail-k">CORE CLOCK</span>
+                  <strong class="rail-v" id="rail-sclk">-- MHz</strong>
+                </div>
+                <div class="rail-cell">
+                  <span class="rail-k">MEMORY CLOCK</span>
+                  <strong class="rail-v" id="rail-mclk">-- MHz</strong>
+                </div>
+                <div class="rail-cell wide">
+                  <div class="rail-vram-top">
+                    <span class="rail-k">VRAM ALLOCATION</span>
+                    <strong class="rail-v" id="rail-vram">-- / -- GiB</strong>
+                  </div>
+                  <div class="hair-bar slim"><div class="hair-fill vram" id="rail-vram-bar"></div></div>
+                </div>
+                <div class="rail-cell">
+                  <span class="rail-k">COOLING</span>
+                  <strong class="rail-v" id="rail-fan">-- RPM</strong>
+                </div>
+              </div>
             </div>
-            <div class="big-cap">JUNCTION · <span id="hero-headroom">--°C HEADROOM</span></div>
-          </div>
-          <div class="silicon-overlay-tr">
-            <div class="big-stat right">
-              <span class="big-num accent" id="hero-power">--</span>
-              <span class="big-unit">W</span>
+          </section>
+
+          <!-- BOTTOM: STUDIO TELEMETRY HORIZON -->
+          <section class="instrument-card horizon-card">
+            <div class="card-bar">
+              <div class="card-title-group">
+                <span class="card-title">TELEMETRY HORIZON</span>
+                <span class="card-meta" id="scope-cadence">2.0 Hz · 60s</span>
+              </div>
+              <div class="bar-controls">
+                <div class="seg-group" id="lane-mode-segs">
+                  <button class="seg-btn active" data-lmode="ribbon">Ribbon</button>
+                  <button class="seg-btn" data-lmode="split">4-Lane</button>
+                </div>
+                <div class="seg-group" id="win-segs">
+                  <button class="seg-btn" data-win="60">30s</button>
+                  <button class="seg-btn active" data-win="120">60s</button>
+                  <button class="seg-btn" data-win="240">120s</button>
+                </div>
+                <button class="chip-btn" id="btn-freeze" title="Freeze trace (Space)">Live</button>
+                <button class="chip-btn" id="btn-zen" title="Expand Telemetry Focus (F)">Expand</button>
+              </div>
             </div>
-            <div class="big-cap right">PPT / <span id="hero-cap-ref">-- W CAP</span></div>
-          </div>
-          <div class="silicon-overlay-bl">
-            <div class="micro-pill">EDGE <strong id="sub-edge">--°C</strong></div>
-            <div class="micro-pill">MEM <strong id="sub-mem">--°C</strong></div>
-            <div class="micro-pill">VDD <strong id="sub-volt">-- mV</strong></div>
-          </div>
-          <div class="silicon-overlay-br">
-            <div class="micro-pill">SCLK <strong id="sub-sclk">-- MHz</strong></div>
-            <div class="micro-pill">MCLK <strong id="sub-mclk">-- MHz</strong></div>
-            <div class="micro-pill">FAN <strong id="sub-rpm">-- RPM</strong></div>
-          </div>
-        </div>
 
-        <!-- Precision VRAM + Thermal / Load Strip -->
-        <div class="vitals-strip">
-          <div class="vcell">
-            <div class="vcell-top">
-              <span>VRAM ALLOCATION</span>
-              <strong id="vram-text">-- / -- GiB</strong>
+            <div class="scope-wrap" id="scope-wrap">
+              <canvas id="scope-canvas"></canvas>
+              <div class="scope-hud hidden" id="scope-hud"></div>
             </div>
-            <div class="seg-meter" id="vram-meter"><div class="seg-fill vram" id="vram-fill"></div></div>
-          </div>
-          <div class="vcell">
-            <div class="vcell-top">
-              <span>ENGINE BUSY</span>
-              <strong id="busy-text">--%</strong>
+
+            <div class="ledger-strip">
+              <div class="ledger-item"><span class="lbar temp"></span><span class="lk">JUNCTION</span><strong id="st-temp">--</strong><small id="st-temp-pk">pk --</small></div>
+              <div class="ledger-item"><span class="lbar pwr"></span><span class="lk">POWER</span><strong id="st-pwr">--</strong><small id="st-pwr-pk">pk --</small></div>
+              <div class="ledger-item"><span class="lbar clk"></span><span class="lk">SCLK</span><strong id="st-clk">--</strong><small id="st-clk-pk">pk --</small></div>
+              <div class="ledger-item"><span class="lbar fan"></span><span class="lk">TURBINE</span><strong id="st-fan">--</strong><small id="st-fan-pk">pk --</small></div>
             </div>
-            <div class="seg-meter"><div class="seg-fill cyan" id="busy-fill"></div></div>
-          </div>
-          <div class="vcell">
-            <div class="vcell-top">
-              <span>FAN DUTY · <span id="fan-owner-tag">AUTO</span></span>
-              <strong id="pwm-text">--%</strong>
+          </section>
+        </div>
+
+        <!-- RIGHT TACTILE INSTRUMENT CONSOLE (38%) -->
+        <aside class="instrument-card console-column" id="tune-console">
+          <div class="card-bar">
+            <div class="card-title-group">
+              <span class="card-title">HARDWARE CONSOLE</span>
+              <span class="status-pill" id="write-mode-chip">CHECKING</span>
             </div>
-            <div class="seg-meter"><div class="seg-fill ok" id="pwm-fill"></div></div>
+            <button class="chip-btn" id="btn-reset" title="Reset tuning to stock defaults">Stock Reset</button>
           </div>
-        </div>
 
-        <!-- Capability + Guard Micro Strip -->
-        <div class="cap-strip" id="cap-strip"></div>
-      </section>
-
-      <!-- CENTER STAGE: TRUE-UNIT MULTI-LANE PHOSPHOR OSCILLOSCOPE -->
-      <section class="deck-panel scope-panel">
-        <div class="panel-bar">
-          <div class="panel-tag">
-            <span>TELEMETRY LANES</span>
-            <span class="sub-tag" id="scope-cadence">2Hz · 60s</span>
+          <!-- Profile Preset Strip -->
+          <div class="preset-bar">
+            <div class="preset-list" id="profile-pills"></div>
+            <button class="chip-btn accent-chip" id="btn-save-prof-pop">+ Save</button>
           </div>
-          <div class="scope-tools">
-            <div class="seg-pills" id="lane-mode-segs">
-              <button class="seg-pill active" data-lmode="split">Split</button>
-              <button class="seg-pill" data-lmode="overlay">Overlay</button>
+
+          <!-- TWIN CNC MACHINED ROTARY HARDWARE DIALS -->
+          <div class="dial-pair">
+            <!-- DIAL 1: POWER CEILING (WITH LIVE DRAW INNER SWEEP) -->
+            <div class="dial-unit" data-dial="power">
+              <div class="dial-label-row">
+                <span class="dial-title">POWER CEILING</span>
+                <span class="dial-bounds" id="dial-power-bounds">210–330 W</span>
+              </div>
+              <div class="dial-svg-wrap" id="dial-wrap-power" tabindex="0" role="slider" aria-label="Power Cap Watts">
+                <svg id="svg-dial-power" viewBox="0 0 200 172"></svg>
+              </div>
+              <div class="dial-actions">
+                <button class="step-btn" data-nudge="power" data-delta="-5" aria-label="Decrease power cap">−</button>
+                <button class="commit-btn" id="apply-power">Apply Cap</button>
+                <button class="step-btn" data-nudge="power" data-delta="5" aria-label="Increase power cap">+</button>
+              </div>
             </div>
-            <div class="seg-pills" id="win-segs">
-              <button class="seg-pill" data-win="60">30s</button>
-              <button class="seg-pill active" data-win="120">60s</button>
-              <button class="seg-pill" data-win="240">120s</button>
+
+            <!-- DIAL 2: UNDERVOLT OFFSET -->
+            <div class="dial-unit" data-dial="volt">
+              <div class="dial-label-row">
+                <span class="dial-title">UNDERVOLT</span>
+                <span class="dial-bounds" id="dial-volt-bounds">-200..0 mV</span>
+              </div>
+              <div class="dial-svg-wrap" id="dial-wrap-volt" tabindex="0" role="slider" aria-label="Voltage Offset mV">
+                <svg id="svg-dial-volt" viewBox="0 0 200 172"></svg>
+              </div>
+              <div class="dial-actions">
+                <button class="step-btn" data-nudge="volt" data-delta="-5" aria-label="Decrease voltage offset">−</button>
+                <button class="commit-btn ice" id="apply-volt">Apply mV</button>
+                <button class="step-btn" data-nudge="volt" data-delta="5" aria-label="Increase voltage offset">+</button>
+              </div>
             </div>
           </div>
-        </div>
 
-        <div class="scope-canvas-wrap" id="scope-wrap">
-          <canvas id="scope-canvas"></canvas>
-          <div class="scope-hud hidden" id="scope-hud"></div>
-        </div>
-
-        <!-- Live Peak / Avg / Current Telemetry Ticker -->
-        <div class="scope-stats-bar" id="scope-stats-bar">
-          <div class="sstat"><span class="sdot temp"></span><span>JUNC</span><strong id="st-temp">--</strong><small id="st-temp-pk">pk --</small></div>
-          <div class="sstat"><span class="sdot pwr"></span><span>POWER</span><strong id="st-pwr">--</strong><small id="st-pwr-pk">pk --</small></div>
-          <div class="sstat"><span class="sdot clk"></span><span>SCLK</span><strong id="st-clk">--</strong><small id="st-clk-pk">pk --</small></div>
-          <div class="sstat"><span class="sdot fan"></span><span>FAN</span><strong id="st-fan">--</strong><small id="st-fan-pk">pk --</small></div>
-        </div>
-      </section>
-
-      <!-- RIGHT WING: TACTILE VERNIER TUNING CONSOLE + INLINE FAN SPLINE + PROFILES -->
-      <section class="deck-panel tune-panel">
-        <div class="panel-bar">
-          <div class="panel-tag">
-            <span>TACTILE TUNING DECK</span>
-            <span class="verify-chip" id="write-mode-chip">CHECKING</span>
-          </div>
-          <button class="mini-btn" id="btn-reset" title="Reset tuning to factory defaults">Reset</button>
-        </div>
-
-        <!-- One-Click Profile Strip -->
-        <div class="profile-dock">
-          <div class="profile-pills" id="profile-pills"></div>
-          <button class="mini-btn accent-outline" id="btn-save-prof-pop" title="Save current tuning as profile">+ Save</button>
-        </div>
-
-        <!-- Custom Machined Vernier Hardware Faders (Live value pulses INSIDE target bar!) -->
-        <div class="fader-stack">
-          <div class="fader-card" data-fader="power">
-            <div class="fader-head">
+          <!-- BIDIRECTIONAL ZERO-CENTERED CORE CLOCK RULER -->
+          <div class="ruler-unit">
+            <div class="ruler-head">
               <div>
-                <div class="fader-name">POWER CEILING <span class="fader-unit">PPT</span></div>
-                <div class="fader-sub" id="fader-power-bounds">210 – 330 W · Hard 400W</div>
+                <span class="dial-title">CORE CLOCK OFFSET</span>
+                <span class="ruler-sub" id="fader-clock-bounds">-500 .. +1000 MHz</span>
               </div>
-              <div class="fader-readout-wrap">
-                <button class="nudger" data-nudge="power" data-delta="-5">−</button>
-                <span class="fader-val" id="val-fader-power">300 W</span>
-                <button class="nudger" data-nudge="power" data-delta="5">+</button>
-                <button class="apply-pill" id="apply-power">Apply</button>
-              </div>
-            </div>
-            <div class="vernier-track" id="track-power" tabindex="0" role="slider" aria-label="Power Cap Watts">
-              <div class="vernier-live" id="live-bar-power"></div>
-              <div class="vernier-target" id="fill-power"></div>
-              <div class="vernier-ticks" id="ticks-power"></div>
-              <div class="vernier-thumb" id="thumb-power"></div>
-            </div>
-          </div>
-
-          <div class="fader-card" data-fader="volt">
-            <div class="fader-head">
-              <div>
-                <div class="fader-name">UNDERVOLT <span class="fader-unit">VDDGFX</span></div>
-                <div class="fader-sub" id="fader-volt-bounds">-200 .. 0 mV</div>
-              </div>
-              <div class="fader-readout-wrap">
-                <button class="nudger" data-nudge="volt" data-delta="-5">−</button>
-                <span class="fader-val" id="val-fader-volt">0 mV</span>
-                <button class="nudger" data-nudge="volt" data-delta="5">+</button>
-                <button class="apply-pill" id="apply-volt">Apply</button>
+              <div class="ruler-ctrls">
+                <button class="step-btn" data-nudge="clock" data-delta="-25">−</button>
+                <span class="ruler-val" id="val-fader-clock">+0 MHz</span>
+                <button class="step-btn" data-nudge="clock" data-delta="25">+</button>
+                <button class="commit-btn compact" id="apply-clock">Apply</button>
               </div>
             </div>
-            <div class="vernier-track" id="track-volt" tabindex="0" role="slider" aria-label="Voltage Offset mV">
-              <div class="vernier-target cyan" id="fill-volt"></div>
-              <div class="vernier-ticks" id="ticks-volt"></div>
-              <div class="vernier-thumb cyan" id="thumb-volt"></div>
+            <div class="ruler-track" id="track-clock" tabindex="0" role="slider" aria-label="Core Clock Offset MHz">
+              <div class="ruler-zero-mark" id="clock-zero-mark"></div>
+              <div class="ruler-span" id="fill-clock"></div>
+              <div class="ruler-ticks"></div>
+              <div class="ruler-thumb" id="thumb-clock"></div>
             </div>
           </div>
 
-          <div class="fader-card" data-fader="clock">
-            <div class="fader-head">
-              <div>
-                <div class="fader-name">CORE OFFSET <span class="fader-unit">SCLK</span></div>
-                <div class="fader-sub" id="fader-clock-bounds">-500 .. +1000 MHz</div>
+          <!-- SMOOTH CUBIC-BEZIER INTERACTIVE FAN SPLINE -->
+          <div class="fan-unit">
+            <div class="fan-head">
+              <div class="card-title-group">
+                <span class="dial-title">THERMAL FAN SPLINE</span>
+                <span class="fan-mode-tag" id="fan-mode-lbl">AUTO</span>
               </div>
-              <div class="fader-readout-wrap">
-                <button class="nudger" data-nudge="clock" data-delta="-25">−</button>
-                <span class="fader-val" id="val-fader-clock">+0 MHz</span>
-                <button class="nudger" data-nudge="clock" data-delta="25">+</button>
-                <button class="apply-pill" id="apply-clock">Apply</button>
+              <div class="bar-controls">
+                <div class="seg-group compact" id="fan-mode-pills">
+                  <button class="seg-btn active" data-fm="auto">Auto</button>
+                  <button class="seg-btn" data-fm="manual">PWM</button>
+                  <button class="seg-btn" data-fm="curve">Curve</button>
+                </div>
+                <button class="commit-btn compact" id="btn-commit-fan">Commit</button>
               </div>
             </div>
-            <div class="vernier-track" id="track-clock" tabindex="0" role="slider" aria-label="Clock Offset MHz">
-              <div class="vernier-target" id="fill-clock"></div>
-              <div class="vernier-ticks" id="ticks-clock"></div>
-              <div class="vernier-thumb" id="thumb-clock"></div>
+            <div class="fan-svg-stage">
+              <svg id="fan-svg" viewBox="0 0 460 198" role="img" aria-label="Smooth interactive fan curve"></svg>
+              <div class="drag-pill hidden" id="drag-badge"></div>
             </div>
+            <div class="fan-foot">
+              <div class="fan-presets">
+                <button class="mini-chip" data-fp="silent">Silent</button>
+                <button class="mini-chip" data-fp="balanced">Balanced</button>
+                <button class="mini-chip" data-fp="aggressive">Aggressive</button>
+              </div>
+              <span class="fan-meta-hint" id="fan-live-readout">Drag knots directly</span>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </main>
+
+    <!-- VIEW 2: FULL-BLEED TELEMETRY ANALYTICS & 4-LANE OSCILLOSCOPE -->
+    <main class="view-stage" id="view-telemetry">
+      <section class="instrument-card full-card">
+        <div class="card-bar">
+          <div class="card-title-group">
+            <span class="card-title">4-LANE SYNCHRONIZED TELEMETRY STUDIO</span>
+            <span class="card-meta" id="full-scope-meta">2.0 Hz · Physical Units</span>
+          </div>
+          <div class="bar-controls">
+            <div class="seg-group" id="full-win-segs">
+              <button class="seg-btn" data-fwin="60">30s</button>
+              <button class="seg-btn active" data-fwin="120">60s</button>
+              <button class="seg-btn" data-fwin="240">120s</button>
+            </div>
+            <button class="chip-btn" id="btn-full-freeze">Live</button>
+            <button class="chip-btn" id="btn-back-cockpit">← Cockpit</button>
           </div>
         </div>
-
-        <!-- Inline Live Draggable Fan Spline Widget -->
-        <div class="fan-inline-card">
-          <div class="fan-inline-head">
-            <div class="fader-name">FAN SPLINE <span class="fader-unit" id="fan-mode-lbl">AUTO</span></div>
-            <div class="fan-mini-actions">
-              <div class="seg-pills compact" id="fan-mode-pills">
-                <button class="seg-pill active" data-fm="auto">Auto</button>
-                <button class="seg-pill" data-fm="manual">PWM</button>
-                <button class="seg-pill" data-fm="curve">Curve</button>
-              </div>
-              <button class="apply-pill" id="btn-commit-fan">Commit</button>
-            </div>
-          </div>
-          <div class="fan-svg-box">
-            <svg id="fan-svg" viewBox="0 0 360 156" role="img" aria-label="Draggable fan curve"></svg>
-            <div class="drag-badge hidden" id="drag-badge"></div>
-          </div>
-          <div class="fan-preset-row">
-            <button class="preset-chip" data-fp="silent">Silent</button>
-            <button class="preset-chip" data-fp="balanced">Balanced</button>
-            <button class="preset-chip" data-fp="aggressive">Aggressive</button>
-            <span class="fan-hint">Drag knots directly</span>
-          </div>
+        <div class="full-scope-wrap" id="full-scope-wrap">
+          <canvas id="full-scope-canvas"></canvas>
+          <div class="scope-hud hidden" id="full-scope-hud"></div>
         </div>
+        <div class="analytics-strip" id="analytics-strip"></div>
       </section>
+    </main>
+
+    <!-- VIEW 3: HARDWARE ARCHITECTURE MATRIX -->
+    <main class="view-stage" id="view-hardware">
+      <section class="instrument-card full-card scroll-body">
+        <div class="card-bar">
+          <div class="card-title-group">
+            <span class="card-title">DETECTED SILICON &amp; SAFETY TOPOLOGY</span>
+            <span class="card-meta">Sysfs direct inspection · Zero /dev/dri access</span>
+          </div>
+          <button class="chip-btn" id="btn-hw-refresh">Refresh</button>
+        </div>
+        <div class="hw-grid" id="hw-grid"></div>
+      </section>
+    </main>
+
+    <!-- VIEW 4: DAEMON & JSON-RPC STUDIO CONSOLE -->
+    <main class="view-stage" id="view-console">
+      <div class="console-split">
+        <section class="instrument-card full-card">
+          <div class="card-bar">
+            <span class="card-title">DAEMON STATUS &amp; JSON-RPC v1.0</span>
+            <span class="card-meta">Local AF_UNIX / Embedded Backend</span>
+          </div>
+          <div class="diag-kpis" id="diag-grid"></div>
+          <div class="rpc-presets">
+            <button class="mini-chip" data-rpc="hello">hello</button>
+            <button class="mini-chip" data-rpc="list_gpus">list_gpus</button>
+            <button class="mini-chip" data-rpc="get_limits">get_limits</button>
+            <button class="mini-chip" data-rpc="get_state">get_state</button>
+            <button class="mini-chip" data-rpc="get_telemetry">get_telemetry</button>
+            <button class="mini-chip" data-rpc="daemon_status">daemon_status</button>
+          </div>
+          <form class="rpc-form" id="form-rpc">
+            <div class="rpc-row">
+              <input type="text" id="rpc-method" value="daemon_status" />
+              <button type="submit" class="commit-btn compact">Execute</button>
+            </div>
+            <textarea id="rpc-params" rows="2" spellcheck="false">{}</textarea>
+          </form>
+          <pre class="rpc-out" id="rpc-out">// Click Execute or choose a method above</pre>
+        </section>
+
+        <section class="instrument-card full-card">
+          <div class="card-bar">
+            <span class="card-title">LIVE EVENT STREAM</span>
+            <button class="chip-btn" id="btn-clear-log">Clear</button>
+          </div>
+          <div class="log-feed" id="log-list"></div>
+        </section>
+      </div>
     </main>
   </div>
 
-  <!-- SLIDE-OVER GLASS INSPECTOR DRAWER (Hardware Matrix / Daemon Console) -->
-  <div class="drawer-backdrop hidden" id="drawer-backdrop"></div>
-  <aside class="inspector-drawer hidden" id="inspector-drawer" aria-label="Inspector Drawer">
-    <div class="drawer-head">
-      <div class="drawer-tabs">
-        <button class="dtab active" data-dtab="hw">Hardware Matrix</button>
-        <button class="dtab" data-dtab="rpc">Daemon &amp; JSON-RPC</button>
-      </div>
-      <button class="mini-btn" id="btn-close-drawer">Esc</button>
-    </div>
-    <div class="drawer-body">
-      <div class="dview active" id="dview-hw"></div>
-      <div class="dview" id="dview-rpc">
-        <div class="diag-grid" id="diag-grid"></div>
-        <div class="rpc-bar">
-          <button class="preset-chip" data-rpc="hello">hello</button>
-          <button class="preset-chip" data-rpc="list_gpus">list_gpus</button>
-          <button class="preset-chip" data-rpc="get_limits">get_limits</button>
-          <button class="preset-chip" data-rpc="get_state">get_state</button>
-          <button class="preset-chip" data-rpc="get_telemetry">get_telemetry</button>
-          <button class="preset-chip" data-rpc="daemon_status">daemon_status</button>
-        </div>
-        <form class="rpc-form" id="form-rpc">
-          <div class="rpc-row">
-            <input type="text" id="rpc-method" value="daemon_status" />
-            <button type="submit" class="apply-pill">Run</button>
-          </div>
-          <textarea id="rpc-params" rows="2" spellcheck="false">{}</textarea>
-        </form>
-        <pre class="rpc-out" id="rpc-out">// Click Run or a preset above</pre>
-        <div class="log-head"><span>LIVE STREAM LOG</span><button class="mini-btn" id="btn-clear-log">Clear</button></div>
-        <div class="log-list" id="log-list"></div>
-      </div>
-    </div>
-  </aside>
-
-  <!-- SPOTLIGHT COMMAND PALETTE (Ctrl+K / Cmd+K) -->
-  <div class="cmdk-backdrop hidden" id="cmdk-backdrop">
-    <div class="cmdk-box" role="dialog" aria-modal="true" aria-label="Command palette">
-      <div class="cmdk-input-row">
+  <!-- SPOTLIGHT COMMAND PALETTE (⌘K) -->
+  <div class="modal-backdrop hidden" id="cmdk-backdrop">
+    <div class="modal-sheet cmdk-sheet" role="dialog" aria-modal="true" aria-label="Command palette">
+      <div class="cmdk-row">
         <svg viewBox="0 0 18 18" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="8" cy="8" r="5.5"/><path d="M12.2 12.2L16 16" stroke-linecap="round"/></svg>
-        <input type="text" id="cmdk-input" placeholder="Jump to GPU, profile, power cap, or view…" autocomplete="off" />
-        <button type="button" class="mini-btn" id="btn-close-cmdk">Esc</button>
+        <input type="text" id="cmdk-input" placeholder="Jump to GPU, profile, power cap, theme, or view…" autocomplete="off" />
+        <button type="button" class="chip-btn" id="btn-close-cmdk">Esc</button>
       </div>
       <div class="cmdk-list" id="cmdk-list"></div>
     </div>
   </div>
 
-  <!-- SAVE PROFILE MINI MODAL -->
-  <div class="cmdk-backdrop hidden" id="save-prof-backdrop">
-    <div class="cmdk-box save-modal" role="dialog" aria-modal="true" aria-label="Save tuning profile">
-      <div class="panel-bar">
-        <span class="panel-tag">SAVE CURRENT TUNING PROFILE</span>
-        <button class="mini-btn" id="btn-close-save">Esc</button>
+  <!-- SAVE PROFILE MODAL -->
+  <div class="modal-backdrop hidden" id="save-prof-backdrop">
+    <div class="modal-sheet save-sheet" role="dialog" aria-modal="true" aria-label="Save tuning profile">
+      <div class="card-bar">
+        <span class="card-title">SAVE TUNING PROFILE</span>
+        <button type="button" class="chip-btn" id="btn-close-save">Esc</button>
       </div>
       <form id="form-save-prof" class="save-form">
-        <input type="text" id="sp-name" placeholder="Profile name (e.g. 70B-Night-Quiet)" required maxlength="44" />
-        <input type="text" id="sp-desc" placeholder="Short note (optional)" maxlength="100" />
-        <button type="submit" class="apply-pill full">Save Profile</button>
+        <input type="text" id="sp-name" placeholder="Profile name (e.g. Qwen72B-Cool)" required maxlength="44" />
+        <input type="text" id="sp-desc" placeholder="Notes (optional)" maxlength="100" />
+        <button type="submit" class="commit-btn full">Save Profile</button>
       </form>
     </div>
   </div>
