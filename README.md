@@ -10,8 +10,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/grym3s/infertune/releases/latest"><img src="https://img.shields.io/badge/Windows_Installer-InferTuneStudio--Setup--x64.exe_(3.3_MiB)-ff4f18?style=for-the-badge&logo=windows" alt="Windows Installer" /></a>
-  <a href="https://github.com/grym3s/infertune/releases/latest"><img src="https://img.shields.io/badge/Linux_x64-3.74_MiB_Native_Suite-10b981?style=for-the-badge&logo=linux" alt="Linux Suite" /></a>
+  <a href="https://github.com/grym3s/infertune/releases/tag/v0.3.0-blood-beta"><img src="https://img.shields.io/badge/Release-v0.3.0--blood--beta_(Beta)-f59e0b?style=for-the-badge" alt="Beta Release" /></a>
+  <a href="https://github.com/grym3s/infertune/releases/tag/v0.3.0-blood-beta"><img src="https://img.shields.io/badge/Windows_Installer-InferTuneStudio--Setup--x64.exe_(3.36_MiB)-ff4f18?style=for-the-badge&logo=windows" alt="Windows Installer" /></a>
+  <a href="https://github.com/grym3s/infertune/releases/tag/v0.3.0-blood-beta"><img src="https://img.shields.io/badge/Linux_x64-2.24_MiB_Native_Suite-10b981?style=for-the-badge&logo=linux" alt="Linux Suite" /></a>
   <a href="https://github.com/grym3s/infertune/actions/workflows/blood-windows.yml"><img src="https://img.shields.io/github/actions/workflow/status/grym3s/infertune/blood-windows.yml?branch=main&label=Windows%20CI&style=for-the-badge" alt="Blood Windows CI" /></a>
 </p>
 
@@ -65,7 +66,7 @@ Press **`T`** anytime to switch instantaneously between **Obsidian Foundry** (br
 
 ### Windows x64 (Beta — Single-File `.exe`)
 
-Download **[`InferTuneStudio-Setup-x64.exe`](https://github.com/grym3s/infertune/releases/latest)** (`3.3 MiB`) from [GitHub Releases](https://github.com/grym3s/infertune/releases/latest) and double-click to install:
+Download **[`InferTuneStudio-Setup-x64.exe`](https://github.com/grym3s/infertune/releases/tag/v0.3.0-blood-beta)** (`3.36 MiB`) from [GitHub Releases](https://github.com/grym3s/infertune/releases/tag/v0.3.0-blood-beta) and double-click to install:
 
 - Installs `infertune-studio.exe` (static-CRT GUI launcher, zero console flash), `infertune-web-blood.exe`, `infertuned-blood.exe`, `infertune-cli-blood.exe`, and `infertune-tui-blood.exe` with the custom machined-silicon icon.
 - Creates Start Menu entries for **InferTune Studio**, **InferTune Studio (Mock Sandbox)**, and **InferTune Terminal TUI**.
