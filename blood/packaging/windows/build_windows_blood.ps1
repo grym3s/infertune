@@ -86,9 +86,10 @@ Invoke-Step 'Embed web assets' {
     & $PythonExe (Join-Path $BloodDir 'tools\embed_web_assets.py')
 }
 
-# --- Step 2: blood test --all-reaching --------------------------------------
+# --- Step 2: blood pkg fetch + blood test --all-reaching ----------------------
 Push-Location $BloodDir
 try {
+    Invoke-Step 'blood pkg fetch' { & blood pkg fetch }
     Invoke-Step 'blood test --all-reaching' { & blood test --all-reaching }
 } finally { Pop-Location }
 
