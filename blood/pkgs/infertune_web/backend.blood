@@ -378,7 +378,17 @@ priv fn local_state_for_gpu(state: WebState, i: u64) -> str needs { std.sys.Fs, 
         if od.current_vddgfx_mv is .Some(v) { v_off = .Some(v) }
         if od.current_sclk_mhz is .Some(c) { c_off = .Some(c) }
     }
-    "{\"gpu\":${jstr(g.bdf)},\"power_cap_w\":${jopt_f64(cap_w)},\"voltage_offset_mv\":${jopt_i64(v_off)},\"clock_offset_mhz\":${jopt_i64(c_off)},\"fan\":{\"mode\":\"auto\",\"pwm_pct\":null,\"curve\":null},\"profile\":null,\"runtime_pm\":{\"status\":\"active\",\"control\":${ctrl_j}},\"stock\":true,\"ts\":${std.text.show(ts)},\"verified_at\":\"live-sysfs\"}"
+    let fan_mode = "auto"
+    let fan_curve_json = "null"
+    if infertune_amdgpu.read_trimmed("${dev_path}/gpu_od/fan_ctrl/fan_curve") is .Some(fc_txt) {
+        let fci = infertune_amdgpu.parse_od_fan_curve(fc_txt)
+        if fci.is_custom_active && fci.points.len() >= 2u64 {
+            fan_mode = "curve"
+            fan_curve_json = std.json.encode(fci.points)
+        }
+    }
+    let is_stock = v_off == .Some(0i64) && c_off == .Some(0i64) && fan_mode == "auto"
+    "{\"gpu\":${jstr(g.bdf)},\"power_cap_w\":${jopt_f64(cap_w)},\"voltage_offset_mv\":${jopt_i64(v_off)},\"clock_offset_mhz\":${jopt_i64(c_off)},\"fan\":{\"mode\":${jstr(fan_mode)},\"pwm_pct\":null,\"curve\":${fan_curve_json}},\"profile\":null,\"runtime_pm\":{\"status\":\"active\",\"control\":${ctrl_j}},\"stock\":${jbool(is_stock)},\"ts\":${std.text.show(ts)},\"verified_at\":\"live-sysfs\"}"
 }
 
 priv fn local_telemetry_for_gpu(state: WebState, i: u64) -> str needs { std.sys.Fs, std.sys.Clock } {
@@ -475,6 +485,7 @@ pub fn build_bootstrap_json(mut state: WebState, sse_clients: u64) -> str needs 
         state.rpc_seq += 1i64
         let hello_raw = unix_rpc_call(sock, state.rpc_seq, "hello", "{\"client\":\"infertune-web-blood\",\"version\":\"0.1.0\",\"protocol\":\"1.0\"}")
         let is_mock_daemon = if hello_raw is .Ok(line) { line.contains("\"mock\":true") } else { false }
+        let is_writable_daemon = if hello_raw is .Ok(line) { is_mock_daemon || (line.contains("\"writable\":true") && !lactd) } else { false }
         state.rpc_seq += 1i64
         let gpus_j = match unix_rpc_call(sock, state.rpc_seq, "list_gpus", "{}") {
             .Ok(line) => match extract_rpc_result(line) { .Ok(r) => r, .Err(_) => "[]" },
@@ -514,7 +525,7 @@ pub fn build_bootstrap_json(mut state: WebState, sse_clients: u64) -> str needs 
         state.rpc_seq += 1i64
         let dstat = match unix_rpc_call(sock, state.rpc_seq, "daemon_status", "{}") { .Ok(l) => match extract_rpc_result(l) { .Ok(r) => r, .Err(_) => "{}" }, .Err(_) => "{}" }
         let mode_lbl = if is_mock_daemon { "daemon_mock" } else { "daemon_live" }
-        return "{\"mode\":${jstr(mode_lbl)},\"writable\":${jbool(is_mock_daemon)},\"socket\":${jstr(sock)},\"siblings\":${siblings},\"ts\":${std.text.show(ts)},\"daemon_status\":${dstat},\"gpus\":${gpus_j},\"limits\":${lims.to_str() ?? "{}"},\"states\":${states.to_str() ?? "{}"},\"telemetry\":${tels.to_str() ?? "{}"},\"profiles\":${profs}}"
+        return "{\"mode\":${jstr(mode_lbl)},\"writable\":${jbool(is_writable_daemon)},\"socket\":${jstr(sock)},\"siblings\":${siblings},\"ts\":${std.text.show(ts)},\"daemon_status\":${dstat},\"gpus\":${gpus_j},\"limits\":${lims.to_str() ?? "{}"},\"states\":${states.to_str() ?? "{}"},\"telemetry\":${tels.to_str() ?? "{}"},\"profiles\":${profs}}"
     }
 
     let gpus_j = local_gpus_json(state)
@@ -758,7 +769,7 @@ pub fn handle_rpc_body(mut state: WebState, body: str, sse_clients: u64) -> str 
         }
         let mn = state.mock_state.gpus[i].power_cap_min_w
         let mx = state.mock_state.gpus[i].power_cap_max_w
-        if w < mn || w > mx || w > 400.0 {
+        if w < mn || w > mx || w > 750.0 {
             return "{\"ok\":false,\"error\":{\"code\":1002,\"message\":\"Power cap out of bounds [${std.text.show(mn)}..${std.text.show(mx)}W]\"}}"
         }
         state.mock_state.gpus[i].power_cap_w = w

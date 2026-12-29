@@ -1078,6 +1078,7 @@
 
     const ml = $("#mode-label");
     if (isMock) { ml.textContent = "MOCK SANDBOX"; $("#btn-sim-load").classList.remove("hidden"); }
+    else if (state.mode === "daemon_live" && state.writable) { ml.textContent = "LIVE DAEMON"; $("#btn-sim-load").classList.add("hidden"); }
     else if (state.mode === "daemon_live") { ml.textContent = "DAEMON LIVE"; $("#btn-sim-load").classList.add("hidden"); }
     else { ml.textContent = "LIVE SYSFS"; $("#btn-sim-load").classList.add("hidden"); }
 
@@ -1188,7 +1189,7 @@
     const s = state.gpuStates[gid];
     const lim = state.limits[gid];
     state.bounds.pMin = lim?.power_cap_w?.min ?? 210;
-    state.bounds.pMax = Math.min(400, lim?.power_cap_w?.max ?? 330);
+    state.bounds.pMax = Math.min(750, lim?.power_cap_w?.max ?? 330);
     state.bounds.vMin = lim?.voltage_offset_mv?.min ?? -200;
     state.bounds.vMax = lim?.voltage_offset_mv?.max ?? 0;
     state.bounds.cMin = lim?.clock_offset_mhz?.min ?? -500;

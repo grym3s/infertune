@@ -4,16 +4,26 @@ namespace infertuned
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Poll, std.sys.Signals } {
     let args = std.os.args()
     let socket_path = "/tmp/rt-blood.sock"
+    let socket_mode: u32 = 0o600u32
     let pipe_path = default_pipe_path()
     let service_mode = false
     let sysfs_root = "/sys"
     let mock_mode = false
+    let allow_live_writes = false
     let state_dir = "/tmp/infertuned-state"
 
     let i: u64 = 0u64
     while i < args.len() {
         if args[i] == "--socket" && i + 1u64 < args.len() {
             socket_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if args[i] == "--socket-mode" && i + 1u64 < args.len() {
+            let m = args[i + 1u64]
+            if m == "0660" || m == "660" {
+                socket_mode = 0o660u32
+            } else {
+                socket_mode = 0o600u32
+            }
             i += 2u64
         } else if args[i] == "--pipe" && i + 1u64 < args.len() {
             pipe_path = args[i + 1u64].clone()
@@ -27,6 +37,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc,
         } else if args[i] == "--state-dir" && i + 1u64 < args.len() {
             state_dir = args[i + 1u64].clone()
             i += 2u64
+        } else if args[i] == "--allow-live-writes" {
+            allow_live_writes = true
+            i += 1u64
         } else if args[i] == "--interval-secs" && i + 1u64 < args.len() {
             // Reserved for future telemetry cadence tuning; ignored in v1.0.
             i += 2u64
@@ -48,6 +61,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc,
     }
 
     let ctx = new_dispatch_context(mock_mode, sysfs_root, socket_path, state_dir)
+    ctx.allow_live_writes = allow_live_writes
+    ctx.socket_mode = socket_mode
     ctx.start_ns = std.sys.Clock.now()
 
     let store = new_state_store(state_dir)

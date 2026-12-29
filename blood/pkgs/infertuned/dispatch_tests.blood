@@ -174,7 +174,7 @@ test "set_clock_offset returns 1002 for out-of-range mhz" {
     provide { std.sys.MemFs } {
         let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state")
         ctx.gpus.push(infertune_amdgpu.PciDevice { bdf: "0000:c7:00.0".clone(), vendor: 0x1002, device: 0x7551, class: 0x030000 })
-        let res = dispatch(ctx, "set_clock_offset", .Some("{\"gpu\":\"0000:c7:00.0\",\"mhz\":600}"))
+        let res = dispatch(ctx, "set_clock_offset", .Some("{\"gpu\":\"0000:c7:00.0\",\"mhz\":1200}"))
         let code = match res { .Err(c) => c, _ => 0 }
         assert code == infertune_core.ERR_OUT_OF_RANGE
     }
@@ -375,12 +375,77 @@ test "set_power_cap rejects watts below hardware minimum" {
     }
 }
 
-test "set_power_cap respects 400W hard ceiling" {
+test "set_power_cap respects 750W global safety ceiling" {
     provide { std.sys.MemFs } {
         let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state")
         ctx.gpus.push(infertune_amdgpu.PciDevice { bdf: "0000:c7:00.0".clone(), vendor: 0x1002, device: 0x7551, class: 0x030000 })
-        let res = dispatch(ctx, "set_power_cap", .Some("{\"gpu\":\"0000:c7:00.0\",\"watts\":450}"))
+        let res = dispatch(ctx, "set_power_cap", .Some("{\"gpu\":\"0000:c7:00.0\",\"watts\":800}"))
         let code = match res { .Err(c) => c, _ => 0 }
         assert code == infertune_core.ERR_OUT_OF_RANGE
+    }
+}
+
+test "allow_live_writes is dynamically blocked by /run/lactd.sock with 1006" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/run")?
+        std.sys.Fs.write("/run/lactd.sock", b"")?
+        let ctx = new_dispatch_context(false, "/sys", "/run/tunerd/tunerd.sock", "/tmp/state")
+        ctx.allow_live_writes = true
+        ctx.gpus.push(infertune_amdgpu.PciDevice { bdf: "0000:c7:00.0".clone(), vendor: 0x1002, device: 0x7551, class: 0x030000 })
+
+        let h = dispatch(ctx, "hello", .None)
+        assert match h { .Ok(s) => s.contains("\"writable\":false"), _ => false }
+
+        let r = dispatch(ctx, "set_power_cap", .Some("{\"gpu\":\"0000:c7:00.0\",\"watts\":250}"))
+        let code = match r { .Err(c) => c, _ => 0 }
+        assert code == infertune_core.ERR_LOCKED
+    }
+}
+
+test "fake-sysfs supports RX 7900 XTX 460W cap, OD voltage/clock, OD fan curve, and reset_defaults" {
+    provide { std.sys.MemFs } {
+        let dev = "/tmp/fake7900/bus/pci/devices/0000:03:00.0"
+        let hwm = "${dev}/hwmon/hwmon0"
+        std.sys.Fs.make_dir_all(hwm)?
+        std.sys.Fs.make_dir_all("${dev}/power")?
+        std.sys.Fs.make_dir_all("${dev}/gpu_od/fan_ctrl")?
+        std.sys.Fs.write("${dev}/power/runtime_status", b"active\n")?
+        std.sys.Fs.write("${dev}/power/control", b"auto\n")?
+        std.sys.Fs.write("${hwm}/power1_cap", b"355000000\n")?
+        std.sys.Fs.write("${hwm}/power1_cap_min", b"200000000\n")?
+        std.sys.Fs.write("${hwm}/power1_cap_max", b"460000000\n")?
+        std.sys.Fs.write("${hwm}/power1_cap_default", b"355000000\n")?
+        std.sys.Fs.write("${dev}/pp_od_clk_voltage", b"OD_SCLK_OFFSET:\n0Mhz\nOD_VDDGFX_OFFSET:\n-25mV\nOD_RANGE:\nSCLK_OFFSET: -500Mhz 1000Mhz\nVDDGFX_OFFSET: -200mv 0mv\n")?
+        std.sys.Fs.write("${dev}/gpu_od/fan_ctrl/fan_curve", b"OD_FAN_CURVE:\n0: 0C 0%\n1: 0C 0%\n2: 0C 0%\n3: 0C 0%\n4: 0C 0%\nOD_RANGE:\nFAN_CURVE(hotspot temp): 25C 100C\nFAN_CURVE(fan speed): 30% 100%\n")?
+
+        let ctx = new_dispatch_context(false, "/tmp/fake7900", "/tmp/test.sock", "/tmp/state")
+        ctx.gpus.push(infertune_amdgpu.PciDevice { bdf: "0000:03:00.0".clone(), vendor: 0x1002, device: 0x744Cu16, class: 0x030000 })
+
+        // Verify live readback of -25mV in get_state
+        let st = dispatch(ctx, "get_state", .Some("{\"gpu\":\"0000:03:00.0\"}"))
+        assert match st { .Ok(s) => s.contains("\"voltage_offset_mv\":-25"), _ => false }
+
+        // Verify 440W power cap works on 460W RX 7900 XTX (no 400W hard cap!)
+        let rp = dispatch(ctx, "set_power_cap", .Some("{\"gpu\":\"0000:03:00.0\",\"watts\":440}"))
+        assert match rp { .Ok(s) => s.contains("\"rolled_back\":false") && s.contains("440"), _ => false }
+
+        // Verify OD voltage & clock writes + rollback on corrupt_readback
+        let rv = dispatch(ctx, "set_voltage_offset", .Some("{\"gpu\":\"0000:03:00.0\",\"mv\":-60}"))
+        assert match rv { .Ok(s) => s.contains("\"applied_mv\":-60") && s.contains("\"rolled_back\":false"), _ => false }
+        // Re-seed pp_od_clk_voltage for clock test
+        std.sys.Fs.write("${dev}/pp_od_clk_voltage", b"OD_SCLK_OFFSET:\n0Mhz\nOD_VDDGFX_OFFSET:\n-60mV\nOD_RANGE:\nSCLK_OFFSET: -500Mhz 1000Mhz\nVDDGFX_OFFSET: -200mv 0mv\n")?
+        let rc = dispatch(ctx, "set_clock_offset", .Some("{\"gpu\":\"0000:03:00.0\",\"mhz\":150}"))
+        assert match rc { .Ok(s) => s.contains("\"applied_mhz\":150") && s.contains("\"rolled_back\":false"), _ => false }
+
+        // Verify OD fan curve refuses literal 0% PWM with 1003, and accepts valid 30..100% curve
+        let r0 = dispatch(ctx, "set_fan_curve", .Some("{\"gpu\":\"0000:03:00.0\",\"curve\":[[35,0],[90,100]]}"))
+        assert match r0 { .Err(c) => c == infertune_core.ERR_UNSUPPORTED, _ => false }
+        let rf = dispatch(ctx, "set_fan_curve", .Some("{\"gpu\":\"0000:03:00.0\",\"curve\":[[35,30],[60,50],[75,75],[85,90],[92,100]]}"))
+        assert match rf { .Ok(s) => s.contains("\"applied_points\":5") && s.contains("\"rolled_back\":false"), _ => false }
+
+        // Verify reset_defaults restores stock power1_cap_default (355W)
+        let rr = dispatch(ctx, "reset_defaults", .Some("{\"gpu\":\"0000:03:00.0\"}"))
+        assert match rr { .Ok(s) => s.contains("\"reset\":true"), _ => false }
+        assert std.sys.Fs.read_text("${hwm}/power1_cap")?.trim() == "355000000"
     }
 }

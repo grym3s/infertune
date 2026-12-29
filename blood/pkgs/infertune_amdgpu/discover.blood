@@ -150,20 +150,80 @@ pub fn map_bdf_to_drm(sysfs_root: str, bdf: str) -> Option<str> needs { std.sys.
     fallback
 }
 
-// Determine if a GPU is an iGPU based on device ID.
+// Determine if a GPU is an integrated APU based on known AMD APU PCI device IDs.
 pub fn is_igpu_device(device_id: u16) -> bool {
-    device_id == IGPU_DEVICE
+    device_id == IGPU_DEVICE ||      // 0x1586 Strix Halo (8060S / 8050S)
+        device_id == 0x150Eu16 ||    // Strix Point (890M / 880M)
+        device_id == 0x15BFu16 ||    // Phoenix / Hawk Point (780M / 760M)
+        device_id == 0x1900u16 ||    // Hawk Point (780M)
+        device_id == 0x1681u16 ||    // Rembrandt (680M / 660M)
+        device_id == 0x164Eu16 ||    // Raphael (Ryzen 7000 iGPU)
+        device_id == 0x13C0u16 ||    // Granite Ridge (Ryzen 9000 iGPU)
+        device_id == 0x1638u16 ||    // Cezanne / Barcelo Vega iGPU
+        device_id == 0x1636u16 ||    // Renoir Vega iGPU
+        device_id == 0x15D8u16 ||    // Picasso Vega iGPU
+        device_id == 0x15DDu16 ||    // Raven Ridge Vega iGPU
+        device_id == 0x15E7u16       // Barcelo iGPU
 }
 
-// Get human-readable product name for a device ID.
+// Format a PCI device ID as 0xXXXX for clean fallback naming.
+priv fn format_dev_hex(v: u16) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    out.push_str("0x")
+    out.push_byte(digits.byte(((v >> 12) & 0x000Fu16).to_u64()))
+    out.push_byte(digits.byte(((v >> 8) & 0x000Fu16).to_u64()))
+    out.push_byte(digits.byte(((v >> 4) & 0x000Fu16).to_u64()))
+    out.push_byte(digits.byte((v & 0x000Fu16).to_u64()))
+    out.to_str() ?? "0x0000"
+}
+
+// Get human-readable product name across RDNA 2/3/4, PRO, Instinct, and Ryzen APU families.
 pub fn card_name_for_device(device_id: u16) -> str {
-    if device_id == R9700_DEVICE {
-        return R9700_NAME
+    match device_id {
+        // RDNA 4 (RX 9000 / AI PRO)
+        0x7551u16 => R9700_NAME,
+        0x7550u16 => "AMD Radeon RX 9070 / 9070 XT",
+        0x7590u16 => "AMD Radeon RX 9060 XT",
+        // RDNA 3 (RX 7000 / PRO W7000)
+        0x744Cu16 => "AMD Radeon RX 7900 XT / XTX",
+        0x7448u16 => "AMD Radeon PRO W7900",
+        0x744Au16 => "AMD Radeon PRO W7800",
+        0x747Eu16 => "AMD Radeon RX 7800 XT / 7700 XT",
+        0x7480u16 => "AMD Radeon RX 7600 / 7600 XT",
+        0x7460u16 => "AMD Radeon PRO W7600",
+        0x7461u16 => "AMD Radeon PRO W7500",
+        // RDNA 2 (RX 6000 / PRO W6000)
+        0x73BFu16 => "AMD Radeon RX 6900 / 6800 Series",
+        0x73AFu16 => "AMD Radeon RX 6900 XT",
+        0x73A5u16 => "AMD Radeon RX 6950 XT",
+        0x73A3u16 => "AMD Radeon PRO W6800",
+        0x73DFu16 => "AMD Radeon RX 6700 / 6750 XT",
+        0x73FFu16 => "AMD Radeon RX 6600 / 6650 XT",
+        0x73EFu16 => "AMD Radeon RX 6500 XT",
+        // Ryzen APUs / iGPUs
+        0x1586u16 => IGPU_NAME,
+        0x150Eu16 => "AMD Radeon 890M / 880M Graphics",
+        0x15BFu16 => "AMD Radeon 780M / 760M Graphics",
+        0x1900u16 => "AMD Radeon 780M Graphics",
+        0x1681u16 => "AMD Radeon 680M / 660M Graphics",
+        0x164Eu16 => "AMD Radeon Graphics (Ryzen 7000 iGPU)",
+        0x13C0u16 => "AMD Radeon Graphics (Ryzen 9000 iGPU)",
+        0x1638u16 => "AMD Radeon Vega Graphics (iGPU)",
+        0x1636u16 => "AMD Radeon Vega Graphics (iGPU)",
+        0x15D8u16 => "AMD Radeon Vega Graphics (iGPU)",
+        0x15DDu16 => "AMD Radeon Vega Graphics (iGPU)",
+        0x15E7u16 => "AMD Radeon Vega Graphics (iGPU)",
+        // CDNA / Instinct
+        0x74A0u16 => "AMD Instinct MI300A",
+        0x74A1u16 => "AMD Instinct MI300X",
+        0x74A2u16 => "AMD Instinct MI308X",
+        0x7408u16 => "AMD Instinct MI250X",
+        0x740Cu16 => "AMD Instinct MI250",
+        0x740Fu16 => "AMD Instinct MI210",
+        0x738Cu16 => "AMD Instinct MI100",
+        _ => "AMD Radeon GPU (${format_dev_hex(device_id)})",
     }
-    if device_id == IGPU_DEVICE {
-        return IGPU_NAME
-    }
-    "Unknown AMD GPU"
 }
 
 // Discover all drm cards and map them to PCI BDFs.

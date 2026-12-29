@@ -72,7 +72,7 @@ pub fn parse_current_clock(content: str) -> Option<u64> {
     .None
 }
 
-// Parsed RDNA3/4 pp_od_clk_voltage capabilities and live bounds (matches rust/crates/infertuned).
+// Parsed RDNA3/4 (and RDNA2) pp_od_clk_voltage capabilities and live bounds.
 @derive(Copy, std.Eq)
 pub struct OdClkVoltageInfo {
     pub vddgfx_offset_range: bool,
@@ -84,6 +84,18 @@ pub struct OdClkVoltageInfo {
     pub sclk_max_mhz: Option<i64>,
     pub current_vddgfx_mv: Option<i64>,
     pub current_sclk_mhz: Option<i64>,
+}
+
+// Parsed gpu_od/fan_ctrl/fan_curve current anchors and hardware OD_RANGE bounds.
+@derive(std.Eq)
+pub struct OdFanCurveInfo {
+    pub points: Vec<Vec<f64>>,
+    pub slots: u64,
+    pub temp_min_c: f64,
+    pub temp_max_c: f64,
+    pub pwm_min_pct: f64,
+    pub pwm_max_pct: f64,
+    pub is_custom_active: bool,
 }
 
 priv fn parse_num_with_unit(token: str, unit_lower: str) -> Option<i64> {
@@ -195,10 +207,86 @@ pub fn parse_od_clk_voltage(content: str) -> OdClkVoltageInfo {
     }
 }
 
+// Parse gpu_od/fan_ctrl/fan_curve text (RDNA3/4 hardware OD fan table).
+pub fn parse_od_fan_curve(content: str) -> OdFanCurveInfo {
+    let points = Vec.new<Vec<f64>>()
+    let slots: u64 = 0u64
+    let temp_min = 25.0
+    let temp_max = 100.0
+    let pwm_min = 30.0
+    let pwm_max = 100.0
+    let any_nonzero = false
+    let section = ""
+
+    for raw in content.lines() {
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        let upper = line.upper()
+        if upper == "OD_FAN_CURVE:" {
+            section = "CURVE"
+            continue
+        }
+        if upper == "OD_RANGE:" {
+            section = "RANGE"
+            continue
+        }
+        if line.ends_with(":") {
+            section = ""
+            continue
+        }
+        if section == "CURVE" {
+            // Format: "0: 35C 30%" or "0: 0C 0%"
+            let toks = Vec.new<str>()
+            for p in line.split(" ") {
+                let t = p.trim()
+                if !t.is_empty() { toks.push(t.clone()) }
+            }
+            if toks.len() >= 3u64 {
+                if parse_num_with_unit(toks[1u64], "c") is .Some(tc) && parse_num_with_unit(toks[2u64], "%") is .Some(pw) {
+                    slots += 1u64
+                    if tc > 0i64 || pw > 0i64 {
+                        any_nonzero = true
+                        let pt = Vec.new<f64>()
+                        pt.push(tc.to_f64())
+                        pt.push(pw.to_f64())
+                        points.push(pt)
+                    }
+                }
+            }
+        } else if section == "RANGE" {
+            if upper.starts_with("FAN_CURVE(HOTSPOT TEMP):") {
+                let colon = try { line.find(":")? } catch { std.NotFound { .. } => line.len() }
+                let rest = line[colon + 1u64..line.len()]
+                if parse_range_pair(rest, "c") is .Some((a, b)) {
+                    temp_min = a.to_f64()
+                    temp_max = b.to_f64()
+                }
+            } else if upper.starts_with("FAN_CURVE(FAN SPEED):") {
+                let colon = try { line.find(":")? } catch { std.NotFound { .. } => line.len() }
+                let rest = line[colon + 1u64..line.len()]
+                if parse_range_pair(rest, "%") is .Some((a, b)) {
+                    pwm_min = a.to_f64()
+                    pwm_max = b.to_f64()
+                }
+            }
+        }
+    }
+
+    OdFanCurveInfo {
+        points: points,
+        slots: if slots > 0u64 { slots } else { 5u64 },
+        temp_min_c: temp_min,
+        temp_max_c: temp_max,
+        pwm_min_pct: pwm_min,
+        pwm_max_pct: pwm_max,
+        is_custom_active: any_nonzero,
+    }
+}
+
 // Derive GpuSupports from device ID and parsed capabilities.
 pub fn derive_supports(device_id: u16, has_od: bool, has_power: bool, has_fan: bool) -> infertune_core.GpuSupports {
-    if device_id == IGPU_DEVICE {
-        // 8060S iGPU: all false (no manual tuning supported)
+    if is_igpu_device(device_id) {
+        // Integrated APU: no manual discrete GPU tuning supported
         return infertune_core.GpuSupports {
             power_cap: false,
             voltage_offset: false,
@@ -207,7 +295,6 @@ pub fn derive_supports(device_id: u16, has_od: bool, has_power: bool, has_fan: b
             runtime_pm: true,
         }
     }
-    // R9700 dGPU: report actual capabilities
     infertune_core.GpuSupports {
         power_cap: has_power,
         voltage_offset: has_od,

@@ -197,3 +197,51 @@ test "mock driver advances tick and updates temps" {
     assert state.tick_count == 1
     assert state.gpus[0].junction_c > initial_temp // Temp rises under load
 }
+
+test "universal AMD PCI IDs and iGPU detection cover RDNA 2/3/4 and Ryzen APUs" {
+    assert card_name_for_device(0x7551u16) == R9700_NAME
+    assert card_name_for_device(0x7550u16).contains("9070")
+    assert card_name_for_device(0x744Cu16).contains("7900")
+    assert card_name_for_device(0x73BFu16).contains("6900")
+    assert card_name_for_device(0x9999u16) == "AMD Radeon GPU (0x9999)"
+
+    assert is_igpu_device(0x1586u16)
+    assert is_igpu_device(0x150Eu16)
+    assert is_igpu_device(0x15BFu16)
+    assert !is_igpu_device(0x7551u16)
+    assert !is_igpu_device(0x744Cu16)
+}
+
+test "parse_od_fan_curve parses live RDNA4 table and OD_RANGE bounds" {
+    let stock = "OD_FAN_CURVE:\n0: 0C 0%\n1: 0C 0%\n2: 0C 0%\n3: 0C 0%\n4: 0C 0%\nOD_RANGE:\nFAN_CURVE(hotspot temp): 25C 100C\nFAN_CURVE(fan speed): 30% 100%\n"
+    let s = parse_od_fan_curve(stock)
+    assert !s.is_custom_active
+    assert s.slots == 5u64
+    assert s.temp_min_c == 25.0 && s.temp_max_c == 100.0
+    assert s.pwm_min_pct == 30.0 && s.pwm_max_pct == 100.0
+
+    let custom = "OD_FAN_CURVE:\n0: 35C 30%\n1: 55C 45%\n2: 72C 70%\n3: 85C 90%\n4: 92C 100%\nOD_RANGE:\nFAN_CURVE(hotspot temp): 25C 100C\nFAN_CURVE(fan speed): 30% 100%\n"
+    let c = parse_od_fan_curve(custom)
+    assert c.is_custom_active
+    assert c.points.len() == 5u64
+    assert c.points[0u64][0u64] == 35.0 && c.points[0u64][1u64] == 30.0
+}
+
+test "live /sys writer refuses writes when lactd.sock exists even with allow_live_writes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/run")?
+        std.sys.Fs.write("/run/lactd.sock", b"")?
+        let w_locked = new_writer("/sys", false)
+        assert !can_write(w_locked)
+        let w_live = new_live_writer("/sys", false, true)
+        assert can_write(w_live)
+        assert can_write_checked(w_live) is .Err(_)
+    }
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sys/bus/pci/devices/0000:c7:00.0")?
+        std.sys.Fs.write("/sys/bus/pci/devices/0000:c7:00.0/pp_od_clk_voltage", b"")?
+        let w_live = new_live_writer("/sys", false, true)
+        assert can_write_checked(w_live) is .Ok(_)
+        assert write_voltage_offset_od(w_live, "/sys/bus/pci/devices/0000:c7:00.0/pp_od_clk_voltage", -50i64) is .Ok(_)
+    }
+}

@@ -1,58 +1,130 @@
 namespace infertune_amdgpu
 
-// Gated HwCap / writer implementation for --mock and fake-sysfs modes.
-// Refuses any write when sysfs_root resolves to /sys.
+// Gated in-place sysfs writer for live amdgpu (/sys with --allow-live-writes + lactd absent),
+// fake-sysfs (/tmp/...), and --mock modes. Never uses atomic temp+rename on /sys.
 
 pub struct SysfsWriter {
     pub sysfs_root: str,
     pub mock_mode: bool,
+    pub allow_live_writes: bool,
 }
 
-// Create a new SysfsWriter. Mock mode allows in-memory mutations.
+// Create a default SysfsWriter (read-only on real /sys; writable on --mock or /tmp fake-sysfs).
 pub fn new_writer(sysfs_root: str, mock: bool) -> SysfsWriter {
     SysfsWriter {
         sysfs_root: sysfs_root.clone(),
         mock_mode: mock,
+        allow_live_writes: false,
     }
 }
 
-// Check if writes are allowed (refuse /sys unless mock).
+// Create a SysfsWriter with explicit live-write opt-in (still blocked if /run/lactd.sock exists).
+pub fn new_live_writer(sysfs_root: str, mock: bool, allow_live: bool) -> SysfsWriter {
+    SysfsWriter {
+        sysfs_root: sysfs_root.clone(),
+        mock_mode: mock,
+        allow_live_writes: allow_live,
+    }
+}
+
+// True when sysfs_root points at the host's live /sys tree.
+pub fn is_live_sysfs_root(sysfs_root: str) -> bool {
+    sysfs_root == "/sys" || sysfs_root.starts_with("/sys/")
+}
+
+// Check static write policy (refuses live /sys unless mock or explicit allow_live_writes).
 pub fn can_write(writer: SysfsWriter) -> bool {
     if writer.mock_mode {
         return true
     }
-    // Refuse if sysfs_root is exactly /sys or starts with /sys/
-    if writer.sysfs_root == "/sys" || writer.sysfs_root.starts_with("/sys/") {
-        return false
+    if is_live_sysfs_root(writer.sysfs_root) {
+        return writer.allow_live_writes
     }
     true
 }
 
-// Write power cap to sysfs (or mock state). Returns Ok(()) on success.
-pub fn write_power_cap(writer: SysfsWriter, path: str, uw: u64) -> Result<(), str> needs { std.sys.Fs } {
+// Full runtime write check: enforces policy AND refuses live /sys writes whenever /run/lactd.sock exists.
+pub fn can_write_checked(writer: SysfsWriter) -> Result<(), str> needs { std.sys.Fs } {
     if !can_write(writer) {
-        return .Err("Writes refused: sysfs_root is /sys and not in mock mode")
+        return .Err("Writes refused: live /sys requires --allow-live-writes")
     }
-    
+    if !writer.mock_mode && is_live_sysfs_root(writer.sysfs_root) {
+        let lactd_active = std.sys.Fs.exists("/run/lactd.sock") catch { std.sys.IoError { .. } => false }
+        if lactd_active {
+            return .Err("Writes refused: lactd.service is active (/run/lactd.sock present)")
+        }
+    }
+    Result<(), str>.Ok(())
+}
+
+// Write ASCII payload in-place via open(.Truncate) + write_all (kernel sysfs requirement).
+pub fn write_sysfs_text(writer: SysfsWriter, path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    can_write_checked(writer)?
     if writer.mock_mode {
-        // In mock mode, just validate the value
+        return Result<(), str>.Ok(())
+    }
+    try {
+        let fd = std.sys.Fs.open(path, .Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+        Result<(), str>.Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err("Failed to write sysfs file ${path}"),
+    }
+}
+
+// Write power cap in microwatts to sysfs (or mock).
+pub fn write_power_cap(writer: SysfsWriter, path: str, uw: u64) -> Result<(), str> needs { std.sys.Fs } {
+    can_write_checked(writer)?
+    if writer.mock_mode {
         let watts = uw / 1_000_000
-        if watts < 100 || watts > 450 {
+        if watts < 50 || watts > 750 {
             return .Err("Power cap out of mock range")
         }
         return Result<(), str>.Ok(())
     }
-    
-    // Fake-sysfs mode: write ASCII microwatts in-place using Fs.open(.Truncate) + Fs.write_all (NOT atomic rename).
-    try {
-        let fd = std.sys.Fs.open(path, .Truncate)?
-        defer std.sys.Fs.close_quiet(move fd)
-        let text = "${std.text.show(uw)}\n"
-        std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
-        return Result<(), str>.Ok(())
-    } catch {
-        std.sys.IoError { .. } => .Err("Failed to write power cap"),
+    write_sysfs_text(writer, path, "${std.text.show(uw)}\n")
+}
+
+// Write RDNA3/4 voltage offset ("vo <mv>\n" then "c\n") to pp_od_clk_voltage.
+pub fn write_voltage_offset_od(writer: SysfsWriter, od_path: str, mv: i64) -> Result<(), str> needs { std.sys.Fs } {
+    write_sysfs_text(writer, od_path, "vo ${std.text.show(mv)}\n")?
+    write_sysfs_text(writer, od_path, "c\n")
+}
+
+// Write RDNA3/4 core clock offset ("s 1 <mhz>\n" then "c\n") to pp_od_clk_voltage.
+pub fn write_clock_offset_od(writer: SysfsWriter, od_path: str, mhz: i64) -> Result<(), str> needs { std.sys.Fs } {
+    write_sysfs_text(writer, od_path, "s 1 ${std.text.show(mhz)}\n")?
+    write_sysfs_text(writer, od_path, "c\n")
+}
+
+// Write RDNA3/4 OD hardware fan table ("<idx> <temp> <pwm>\n" per anchor, then "c\n").
+pub fn write_fan_curve_od(writer: SysfsWriter, curve_path: str, points: Vec<Vec<f64>>) -> Result<(), str> needs { std.sys.Fs } {
+    for i in 0..points.len() {
+        let pt = points[i]
+        if pt.len() >= 2u64 {
+            let t_i = (pt[0u64] + 0.5).to_i64()
+            let p_i = (pt[1u64] + 0.5).to_i64()
+            write_sysfs_text(writer, curve_path, "${std.text.show(i)} ${std.text.show(t_i)} ${std.text.show(p_i)}\n")?
+        }
     }
+    write_sysfs_text(writer, curve_path, "c\n")
+}
+
+// Reset RDNA3/4 OD hardware fan table back to firmware control ("r\n").
+pub fn reset_fan_curve_od(writer: SysfsWriter, curve_path: str) -> Result<(), str> needs { std.sys.Fs } {
+    write_sysfs_text(writer, curve_path, "r\n")
+}
+
+// Write legacy hwmon pwm1_enable (1 = manual, 2 = automatic firmware).
+pub fn write_pwm_enable(writer: SysfsWriter, enable_path: str, mode_code: i64) -> Result<(), str> needs { std.sys.Fs } {
+    write_sysfs_text(writer, enable_path, "${std.text.show(mode_code)}\n")
+}
+
+// Write legacy hwmon pwm1 duty (0..255).
+pub fn write_pwm_raw(writer: SysfsWriter, pwm_path: str, raw: i64) -> Result<(), str> needs { std.sys.Fs } {
+    let clamped = if raw < 0i64 { 0i64 } else if raw > 255i64 { 255i64 } else { raw }
+    write_sysfs_text(writer, pwm_path, "${std.text.show(clamped)}\n")
 }
 
 // Read back power cap from sysfs (or mock state).
@@ -62,16 +134,7 @@ pub fn read_power_cap(writer: SysfsWriter, path: str) -> Option<u64> needs { std
         if content.is_empty() {
             return .None
         }
-        // Parse as u64
-        let val: u64 = 0
-        for i in 0..content.len() {
-            let c = content.byte(i)
-            if c < b"0"[0] || c > b"9"[0] {
-                return .None
-            }
-            val = val * 10 + (c - b"0"[0]).to_u64()
-        }
-        .Some(val)
+        parse_u64(content)
     } catch {
         std.sys.IoError { .. } => .None,
         std.Malformed { .. } => .None,
@@ -81,12 +144,10 @@ pub fn read_power_cap(writer: SysfsWriter, path: str) -> Option<u64> needs { std
 // Implement HwCap trait for SysfsWriter.
 impl infertune_core.HwCap for SysfsWriter {
     pub fn read(hw: SysfsWriter) -> Option<(u64, u64, u64)> {
-        // Return (current_uw, min_uw, max_uw)
-        // For mock: (300_000_000, 100_000_000, 450_000_000)
         if hw.mock_mode {
             .Some((300_000_000, 100_000_000, 450_000_000))
         } else {
-            .None // Real sysfs read would go here
+            .None
         }
     }
     

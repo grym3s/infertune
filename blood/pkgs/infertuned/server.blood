@@ -153,7 +153,7 @@ priv fn handle_frame(
 pub fn serve_socket(socket_path: str, mut ctx: DispatchContext) -> std.Result<(), str> needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Signals } {
     std.os.unlink_quiet(socket_path)
 
-    let listener_res: Result<std.os.Fd, std.os.Errno> = try { .Ok(std.os.unix_listen_with_mode(socket_path, 64, 0o600u32)?) } catch { std.os.Errno { code } => .Err(std.os.Errno { code }) }
+    let listener_res: Result<std.os.Fd, std.os.Errno> = try { .Ok(std.os.unix_listen_with_mode(socket_path, 64, ctx.socket_mode)?) } catch { std.os.Errno { code } => .Err(std.os.Errno { code }) }
     let .Ok(listener) = listener_res else {
         return .Err("failed to listen on UNIX socket")
     }
@@ -387,7 +387,11 @@ pub fn serve_socket(socket_path: str, mut ctx: DispatchContext) -> std.Result<()
         subs = SubscriptionTable { subs: updated_subs }
     }
 
-    // Clean shutdown: close all clients, poller, signal watcher, and unlink socket.
+    // Clean shutdown: restore firmware fan control on awake live GPUs (SAFETY.md S4),
+    // close all clients, poller, signal watcher, and unlink socket.
+    if ctx.allow_live_writes {
+        restore_fans_on_shutdown(ctx)
+    }
     for i in 0..clients.len() {
         if !clients[i].closed {
             close_raw_fd(mut poller, clients[i].raw_fd)

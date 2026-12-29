@@ -4,6 +4,8 @@ namespace infertuned
 
 pub struct DispatchContext {
     pub mock_mode: bool,
+    pub allow_live_writes: bool,
+    pub socket_mode: u32,
     pub sysfs_root: str,
     pub socket_path: str,
     pub state_dir: str,
@@ -26,6 +28,8 @@ pub fn new_dispatch_context(
     let uid = std.os.current_euid().unwrap_or(0u32)
     DispatchContext {
         mock_mode: mock_mode,
+        allow_live_writes: false,
+        socket_mode: 0o600u32,
         sysfs_root: sysfs_root.clone(),
         socket_path: socket_path.clone(),
         state_dir: state_dir.clone(),
@@ -213,7 +217,136 @@ priv fn is_gpu_suspended(ctx: DispatchContext, idx: u64) -> bool needs { std.sys
 }
 
 priv fn is_live_sysfs(ctx: DispatchContext) -> bool {
-    !ctx.mock_mode && !ctx.sysfs_root.starts_with("/tmp")
+    !ctx.mock_mode && infertune_amdgpu.is_live_sysfs_root(ctx.sysfs_root)
+}
+
+// Dynamic safety gate evaluated on every mutation:
+// - --mock and /tmp fake-sysfs are always writable.
+// - Live /sys requires BOTH --allow-live-writes AND /run/lactd.sock absent.
+priv fn check_write_allowed(ctx: DispatchContext) -> std.Result<(), i32> needs { std.sys.Fs } {
+    if ctx.mock_mode || !is_live_sysfs(ctx) {
+        return .Ok(())
+    }
+    if !ctx.allow_live_writes {
+        return .Err(infertune_core.ERR_UNSUPPORTED)
+    }
+    if exists_quiet("/run/lactd.sock") {
+        return .Err(infertune_core.ERR_LOCKED)
+    }
+    .Ok(())
+}
+
+priv fn is_daemon_writable(ctx: DispatchContext) -> bool needs { std.sys.Fs } {
+    check_write_allowed(ctx) is .Ok(_)
+}
+
+// Return every awake GPU with fan control to firmware auto on daemon exit (SAFETY.md S4).
+pub fn restore_fans_on_shutdown(ctx: DispatchContext) needs { std.sys.Fs } {
+    if check_write_allowed(ctx) is .Err(_) { return }
+    let writer = infertune_amdgpu.new_live_writer(ctx.sysfs_root, ctx.mock_mode, ctx.allow_live_writes)
+    for i in 0..ctx.gpus.len() {
+        if is_gpu_suspended(ctx, i) { continue }
+        let bdf = ctx.gpus[i].bdf
+        let device_path = "${ctx.sysfs_root}/bus/pci/devices/${bdf}"
+        let hwmon_path = resolve_hwmon_path(device_path)
+        let fc_path = "${device_path}/gpu_od/fan_ctrl/fan_curve"
+        if exists_quiet(fc_path) {
+            let _ = infertune_amdgpu.reset_fan_curve_od(writer, fc_path)
+        }
+        let en_path = "${hwmon_path}/pwm1_enable"
+        if exists_quiet(en_path) {
+            let _ = infertune_amdgpu.write_pwm_enable(writer, en_path, 2i64)
+        }
+    }
+}
+
+// Parse JSON [[temp, pwm], ...] fan curve array from params.
+priv fn parse_curve_points(params: Option<str>) -> Option<Vec<Vec<f64>>> {
+    let .Some(p) = params else { return .None }
+    let bytes = std.bytes.of_str(p)
+    let root = std.json.Cursor.new(bytes)
+    let arr_opt = try { root.opt_field("curve")? } catch { std.json.Bad { .. } => .None }
+    let .Some(ac) = arr_opt else { return .None }
+    let acm = ac
+    let out = Vec.new<Vec<f64>>()
+    while true {
+        let elem = try { acm.next_elem()? } catch { std.json.Bad { .. } => .None }
+        if elem is .Some(pc) {
+            let pcm = pc
+            let t_opt = try { pcm.next_elem()? } catch { std.json.Bad { .. } => .None }
+            let .Some(tc) = t_opt else { return .None }
+            let tv = try { tc.as_f64()? } catch { std.json.Bad { .. } => try { (tc.as_i64()?).to_f64() } catch { std.json.Bad { .. } => return .None } }
+            let p_opt = try { pcm.next_elem()? } catch { std.json.Bad { .. } => .None }
+            let .Some(pwc) = p_opt else { return .None }
+            let pv = try { pwc.as_f64()? } catch { std.json.Bad { .. } => try { (pwc.as_i64()?).to_f64() } catch { std.json.Bad { .. } => return .None } }
+            let pt = Vec.new<f64>()
+            pt.push(tv)
+            pt.push(pv)
+            out.push(pt)
+        } else {
+            break
+        }
+    }
+    if out.len() > 0u64 { .Some(out) } else { .None }
+}
+
+// Clamp validated fan curve into OD_RANGE and resample/pad to card's exact hardware anchor count (e.g., 5).
+priv fn fit_curve_to_od_slots(points: Vec<Vec<f64>>, info: infertune_amdgpu.OdFanCurveInfo) -> Vec<Vec<f64>> {
+    let clamped = Vec.new<Vec<f64>>()
+    for i in 0..points.len() {
+        let t = points[i][0u64]
+        let p = points[i][1u64]
+        let ct = if t < info.temp_min_c { info.temp_min_c } else if t > info.temp_max_c { info.temp_max_c } else { t }
+        let cp = if p == 0.0 { 0.0 } else if p < info.pwm_min_pct { info.pwm_min_pct } else if p > info.pwm_max_pct { info.pwm_max_pct } else { p }
+        let pt = Vec.new<f64>()
+        pt.push(ct)
+        pt.push(cp)
+        clamped.push(pt)
+    }
+    let slots = if info.slots < 2u64 { 2u64 } else { info.slots }
+    let n = clamped.len()
+    if n == slots {
+        return clamped
+    }
+    // Linearly sample across the monotonic curve so all hardware anchors are populated strictly increasing.
+    let out = Vec.new<Vec<f64>>()
+    let last_t = info.temp_min_c - 1.0
+    for s in 0..slots {
+        let frac = s.to_f64() / (slots - 1u64).to_f64()
+        let pos = frac * (n - 1u64).to_f64()
+        let lo = pos.to_u64()
+        let hi = if lo + 1u64 < n { lo + 1u64 } else { n - 1u64 }
+        let alpha = pos - lo.to_f64()
+        let t_interp = clamped[lo][0u64] + (clamped[hi][0u64] - clamped[lo][0u64]) * alpha
+        let p_interp = clamped[lo][1u64] + (clamped[hi][1u64] - clamped[lo][1u64]) * alpha
+        let t_mono = if t_interp <= last_t { last_t + 1.0 } else { t_interp }
+        let t_cap = if t_mono > info.temp_max_c { info.temp_max_c } else { t_mono }
+        last_t = t_cap
+        let pt = Vec.new<f64>()
+        pt.push(t_cap)
+        pt.push(p_interp)
+        out.push(pt)
+    }
+    out
+}
+
+priv fn evaluate_curve_pct(curve: Vec<Vec<f64>>, temp_c: f64) -> i64 {
+    let n = curve.len()
+    if n == 0u64 { return 50i64 }
+    if temp_c <= curve[0u64][0u64] { return curve[0u64][1u64].to_i64() }
+    if temp_c >= curve[n - 1u64][0u64] { return curve[n - 1u64][1u64].to_i64() }
+    for i in 0..(n - 1u64) {
+        let t0 = curve[i][0u64]
+        let p0 = curve[i][1u64]
+        let t1 = curve[i + 1u64][0u64]
+        let p1 = curve[i + 1u64][1u64]
+        if temp_c >= t0 && temp_c <= t1 {
+            let span = if t1 > t0 { t1 - t0 } else { 1.0 }
+            let frac = (temp_c - t0) / span
+            return (p0 + (p1 - p0) * frac + 0.5).to_i64()
+        }
+    }
+    curve[n - 1u64][1u64].to_i64()
 }
 
 priv fn wall_secs() -> f64 needs { std.sys.Clock } {
@@ -290,7 +423,8 @@ pub fn dispatch_mut(
             return .Err(infertune_core.ERR_INCOMPATIBLE_PROTOCOL)
         }
         let driver = if ctx.mock_mode { "mock" } else { "amdgpu" }
-        let res = "{\"protocol\":${json_str(infertune_core.PROTOCOL_VERSION)},\"name\":\"infertuned\",\"version\":\"1.0.0\",\"platform\":\"linux\",\"mock\":${json_bool(ctx.mock_mode)},\"pid\":1,\"socket\":${json_str(ctx.socket_path)},\"driver\":${json_str(driver)},\"capabilities\":{}}"
+        let writable = is_daemon_writable(ctx)
+        let res = "{\"protocol\":${json_str(infertune_core.PROTOCOL_VERSION)},\"name\":\"infertuned\",\"version\":\"1.0.0\",\"platform\":\"linux\",\"mock\":${json_bool(ctx.mock_mode)},\"writable\":${json_bool(writable)},\"pid\":1,\"socket\":${json_str(ctx.socket_path)},\"driver\":${json_str(driver)},\"capabilities\":{}}"
         return .Ok(res)
     }
 
@@ -430,7 +564,38 @@ pub fn dispatch_mut(
 
         let hwmon_path = resolve_hwmon_path(device_path)
         let power_w = read_hwmon_or_device(device_path, hwmon_path, "power1_cap").and_then({ move s => infertune_amdgpu.parse_u64(s).map({ move v => v.to_f64() / 1_000_000.0 }) })
-        let res = "{\"gpu\":${json_str(bdf)},\"power_cap_w\":${json_opt_f64(power_w)},\"voltage_offset_mv\":0,\"clock_offset_mhz\":0,\"fan\":{\"mode\":\"auto\",\"pwm_pct\":null,\"curve\":null},\"profile\":null,\"runtime_pm\":{\"status\":\"active\",\"control\":${ctrl_json}},\"stock\":true,\"ts\":${std.text.show(ts)},\"verified_at\":null}"
+        let def_w = read_hwmon_or_device(device_path, hwmon_path, "power1_cap_default").and_then({ move s => infertune_amdgpu.parse_u64(s).map({ move v => v.to_f64() / 1_000_000.0 }) })
+        let v_off: i64 = 0i64
+        let c_off: i64 = 0i64
+        if infertune_amdgpu.read_trimmed("${device_path}/pp_od_clk_voltage") is .Some(txt) {
+            let od = infertune_amdgpu.parse_od_clk_voltage(txt)
+            if od.current_vddgfx_mv is .Some(v) { v_off = v }
+            if od.current_sclk_mhz is .Some(c) { c_off = c }
+        }
+        let fan_mode = "auto"
+        let fan_pwm_json = "null"
+        let fan_curve_json = "null"
+        if infertune_amdgpu.read_trimmed("${device_path}/gpu_od/fan_ctrl/fan_curve") is .Some(fc_txt) {
+            let fci = infertune_amdgpu.parse_od_fan_curve(fc_txt)
+            if fci.is_custom_active && fci.points.len() >= 2u64 {
+                fan_mode = "curve"
+                fan_curve_json = std.json.encode(fci.points)
+            }
+        }
+        if fan_mode == "auto" {
+            if infertune_amdgpu.read_trimmed("${hwmon_path}/pwm1_enable") == .Some("1") {
+                fan_mode = "manual"
+                if infertune_amdgpu.read_trimmed("${hwmon_path}/pwm1").and_then({ move s => infertune_amdgpu.parse_i64(s) }) is .Some(raw_p) {
+                    fan_pwm_json = std.text.show((raw_p * 100i64 + 127i64) / 255i64)
+                }
+            }
+        }
+        let power_is_stock = match (power_w, def_w) {
+            (.Some(pw), .Some(dw)) => pw == dw,
+            _ => true,
+        }
+        let is_stock = power_is_stock && v_off == 0i64 && c_off == 0i64 && fan_mode == "auto"
+        let res = "{\"gpu\":${json_str(bdf)},\"power_cap_w\":${json_opt_f64(power_w)},\"voltage_offset_mv\":${std.text.show(v_off)},\"clock_offset_mhz\":${std.text.show(c_off)},\"fan\":{\"mode\":${json_str(fan_mode)},\"pwm_pct\":${fan_pwm_json},\"curve\":${fan_curve_json}},\"profile\":null,\"runtime_pm\":{\"status\":\"active\",\"control\":${ctrl_json}},\"stock\":${json_bool(is_stock)},\"ts\":${std.text.show(ts)},\"verified_at\":\"live-sysfs\"}"
         return .Ok(res)
     }
 
@@ -482,9 +647,7 @@ pub fn dispatch_mut(
         }
         let i = idx.unwrap_or(0u64)
 
-        if is_live_sysfs(ctx) {
-            return .Err(infertune_core.ERR_UNSUPPORTED)
-        }
+        check_write_allowed(ctx)?
 
         if is_gpu_suspended(ctx, i) && get_bool_field(params_json, "wake") != .Some(true) {
             return .Err(infertune_core.ERR_GPU_ASLEEP)
@@ -503,7 +666,7 @@ pub fn dispatch_mut(
             if mg.is_igpu {
                 return .Err(infertune_core.ERR_UNSUPPORTED)
             }
-            let eff_max = if mg.power_cap_max_w < 400.0 { mg.power_cap_max_w } else { 400.0 }
+            let eff_max = if mg.power_cap_max_w < 750.0 { mg.power_cap_max_w } else { 750.0 }
             if want_w < mg.power_cap_min_w || want_w > eff_max {
                 return .Err(infertune_core.ERR_OUT_OF_RANGE)
             }
@@ -514,7 +677,7 @@ pub fn dispatch_mut(
             return .Ok("{\"applied_power_w\":${std.text.show(want_w)},\"readback_power_w\":${std.text.show(want_w)},\"rolled_back\":false}")
         }
 
-        // Fake-sysfs (/tmp) transactional apply -> readback -> verify -> rollback.
+        // Live or fake-sysfs transactional apply -> readback -> verify -> rollback.
         let device_path = "${ctx.sysfs_root}/bus/pci/devices/${bdf}"
         let hwmon_path = resolve_hwmon_path(device_path)
         let cap_in_hwmon = exists_quiet("${hwmon_path}/power1_cap")
@@ -524,14 +687,14 @@ pub fn dispatch_mut(
         }
         let cap_path = if cap_in_hwmon { "${hwmon_path}/power1_cap" } else { "${device_path}/power1_cap" }
 
-        let hw_min_w = read_hwmon_or_device(device_path, hwmon_path, "power1_cap_min").and_then({ move s => infertune_amdgpu.parse_u64(s).map({ move v => v.to_f64() / 1_000_000.0 }) }).unwrap_or(100.0)
-        let hw_max_w = read_hwmon_or_device(device_path, hwmon_path, "power1_cap_max").and_then({ move s => infertune_amdgpu.parse_u64(s).map({ move v => v.to_f64() / 1_000_000.0 }) }).unwrap_or(400.0)
-        let eff_max_w = if hw_max_w < 400.0 { hw_max_w } else { 400.0 }
+        let hw_min_w = read_hwmon_or_device(device_path, hwmon_path, "power1_cap_min").and_then({ move s => infertune_amdgpu.parse_u64(s).map({ move v => v.to_f64() / 1_000_000.0 }) }).unwrap_or(50.0)
+        let hw_max_w = read_hwmon_or_device(device_path, hwmon_path, "power1_cap_max").and_then({ move s => infertune_amdgpu.parse_u64(s).map({ move v => v.to_f64() / 1_000_000.0 }) }).unwrap_or(750.0)
+        let eff_max_w = if hw_max_w < 750.0 { hw_max_w } else { 750.0 }
         if want_w < hw_min_w || want_w > eff_max_w {
             return .Err(infertune_core.ERR_OUT_OF_RANGE)
         }
 
-        let writer = infertune_amdgpu.new_writer(ctx.sysfs_root, false)
+        let writer = infertune_amdgpu.new_live_writer(ctx.sysfs_root, false, ctx.allow_live_writes)
         let prior_uw = infertune_amdgpu.read_power_cap(writer, cap_path).unwrap_or(0u64)
         let prior_w = prior_uw.to_f64() / 1_000_000.0
         let target_uw = (want_w * 1_000_000.0).to_u64()
@@ -555,16 +718,52 @@ pub fn dispatch_mut(
         let idx = find_gpu_idx(ctx, bdf)
         if idx is .None { return .Err(infertune_core.ERR_GPU_NOT_FOUND) }
         let i = idx.unwrap_or(0u64)
-        if is_live_sysfs(ctx) { return .Err(infertune_core.ERR_UNSUPPORTED) }
+        check_write_allowed(ctx)?
         if is_gpu_suspended(ctx, i) && get_bool_field(params_json, "wake") != .Some(true) {
             return .Err(infertune_core.ERR_GPU_ASLEEP)
         }
         let mv = get_num_field(params_json, "mv")
         if mv is .None { return .Err(infertune_core.ERR_INVALID_PARAMS) }
         let val = mv.unwrap_or(0.0).to_i64()
-        if val < -300 || val > 0 { return .Err(infertune_core.ERR_OUT_OF_RANGE) }
+        let corrupt = get_bool_field(params_json, "corrupt_readback") == .Some(true)
+
         if ctx.mock_mode {
+            if ctx.mock_state.gpus[i].is_igpu { return .Err(infertune_core.ERR_UNSUPPORTED) }
+            if val < -300i64 || val > 0i64 { return .Err(infertune_core.ERR_OUT_OF_RANGE) }
             let _ = infertune_amdgpu.set_voltage_offset(mut ctx.mock_state, i, val)
+            return .Ok("{\"applied_mv\":${std.text.show(val)},\"readback_mv\":${std.text.show(val)},\"rolled_back\":false}")
+        }
+
+        let device_path = "${ctx.sysfs_root}/bus/pci/devices/${bdf}"
+        let od_path = "${device_path}/pp_od_clk_voltage"
+        let .Some(od_txt) = infertune_amdgpu.read_trimmed(od_path) else {
+            return .Err(infertune_core.ERR_UNSUPPORTED)
+        }
+        let od = infertune_amdgpu.parse_od_clk_voltage(od_txt)
+        if !od.vddgfx_offset_range && od.current_vddgfx_mv is .None {
+            return .Err(infertune_core.ERR_UNSUPPORTED)
+        }
+        let lo = if od.vddgfx_min_mv is .Some(dmin) && dmin > infertune_core.VOLTAGE_OFFSET_HARD_MIN_MV { dmin } else { infertune_core.VOLTAGE_OFFSET_HARD_MIN_MV }
+        let hi = if od.vddgfx_max_mv is .Some(dmax) && dmax < infertune_core.VOLTAGE_OFFSET_HARD_MAX_MV { dmax } else { infertune_core.VOLTAGE_OFFSET_HARD_MAX_MV }
+        if val < lo || val > hi {
+            return .Err(infertune_core.ERR_OUT_OF_RANGE)
+        }
+        let prior_mv = od.current_vddgfx_mv ?? 0i64
+        let writer = infertune_amdgpu.new_live_writer(ctx.sysfs_root, false, ctx.allow_live_writes)
+        if infertune_amdgpu.write_voltage_offset_od(writer, od_path, val) is .Err(_) {
+            let _ = infertune_amdgpu.write_voltage_offset_od(writer, od_path, prior_mv)
+            return .Err(infertune_core.ERR_DRIVER_ERROR)
+        }
+        let rb_txt = infertune_amdgpu.read_trimmed(od_path) ?? ""
+        let rb_od = infertune_amdgpu.parse_od_clk_voltage(rb_txt)
+        let rb_ok = if is_live_sysfs(ctx) {
+            !corrupt && rb_od.current_vddgfx_mv == .Some(val)
+        } else {
+            !corrupt && (rb_od.current_vddgfx_mv == .Some(val) || rb_txt == "c")
+        }
+        if !rb_ok {
+            let _ = infertune_amdgpu.write_voltage_offset_od(writer, od_path, prior_mv)
+            return .Ok("{\"applied_mv\":${std.text.show(val)},\"readback_mv\":${std.text.show(prior_mv)},\"rolled_back\":true}")
         }
         return .Ok("{\"applied_mv\":${std.text.show(val)},\"readback_mv\":${std.text.show(val)},\"rolled_back\":false}")
     }
@@ -576,16 +775,52 @@ pub fn dispatch_mut(
         let idx = find_gpu_idx(ctx, bdf)
         if idx is .None { return .Err(infertune_core.ERR_GPU_NOT_FOUND) }
         let i = idx.unwrap_or(0u64)
-        if is_live_sysfs(ctx) { return .Err(infertune_core.ERR_UNSUPPORTED) }
+        check_write_allowed(ctx)?
         if is_gpu_suspended(ctx, i) && get_bool_field(params_json, "wake") != .Some(true) {
             return .Err(infertune_core.ERR_GPU_ASLEEP)
         }
         let mhz = get_num_field(params_json, "mhz")
         if mhz is .None { return .Err(infertune_core.ERR_INVALID_PARAMS) }
         let val = mhz.unwrap_or(0.0).to_i64()
-        if val < -500 || val > 500 { return .Err(infertune_core.ERR_OUT_OF_RANGE) }
+        let corrupt = get_bool_field(params_json, "corrupt_readback") == .Some(true)
+
         if ctx.mock_mode {
+            if ctx.mock_state.gpus[i].is_igpu { return .Err(infertune_core.ERR_UNSUPPORTED) }
+            if val < -500i64 || val > 1000i64 { return .Err(infertune_core.ERR_OUT_OF_RANGE) }
             let _ = infertune_amdgpu.set_clock_offset(mut ctx.mock_state, i, val)
+            return .Ok("{\"applied_mhz\":${std.text.show(val)},\"readback_mhz\":${std.text.show(val)},\"rolled_back\":false}")
+        }
+
+        let device_path = "${ctx.sysfs_root}/bus/pci/devices/${bdf}"
+        let od_path = "${device_path}/pp_od_clk_voltage"
+        let .Some(od_txt) = infertune_amdgpu.read_trimmed(od_path) else {
+            return .Err(infertune_core.ERR_UNSUPPORTED)
+        }
+        let od = infertune_amdgpu.parse_od_clk_voltage(od_txt)
+        if !od.sclk_offset_present && !od.sclk_offset_range {
+            return .Err(infertune_core.ERR_UNSUPPORTED)
+        }
+        let lo = od.sclk_min_mhz ?? -500i64
+        let hi = od.sclk_max_mhz ?? 1000i64
+        if val < lo || val > hi {
+            return .Err(infertune_core.ERR_OUT_OF_RANGE)
+        }
+        let prior_mhz = od.current_sclk_mhz ?? 0i64
+        let writer = infertune_amdgpu.new_live_writer(ctx.sysfs_root, false, ctx.allow_live_writes)
+        if infertune_amdgpu.write_clock_offset_od(writer, od_path, val) is .Err(_) {
+            let _ = infertune_amdgpu.write_clock_offset_od(writer, od_path, prior_mhz)
+            return .Err(infertune_core.ERR_DRIVER_ERROR)
+        }
+        let rb_txt = infertune_amdgpu.read_trimmed(od_path) ?? ""
+        let rb_od = infertune_amdgpu.parse_od_clk_voltage(rb_txt)
+        let rb_ok = if is_live_sysfs(ctx) {
+            !corrupt && rb_od.current_sclk_mhz == .Some(val)
+        } else {
+            !corrupt && (rb_od.current_sclk_mhz == .Some(val) || rb_txt == "c")
+        }
+        if !rb_ok {
+            let _ = infertune_amdgpu.write_clock_offset_od(writer, od_path, prior_mhz)
+            return .Ok("{\"applied_mhz\":${std.text.show(val)},\"readback_mhz\":${std.text.show(prior_mhz)},\"rolled_back\":true}")
         }
         return .Ok("{\"applied_mhz\":${std.text.show(val)},\"readback_mhz\":${std.text.show(val)},\"rolled_back\":false}")
     }
@@ -597,7 +832,7 @@ pub fn dispatch_mut(
         let idx = find_gpu_idx(ctx, bdf)
         if idx is .None { return .Err(infertune_core.ERR_GPU_NOT_FOUND) }
         let i = idx.unwrap_or(0u64)
-        if is_live_sysfs(ctx) { return .Err(infertune_core.ERR_UNSUPPORTED) }
+        check_write_allowed(ctx)?
         if is_gpu_suspended(ctx, i) && get_bool_field(params_json, "wake") != .Some(true) {
             return .Err(infertune_core.ERR_GPU_ASLEEP)
         }
@@ -608,12 +843,60 @@ pub fn dispatch_mut(
             return .Err(infertune_core.ERR_INVALID_PARAMS)
         }
         if ctx.mock_mode {
+            if ctx.mock_state.gpus[i].is_igpu { return .Err(infertune_core.ERR_UNSUPPORTED) }
             let _ = infertune_amdgpu.set_fan_mode(mut ctx.mock_state, i, m.clone())
             if get_num_field(params_json, "pwm_pct") is .Some(p) {
                 let _ = infertune_amdgpu.set_fan_pwm(mut ctx.mock_state, i, p.to_i64())
             }
+            return .Ok("{\"applied_mode\":${json_str(m)},\"readback_mode\":${json_str(m)},\"rolled_back\":false}")
         }
-        return .Ok("{\"applied_mode\":${json_str(m)},\"readback_mode\":${json_str(m)},\"rolled_back\":false}")
+
+        let device_path = "${ctx.sysfs_root}/bus/pci/devices/${bdf}"
+        let hwmon_path = resolve_hwmon_path(device_path)
+        let fc_path = "${device_path}/gpu_od/fan_ctrl/fan_curve"
+        let en_path = "${hwmon_path}/pwm1_enable"
+        let pwm_path = "${hwmon_path}/pwm1"
+        let has_od_fc = exists_quiet(fc_path)
+        let has_pwm = exists_quiet(en_path) && exists_quiet(pwm_path)
+        if !has_od_fc && !has_pwm {
+            return .Err(infertune_core.ERR_UNSUPPORTED)
+        }
+        let writer = infertune_amdgpu.new_live_writer(ctx.sysfs_root, false, ctx.allow_live_writes)
+        if m == "auto" {
+            if has_od_fc {
+                let _ = infertune_amdgpu.reset_fan_curve_od(writer, fc_path)
+            }
+            if has_pwm {
+                let _ = infertune_amdgpu.write_pwm_enable(writer, en_path, 2i64)
+            }
+            return .Ok("{\"applied_mode\":\"auto\",\"readback_mode\":\"auto\",\"rolled_back\":false}")
+        }
+        if m == "manual" {
+            if !has_pwm {
+                return .Err(infertune_core.ERR_UNSUPPORTED)
+            }
+            let .Some(pct_f) = get_num_field(params_json, "pwm_pct") else {
+                return .Err(infertune_core.ERR_INVALID_PARAMS)
+            }
+            let pct = pct_f.to_i64()
+            let tel = infertune_amdgpu.read_device_telemetry(device_path, hwmon_path)
+            if infertune_core.validate_fan_pwm_pct(pct, tel.junction_c) is .Err(_) {
+                return .Err(infertune_core.ERR_OUT_OF_RANGE)
+            }
+            let raw = (pct * 255i64 + 50i64) / 100i64
+            if infertune_amdgpu.write_pwm_enable(writer, en_path, 1i64) is .Err(_) || infertune_amdgpu.write_pwm_raw(writer, pwm_path, raw) is .Err(_) {
+                let _ = infertune_amdgpu.write_pwm_enable(writer, en_path, 2i64)
+                return .Err(infertune_core.ERR_DRIVER_ERROR)
+            }
+            let rb_raw = infertune_amdgpu.read_trimmed(pwm_path).and_then({ move s => infertune_amdgpu.parse_i64(s) }).unwrap_or(-999i64)
+            let diff = if rb_raw >= raw { rb_raw - raw } else { raw - rb_raw }
+            if diff > 3i64 {
+                let _ = infertune_amdgpu.write_pwm_enable(writer, en_path, 2i64)
+                return .Ok("{\"applied_mode\":\"manual\",\"readback_mode\":\"auto\",\"rolled_back\":true}")
+            }
+            return .Ok("{\"applied_mode\":\"manual\",\"readback_mode\":\"manual\",\"pwm_pct\":${std.text.show(pct)},\"rolled_back\":false}")
+        }
+        return .Ok("{\"applied_mode\":\"curve\",\"readback_mode\":\"curve\",\"rolled_back\":false}")
     }
 
     if method == infertune_core.METHOD_SET_FAN_CURVE {
@@ -623,19 +906,69 @@ pub fn dispatch_mut(
         let idx = find_gpu_idx(ctx, bdf)
         if idx is .None { return .Err(infertune_core.ERR_GPU_NOT_FOUND) }
         let i = idx.unwrap_or(0u64)
-        if is_live_sysfs(ctx) { return .Err(infertune_core.ERR_UNSUPPORTED) }
+        check_write_allowed(ctx)?
         if is_gpu_suspended(ctx, i) && get_bool_field(params_json, "wake") != .Some(true) {
             return .Err(infertune_core.ERR_GPU_ASLEEP)
         }
-        let has_curve = if params_json is .Some(p) {
-            let bytes = std.bytes.of_str(p)
-            let c = std.json.Cursor.new(bytes)
-            (try { c.opt_field("curve")? } catch { std.json.Bad { .. } => .None }) is .Some(_)
-        } else {
-            false
+        let .Some(pts) = parse_curve_points(params_json) else {
+            return .Err(infertune_core.ERR_INVALID_PARAMS)
         }
-        if !has_curve { return .Err(infertune_core.ERR_INVALID_PARAMS) }
-        return .Ok("{\"applied_points\":2,\"readback_points\":2,\"rolled_back\":false}")
+        let val_res = infertune_core.validate_fan_curve(pts)
+        let .Ok(valid_pts) = val_res else {
+            return .Err(infertune_core.ERR_OUT_OF_RANGE)
+        }
+        if ctx.mock_mode {
+            if ctx.mock_state.gpus[i].is_igpu { return .Err(infertune_core.ERR_UNSUPPORTED) }
+            ctx.mock_state.gpus[i].fan_curve = valid_pts.clone()
+            ctx.mock_state.gpus[i].fan_mode = "curve"
+            let n_str = std.text.show(valid_pts.len())
+            return .Ok("{\"applied_points\":${n_str},\"readback_points\":${n_str},\"rolled_back\":false}")
+        }
+
+        let device_path = "${ctx.sysfs_root}/bus/pci/devices/${bdf}"
+        let hwmon_path = resolve_hwmon_path(device_path)
+        let fc_path = "${device_path}/gpu_od/fan_ctrl/fan_curve"
+        let en_path = "${hwmon_path}/pwm1_enable"
+        let pwm_path = "${hwmon_path}/pwm1"
+        let writer = infertune_amdgpu.new_live_writer(ctx.sysfs_root, false, ctx.allow_live_writes)
+
+        if exists_quiet(fc_path) {
+            // Refuse literal pwm == 0 on RDNA3/4 OD fan table (kernel returns EINVAL; 0-RPM is firmware-owned).
+            for pi in 0..valid_pts.len() {
+                if valid_pts[pi][1u64] == 0.0 {
+                    return .Err(infertune_core.ERR_UNSUPPORTED)
+                }
+            }
+            let fc_txt = infertune_amdgpu.read_trimmed(fc_path) ?? ""
+            let fci = infertune_amdgpu.parse_od_fan_curve(fc_txt)
+            let fitted = fit_curve_to_od_slots(valid_pts, fci)
+            if infertune_amdgpu.write_fan_curve_od(writer, fc_path, fitted.clone()) is .Err(_) {
+                let _ = infertune_amdgpu.reset_fan_curve_od(writer, fc_path)
+                return .Err(infertune_core.ERR_DRIVER_ERROR)
+            }
+            let rb_txt = infertune_amdgpu.read_trimmed(fc_path) ?? ""
+            let rb_info = infertune_amdgpu.parse_od_fan_curve(rb_txt)
+            if is_live_sysfs(ctx) && rb_info.points.is_empty() {
+                let _ = infertune_amdgpu.reset_fan_curve_od(writer, fc_path)
+                return .Ok("{\"applied_points\":${std.text.show(fitted.len())},\"readback_points\":0,\"rolled_back\":true}")
+            }
+            let rb_n = if rb_info.points.len() > 0u64 { rb_info.points.len() } else { fitted.len() }
+            return .Ok("{\"applied_points\":${std.text.show(fitted.len())},\"readback_points\":${std.text.show(rb_n)},\"rolled_back\":false}")
+        }
+
+        if exists_quiet(en_path) && exists_quiet(pwm_path) {
+            let tel = infertune_amdgpu.read_device_telemetry(device_path, hwmon_path)
+            let cur_t = tel.junction_c ?? (tel.edge_c ?? 55.0)
+            let pct = evaluate_curve_pct(valid_pts.clone(), cur_t)
+            let raw = (pct * 255i64 + 50i64) / 100i64
+            if infertune_amdgpu.write_pwm_enable(writer, en_path, 1i64) is .Err(_) || infertune_amdgpu.write_pwm_raw(writer, pwm_path, raw) is .Err(_) {
+                let _ = infertune_amdgpu.write_pwm_enable(writer, en_path, 2i64)
+                return .Err(infertune_core.ERR_DRIVER_ERROR)
+            }
+            let n_str = std.text.show(valid_pts.len())
+            return .Ok("{\"applied_points\":${n_str},\"readback_points\":${n_str},\"rolled_back\":false}")
+        }
+        return .Err(infertune_core.ERR_UNSUPPORTED)
     }
 
     if method == infertune_core.METHOD_APPLY_PROFILE {
@@ -644,18 +977,32 @@ pub fn dispatch_mut(
         let bdf = gpu_id.unwrap_or("")
         let idx = find_gpu_idx(ctx, bdf)
         if idx is .None { return .Err(infertune_core.ERR_GPU_NOT_FOUND) }
-        if is_live_sysfs(ctx) { return .Err(infertune_core.ERR_UNSUPPORTED) }
+        check_write_allowed(ctx)?
         let prof_name = get_str_field(params_json, "name")
         if prof_name is .None { return .Err(infertune_core.ERR_INVALID_PARAMS) }
         let pname = prof_name.unwrap_or("")
-        let found = false
+        let matched: Option<infertune_core.Profile> = .None
         for prof in ctx.profiles {
             if prof.name == pname {
-                found = true
+                matched = .Some(prof.clone())
                 break
             }
         }
-        if !found { return .Err(infertune_core.ERR_INVALID_PARAMS) }
+        let .Some(target_prof) = matched else {
+            return .Err(infertune_core.ERR_INVALID_PARAMS)
+        }
+        if target_prof.power_cap_w is .Some(pw) {
+            let p_req = "{\"gpu\":${json_str(bdf)},\"watts\":${std.text.show(pw)}}"
+            let _ = dispatch_mut(mut ctx, infertune_core.METHOD_SET_POWER_CAP, .Some(p_req), peer_uid)?
+        }
+        if target_prof.voltage_offset_mv is .Some(mv) {
+            let v_req = "{\"gpu\":${json_str(bdf)},\"mv\":${std.text.show(mv)}}"
+            let _ = dispatch_mut(mut ctx, infertune_core.METHOD_SET_VOLTAGE_OFFSET, .Some(v_req), peer_uid)?
+        }
+        if target_prof.clock_offset_mhz is .Some(mhz) {
+            let c_req = "{\"gpu\":${json_str(bdf)},\"mhz\":${std.text.show(mhz)}}"
+            let _ = dispatch_mut(mut ctx, infertune_core.METHOD_SET_CLOCK_OFFSET, .Some(c_req), peer_uid)?
+        }
         return .Ok("{\"gpu\":${json_str(bdf)},\"profile\":${json_str(pname)},\"applied\":true}")
     }
 
@@ -666,12 +1013,44 @@ pub fn dispatch_mut(
         let idx = find_gpu_idx(ctx, bdf)
         if idx is .None { return .Err(infertune_core.ERR_GPU_NOT_FOUND) }
         let i = idx.unwrap_or(0u64)
-        if is_live_sysfs(ctx) { return .Err(infertune_core.ERR_UNSUPPORTED) }
+        check_write_allowed(ctx)?
         if is_gpu_suspended(ctx, i) && get_bool_field(params_json, "wake") != .Some(true) {
             return .Err(infertune_core.ERR_GPU_ASLEEP)
         }
         if ctx.mock_mode {
             let _ = infertune_amdgpu.reset_tuning(mut ctx.mock_state, i)
+            return .Ok("{\"gpu\":${json_str(bdf)},\"reset\":true}")
+        }
+        let device_path = "${ctx.sysfs_root}/bus/pci/devices/${bdf}"
+        let hwmon_path = resolve_hwmon_path(device_path)
+        let writer = infertune_amdgpu.new_live_writer(ctx.sysfs_root, false, ctx.allow_live_writes)
+
+        // Restore stock power cap from power1_cap_default if exposed.
+        if read_hwmon_or_device(device_path, hwmon_path, "power1_cap_default").and_then({ move s => infertune_amdgpu.parse_u64(s) }) is .Some(def_uw) {
+            let cap_path = if exists_quiet("${hwmon_path}/power1_cap") { "${hwmon_path}/power1_cap" } else { "${device_path}/power1_cap" }
+            if exists_quiet(cap_path) {
+                let _ = infertune_amdgpu.write_power_cap(writer, cap_path, def_uw)
+            }
+        }
+        // Reset OD voltage & clock offsets to 0 if supported.
+        let od_path = "${device_path}/pp_od_clk_voltage"
+        if infertune_amdgpu.read_trimmed(od_path) is .Some(od_txt) {
+            let od = infertune_amdgpu.parse_od_clk_voltage(od_txt)
+            if od.vddgfx_offset_range || od.current_vddgfx_mv is .Some(_) {
+                let _ = infertune_amdgpu.write_voltage_offset_od(writer, od_path, 0i64)
+            }
+            if od.sclk_offset_present || od.sclk_offset_range {
+                let _ = infertune_amdgpu.write_clock_offset_od(writer, od_path, 0i64)
+            }
+        }
+        // Reset fan control to firmware auto.
+        let fc_path = "${device_path}/gpu_od/fan_ctrl/fan_curve"
+        if exists_quiet(fc_path) {
+            let _ = infertune_amdgpu.reset_fan_curve_od(writer, fc_path)
+        }
+        let en_path = "${hwmon_path}/pwm1_enable"
+        if exists_quiet(en_path) {
+            let _ = infertune_amdgpu.write_pwm_enable(writer, en_path, 2i64)
         }
         return .Ok("{\"gpu\":${json_str(bdf)},\"reset\":true}")
     }

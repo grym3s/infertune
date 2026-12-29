@@ -88,7 +88,20 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-if ! curl -fsS --max-time 1 "${URL}/health" >/dev/null 2>&1; then
+NEED_START=1
+if curl -fsS --max-time 1 "${URL}/health" >/dev/null 2>&1; then
+  NEED_START=0
+  # If a live daemon socket appeared after an earlier read-only Studio started, upgrade seamlessly.
+  if [[ -n "${SOCKET_PATH}" ]]; then
+    if curl -fsS --max-time 1 "${URL}/api/bootstrap" 2>/dev/null | grep -q '"socket":null'; then
+      pkill -TERM -f "[i]nfertune-web-blood.*--port ${PORT}" 2>/dev/null || true
+      sleep 0.3
+      NEED_START=1
+    fi
+  fi
+fi
+
+if [[ "${NEED_START}" -eq 1 ]]; then
   SERVER_ARGS=(--port "${PORT}" --interval-ms 500)
   if [[ "${MODE}" == "mock" ]]; then
     SERVER_ARGS+=(--mock)
