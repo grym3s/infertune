@@ -3791,8 +3791,24 @@ pub const ASSET_JS: str = r##"/* InferTune Studio — 2.5D Isometric GPU Silicon
     }));
     $("#apply-mclk").addEventListener("click", async () => {
       const mhz = Number($("#mclk-input").value);
+      const st = state.gpuStates[state.selectedGpu] || {};
+      const lim = state.limits[state.selectedGpu] || {};
+      const curMclk = Number(st.mclk_max_mhz ?? 1400);
+      const maxMclk = Number(lim.mclk_max_mhz?.max ?? 1500);
+      const curUv = Number(st.voltage_offset_mv ?? 0);
+      let force = false;
+      if (mhz > curMclk && ((mhz - curMclk) > 50 || ((maxMclk - mhz) < 25 && curUv < 0))) {
+        const ok = window.confirm(
+          `Safety warning: raising MCLK from ${curMclk} to ${mhz} MHz ` +
+          `(ceiling ${maxMclk} MHz, undervolt ${curUv} mV) can trigger a GDDR6 GPU bus reset.\n\n` +
+          `Step in +25 to +50 MHz increments (e.g. ${Math.min(maxMclk - 25, curMclk + 50)} MHz) first.\n\n` +
+          `Force apply ${mhz} MHz anyway?`
+        );
+        if (!ok) return;
+        force = true;
+      }
       try {
-        const r = await rpc("set_mclk_max", { gpu: state.selectedGpu, mhz });
+        const r = await rpc("set_mclk_max", { gpu: state.selectedGpu, mhz, force });
         toast(`✓ MCLK max: ${r.readback_mhz ?? mhz} MHz`);
         await refreshBootstrap(false);
       } catch (e) { toast(e.message, "err"); }

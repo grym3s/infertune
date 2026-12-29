@@ -474,9 +474,9 @@ test "boot profile re-apply, MCLK, COMPUTE power profile, and process auto-switc
         let _ = dispatch_mut(mut ctx, "save_profile", .Some("{\"profile\":{\"name\":\"LLM-Quiet\",\"description\":\"240W -50mV\",\"power_cap_w\":240,\"voltage_offset_mv\":-50}}"), 0u32)
         let _ = dispatch_mut(mut ctx, "apply_profile", .Some("{\"gpu\":\"0000:c7:00.0\",\"name\":\"LLM-Quiet\"}"), 0u32)
 
-        // MCLK + COMPUTE power profile
-        let rm = dispatch_mut(mut ctx, "set_mclk_max", .Some("{\"gpu\":\"0000:c7:00.0\",\"mhz\":1480}"), 0u32)
-        assert match rm { .Ok(s) => s.contains("1480"), _ => false }
+        // Safe +50 MHz MCLK step + COMPUTE power profile
+        let rm = dispatch_mut(mut ctx, "set_mclk_max", .Some("{\"gpu\":\"0000:c7:00.0\",\"mhz\":1450}"), 0u32)
+        assert match rm { .Ok(s) => s.contains("1450"), _ => false }
         let rp = dispatch_mut(mut ctx, "set_power_profile", .Some("{\"gpu\":\"0000:c7:00.0\",\"profile\":\"COMPUTE\"}"), 0u32)
         assert match rp { .Ok(s) => s.contains("COMPUTE"), _ => false }
 
@@ -503,4 +503,60 @@ test "boot profile re-apply, MCLK, COMPUTE power profile, and process auto-switc
         assert boot_ctx.auto_switch_active == .Some("ferrite-http")
     }
 }
+
+test "MCLK safety guardrail blocks large jumps and near-ceiling undervolt without force" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state_mclk")
+        ctx.gpus.push(infertune_amdgpu.PciDevice { bdf: "0000:c7:00.0".clone(), vendor: 0x1002, device: 0x7551, class: 0x030000 })
+        let _ = dispatch_mut(mut ctx, "set_voltage_offset", .Some("{\"gpu\":\"0000:c7:00.0\",\"mv\":-50}"), 0u32)
+
+        // +100 MHz single-step jump (1400 -> 1500) rejected without force
+        let r_jump = dispatch_mut(mut ctx, "set_mclk_max", .Some("{\"gpu\":\"0000:c7:00.0\",\"mhz\":1500}"), 0u32)
+        assert r_jump == .Err(infertune_core.ERR_OUT_OF_RANGE)
+
+        // Safe +50 MHz step (1400 -> 1450) succeeds
+        let r_safe = dispatch_mut(mut ctx, "set_mclk_max", .Some("{\"gpu\":\"0000:c7:00.0\",\"mhz\":1450}"), 0u32)
+        assert match r_safe { .Ok(s) => s.contains("1450"), _ => false }
+
+        // Near-ceiling step (1450 -> 1480, <25 MHz below 1500 max while -50mV UV) rejected without force
+        let r_ceil = dispatch_mut(mut ctx, "set_mclk_max", .Some("{\"gpu\":\"0000:c7:00.0\",\"mhz\":1480}"), 0u32)
+        assert r_ceil == .Err(infertune_core.ERR_OUT_OF_RANGE)
+
+        // Explicit force=true succeeds, and lowering back to 1400 always succeeds without force
+        let r_force = dispatch_mut(mut ctx, "set_mclk_max", .Some("{\"gpu\":\"0000:c7:00.0\",\"mhz\":1480,\"force\":true}"), 0u32)
+        assert match r_force { .Ok(s) => s.contains("1480"), _ => false }
+        let r_down = dispatch_mut(mut ctx, "set_mclk_max", .Some("{\"gpu\":\"0000:c7:00.0\",\"mhz\":1400}"), 0u32)
+        assert match r_down { .Ok(s) => s.contains("1400"), _ => false }
+    }
+}
+
+test "RDNA4 OD_SCLK_OFFSET uses s <mhz> syntax and set_power_profile rejects unreadable sysfs with 1004" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let dev = "/fake_rdna4/bus/pci/devices/0000:c7:00.0"
+        let hwm = "${dev}/hwmon/hwmon7"
+        std.sys.Fs.make_dir_all(hwm)?
+        std.sys.Fs.make_dir_all("${dev}/power")?
+        std.sys.Fs.write("${dev}/power/runtime_status", b"active\n")?
+        std.sys.Fs.write("${dev}/pp_od_clk_voltage", b"OD_SCLK_OFFSET:\n0Mhz\nOD_MCLK:\n0: 97Mhz\n1: 1400MHz\nOD_RANGE:\nSCLK_OFFSET: -500Mhz 1000Mhz\nMCLK: 97Mhz 1500Mhz\nVDDGFX_OFFSET: -200mv 0mv\nOD_VDDGFX_OFFSET:\n-50mV\n")?
+        std.sys.Fs.write("${dev}/power_dpm_force_performance_level", b"auto\n")?
+        std.sys.Fs.write("${dev}/pp_power_profile_mode", b"")?
+
+        let ctx = new_dispatch_context(false, "/fake_rdna4", "/tmp/test.sock", "/tmp/state_r4")
+        ctx.gpus.push(infertune_amdgpu.PciDevice { bdf: "0000:c7:00.0".clone(), vendor: 0x1002, device: 0x7551, class: 0x030000 })
+
+        // RDNA4 OD_SCLK_OFFSET write succeeds cleanly
+        let rs = dispatch_mut(mut ctx, "set_clock_offset", .Some("{\"gpu\":\"0000:c7:00.0\",\"mhz\":50}"), 0u32)
+        assert match rs { .Ok(s) => s.contains("\"applied_mhz\":50") && s.contains("\"rolled_back\":false"), _ => false }
+
+        // Empty/unreadable pp_power_profile_mode returns ERR_DRIVER_ERROR (1004), not -32602
+        let rp_empty = dispatch_mut(mut ctx, "set_power_profile", .Some("{\"gpu\":\"0000:c7:00.0\",\"profile\":\"COMPUTE\"}"), 0u32)
+        assert rp_empty == .Err(infertune_core.ERR_DRIVER_ERROR)
+
+        // Valid pp_power_profile_mode parses index 5 (COMPUTE) and applies cleanly
+        std.sys.Fs.write("${dev}/pp_power_profile_mode", b" 0 BOOTUP_DEFAULT*:\n 5        COMPUTE :\n")?
+        let rp_ok = dispatch_mut(mut ctx, "set_power_profile", .Some("{\"gpu\":\"0000:c7:00.0\",\"profile\":\"COMPUTE\"}"), 0u32)
+        assert match rp_ok { .Ok(s) => s.contains("\"applied_profile\":\"COMPUTE\"") && s.contains("\"index\":5"), _ => false }
+    }
+}
+
 

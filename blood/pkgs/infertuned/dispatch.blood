@@ -874,8 +874,8 @@ pub fn dispatch_mut(
         }
         let prior_mhz = od.current_sclk_mhz ?? 0i64
         let writer = infertune_amdgpu.new_live_writer(ctx.sysfs_root, false, ctx.allow_live_writes)
-        if infertune_amdgpu.write_clock_offset_od(writer, od_path, val) is .Err(_) {
-            let _ = infertune_amdgpu.write_clock_offset_od(writer, od_path, prior_mhz)
+        if infertune_amdgpu.write_sclk_offset_od(writer, od_path, val, od.sclk_offset_present) is .Err(_) {
+            let _ = infertune_amdgpu.write_sclk_offset_od(writer, od_path, prior_mhz, od.sclk_offset_present)
             return .Err(infertune_core.ERR_DRIVER_ERROR)
         }
         let rb_txt = infertune_amdgpu.read_trimmed(od_path) ?? ""
@@ -886,7 +886,7 @@ pub fn dispatch_mut(
             !corrupt && (rb_od.current_sclk_mhz == .Some(val) || rb_txt == "c")
         }
         if !rb_ok {
-            let _ = infertune_amdgpu.write_clock_offset_od(writer, od_path, prior_mhz)
+            let _ = infertune_amdgpu.write_sclk_offset_od(writer, od_path, prior_mhz, od.sclk_offset_present)
             return .Ok("{\"applied_mhz\":${std.text.show(val)},\"readback_mhz\":${std.text.show(prior_mhz)},\"rolled_back\":true}")
         }
         return .Ok("{\"applied_mhz\":${std.text.show(val)},\"readback_mhz\":${std.text.show(val)},\"rolled_back\":false}")
@@ -1124,16 +1124,10 @@ pub fn dispatch_mut(
                 let _ = infertune_amdgpu.write_power_cap(writer, cap_path, def_uw)
             }
         }
-        // Reset OD voltage & clock offsets to 0 if supported.
+        // Reset OD voltage, core clock, and memory clock back to factory defaults via "r\n" + "c\n".
         let od_path = "${device_path}/pp_od_clk_voltage"
-        if infertune_amdgpu.read_trimmed(od_path) is .Some(od_txt) {
-            let od = infertune_amdgpu.parse_od_clk_voltage(od_txt)
-            if od.vddgfx_offset_range || od.current_vddgfx_mv is .Some(_) {
-                let _ = infertune_amdgpu.write_voltage_offset_od(writer, od_path, 0i64)
-            }
-            if od.sclk_offset_present || od.sclk_offset_range {
-                let _ = infertune_amdgpu.write_clock_offset_od(writer, od_path, 0i64)
-            }
+        if infertune_amdgpu.read_trimmed(od_path) is .Some(_) {
+            let _ = infertune_amdgpu.reset_od_clk_voltage(writer, od_path)
         }
         // Reset power performance level to auto.
         let dpm_path = "${device_path}/power_dpm_force_performance_level"
@@ -1272,9 +1266,16 @@ pub fn dispatch_mut(
         let .Some(mhz_f) = get_num_field(params_json, "mhz") else { return .Err(infertune_core.ERR_INVALID_PARAMS) }
         let val = mhz_f.to_i64()
         let corrupt = get_bool_field(params_json, "corrupt_readback") == .Some(true)
+        let force_mclk = get_bool_field(params_json, "force") == .Some(true)
         if ctx.mock_mode {
             if ctx.mock_state.gpus[i].is_igpu { return .Err(infertune_core.ERR_UNSUPPORTED) }
             if val < 97i64 || val > 1500i64 { return .Err(infertune_core.ERR_OUT_OF_RANGE) }
+            let mock_prior = ctx.mock_mclk_max_mhz
+            let mock_uv = ctx.mock_state.gpus[i].voltage_offset_mv
+            if val > mock_prior && !force_mclk {
+                if (val - mock_prior) > 50i64 { return .Err(infertune_core.ERR_OUT_OF_RANGE) }
+                if (1500i64 - val) < 25i64 && mock_uv < 0i64 { return .Err(infertune_core.ERR_OUT_OF_RANGE) }
+            }
             ctx.mock_mclk_max_mhz = val
             return .Ok("{\"applied_mhz\":${std.text.show(val)},\"readback_mhz\":${std.text.show(val)},\"rolled_back\":false}")
         }
@@ -1287,6 +1288,13 @@ pub fn dispatch_mut(
         let hi = od.mclk_max_mhz ?? 1500i64
         if val < lo || val > hi { return .Err(infertune_core.ERR_OUT_OF_RANGE) }
         let prior = od.current_mclk_max_mhz ?? hi
+        let cur_uv = od.current_vddgfx_mv ?? 0i64
+        // GDDR6 stability guardrail: require explicit force=true for >50 MHz single-step jumps
+        // or pushing within 25 MHz of OD ceiling while undervolted (prevents PCIe bus drops).
+        if val > prior && !force_mclk {
+            if (val - prior) > 50i64 { return .Err(infertune_core.ERR_OUT_OF_RANGE) }
+            if (hi - val) < 25i64 && cur_uv < 0i64 { return .Err(infertune_core.ERR_OUT_OF_RANGE) }
+        }
         let writer = infertune_amdgpu.new_live_writer(ctx.sysfs_root, false, ctx.allow_live_writes)
         if infertune_amdgpu.write_mclk_max_od(writer, od_path, val) is .Err(_) {
             let _ = infertune_amdgpu.write_mclk_max_od(writer, od_path, prior)
@@ -1338,6 +1346,7 @@ pub fn dispatch_mut(
             return .Ok("{\"applied_profile\":\"AUTO\",\"rolled_back\":false}")
         }
         let ptxt = infertune_amdgpu.read_trimmed(ppm_path) ?? ""
+        if ptxt.is_empty() { return .Err(infertune_core.ERR_DRIVER_ERROR) }
         let target_idx: Option<i64> = .None
         for pe in infertune_amdgpu.parse_power_profile_mode(ptxt) {
             if pe.name.upper() == want {

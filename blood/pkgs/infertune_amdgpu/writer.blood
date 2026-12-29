@@ -92,9 +92,24 @@ pub fn write_voltage_offset_od(writer: SysfsWriter, od_path: str, mv: i64) -> Re
     write_sysfs_text(writer, od_path, "c\n")
 }
 
-// Write RDNA3/4 core clock offset ("s 1 <mhz>\n" then "c\n") to pp_od_clk_voltage.
+// Write RDNA4 OD_SCLK_OFFSET ("s <mhz>\n") or RDNA2/3 OD_SCLK ("s 1 <mhz>\n"), with kernel fallback, then "c\n".
+pub fn write_sclk_offset_od(writer: SysfsWriter, od_path: str, mhz: i64, offset_mode: bool) -> Result<(), str> needs { std.sys.Fs } {
+    let primary = if offset_mode { "s ${std.text.show(mhz)}\n" } else { "s 1 ${std.text.show(mhz)}\n" }
+    let fallback = if offset_mode { "s 1 ${std.text.show(mhz)}\n" } else { "s ${std.text.show(mhz)}\n" }
+    if write_sysfs_text(writer, od_path, primary) is .Err(_) {
+        write_sysfs_text(writer, od_path, fallback)?
+    }
+    write_sysfs_text(writer, od_path, "c\n")
+}
+
+// Backwards-compatible wrapper defaulting to RDNA4 offset mode with legacy fallback.
 pub fn write_clock_offset_od(writer: SysfsWriter, od_path: str, mhz: i64) -> Result<(), str> needs { std.sys.Fs } {
-    write_sysfs_text(writer, od_path, "s 1 ${std.text.show(mhz)}\n")?
+    write_sclk_offset_od(writer, od_path, mhz, true)
+}
+
+// Reset all pp_od_clk_voltage OverDrive settings (SCLK, MCLK, VDDGFX) back to firmware defaults.
+pub fn reset_od_clk_voltage(writer: SysfsWriter, od_path: str) -> Result<(), str> needs { std.sys.Fs } {
+    write_sysfs_text(writer, od_path, "r\n")?
     write_sysfs_text(writer, od_path, "c\n")
 }
 
