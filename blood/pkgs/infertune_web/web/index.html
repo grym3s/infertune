@@ -40,6 +40,7 @@
       <div class="top-actions">
         <nav class="view-tabs" id="view-tabs" aria-label="Workspace Views">
           <button class="vtab active" data-view="cockpit">Cockpit</button>
+          <button class="vtab" data-view="optimize">Optimize</button>
           <button class="vtab" data-view="telemetry">Telemetry</button>
           <button class="vtab" data-view="hardware">Hardware</button>
           <button class="vtab" data-view="console">Console</button>
@@ -287,6 +288,174 @@
             </div>
           </div>
         </aside>
+      </div>
+    </main>
+
+    <!-- VIEW 1B: INFERENCE BENCHMARK & PARETO EFFICIENCY OPTIMIZER -->
+    <main class="view-stage" id="view-optimize">
+      <div class="opt-grid">
+        <!-- LEFT: CAMPAIGN SETUP & RUNNER -->
+        <aside class="instrument-card opt-config-col">
+          <div class="card-bar">
+            <div class="card-title-group">
+              <span class="card-title">INFERENCE OPTIMIZER</span>
+              <span class="status-pill" id="opt-status-pill">READY</span>
+            </div>
+            <span class="card-meta" id="opt-gpu-tag">--</span>
+          </div>
+
+          <div class="opt-section">
+            <label class="opt-label">CAMPAIGN MODE</label>
+            <div class="seg-group opt-seg-full" id="opt-mode-segs">
+              <button class="seg-btn active" data-omode="power">Power Sweep</button>
+              <button class="seg-btn" data-omode="voltage">Undervolt Bin</button>
+              <button class="seg-btn" data-omode="quick">Quick Bench</button>
+            </div>
+          </div>
+
+          <div class="opt-section">
+            <label class="opt-label">INFERENCE WORKLOAD SOURCE</label>
+            <div class="seg-group opt-seg-full" id="opt-src-segs">
+              <button class="seg-btn active" data-osrc="openai">OpenAI / llama.cpp</button>
+              <button class="seg-btn" data-osrc="shader">GPU Shader</button>
+              <button class="seg-btn" data-osrc="sim">Physics Sim</button>
+            </div>
+          </div>
+
+          <!-- OpenAI-compatible Endpoint Settings -->
+          <div class="opt-well" id="opt-openai-box">
+            <div class="opt-row">
+              <input type="text" id="opt-api-url" value="http://127.0.0.1:8080/v1" placeholder="http://127.0.0.1:8080/v1" />
+              <button type="button" class="chip-btn" id="btn-opt-probe">Probe</button>
+            </div>
+            <div class="opt-row">
+              <input type="text" id="opt-model" value="" placeholder="Model ID (auto-detected on Probe)" />
+              <input type="number" id="opt-max-tokens" value="64" min="16" max="512" title="Output tokens per step" class="opt-num" />
+            </div>
+            <div class="opt-hint" id="opt-probe-hint">Works with llama-server, vLLM, Ollama &amp; LM Studio on localhost</div>
+          </div>
+
+          <div class="opt-section">
+            <label class="opt-label">OBJECTIVE &amp; PERFORMANCE FLOOR</label>
+            <div class="seg-group opt-seg-full" id="opt-obj-segs">
+              <button class="seg-btn active" data-oobj="efficiency">Max tok/s/W</button>
+              <button class="seg-btn" data-oobj="throughput">Max tok/s</button>
+              <button class="seg-btn" data-oobj="cool">Cool ≤75°C</button>
+            </div>
+            <div class="opt-floor-row">
+              <span class="opt-mini-lbl">Min Speed Retained</span>
+              <input type="range" id="opt-floor" min="80" max="99" value="95" />
+              <strong id="opt-floor-val">95%</strong>
+            </div>
+          </div>
+
+          <!-- Sweep Bounds (Power or Voltage) -->
+          <div class="opt-bounds-grid" id="opt-bounds-grid">
+            <div class="opt-field">
+              <span id="opt-b1-lbl">MAX W</span>
+              <input type="number" id="opt-b1" value="330" />
+            </div>
+            <div class="opt-field">
+              <span id="opt-b2-lbl">MIN W</span>
+              <input type="number" id="opt-b2" value="210" />
+            </div>
+            <div class="opt-field">
+              <span id="opt-b3-lbl">STEP W</span>
+              <input type="number" id="opt-b3" value="20" />
+            </div>
+            <div class="opt-field">
+              <span>SETTLE (s)</span>
+              <input type="number" id="opt-settle" value="1.2" step="0.2" min="0.4" max="15" />
+            </div>
+          </div>
+
+          <div class="opt-guard-note hidden" id="opt-guard-note">
+            Read-Only Guard active (<code>lactd</code>). <strong>Quick Bench</strong> measures real live tok/s &amp; tok/s/W safely; launch with <code>--mock</code> or <code>infertuned</code> for automated multi-step hardware sweeps.
+          </div>
+
+          <!-- Live Campaign KPI Summary -->
+          <div class="opt-kpi-grid" id="opt-kpi-grid">
+            <div class="opt-kpi"><span>PEAK DECODE</span><strong id="okpi-peak">--</strong></div>
+            <div class="opt-kpi"><span>BEST EFFICIENCY</span><strong id="okpi-eff">--</strong></div>
+            <div class="opt-kpi"><span>POWER SAVED</span><strong id="okpi-save">--</strong></div>
+            <div class="opt-kpi"><span>ENERGY / 1M TOK</span><strong id="okpi-wh">--</strong></div>
+          </div>
+
+          <!-- Progress & Action Controls -->
+          <div class="opt-runner-box">
+            <div class="opt-prog-head">
+              <span id="opt-prog-text">Configure sweep bounds and press Run</span>
+              <strong id="opt-prog-pct">0%</strong>
+            </div>
+            <div class="hair-bar"><div class="hair-fill thermal" id="opt-prog-bar"></div></div>
+            <div class="opt-action-row">
+              <button type="button" class="commit-btn full" id="btn-opt-run">▶ Run Optimization Campaign</button>
+              <button type="button" class="chip-btn hidden" id="btn-opt-abort">■ Abort &amp; Restore</button>
+            </div>
+          </div>
+        </aside>
+
+        <!-- RIGHT: PARETO EFFICIENCY FRONTIER + MEASURED LEDGER + ADOPTION -->
+        <div class="opt-results-col">
+          <!-- TOP: INTERACTIVE PARETO FRONTIER CANVAS -->
+          <section class="instrument-card pareto-card">
+            <div class="card-bar">
+              <div class="card-title-group">
+                <span class="card-title">PARETO EFFICIENCY FRONTIER</span>
+                <span class="card-meta" id="pareto-meta">Throughput (tok/s) vs Package Power (W)</span>
+              </div>
+              <div class="bar-controls">
+                <span class="eff-badge" id="pareto-best-chip">NO RUN YET</span>
+                <button type="button" class="chip-btn" id="btn-opt-export">Export JSON</button>
+              </div>
+            </div>
+            <div class="pareto-wrap" id="pareto-wrap">
+              <canvas id="pareto-canvas"></canvas>
+              <div class="scope-hud hidden" id="pareto-hud"></div>
+            </div>
+          </section>
+
+          <!-- MIDDLE: MEASURED STEP LEDGER -->
+          <section class="instrument-card ledger-card">
+            <div class="card-bar">
+              <span class="card-title">MEASURED STEP LEDGER</span>
+              <span class="card-meta" id="opt-ledger-meta">Transactional readback &amp; efficiency telemetry</span>
+            </div>
+            <div class="opt-table-wrap">
+              <table class="opt-table">
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    <th>SETTING</th>
+                    <th>DECODE</th>
+                    <th>TTFT</th>
+                    <th>AVG W</th>
+                    <th>EFFICIENCY</th>
+                    <th>Wh / 1M</th>
+                    <th>PEAK °C</th>
+                    <th>READBACK</th>
+                  </tr>
+                </thead>
+                <tbody id="opt-tbody">
+                  <tr><td colspan="9" class="opt-empty">Run a benchmark or sweep to plot real tok/s, Watts, and Pareto-optimal settings.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <!-- BOTTOM: REVIEW-FIRST PROFILE ADOPTION STRIP -->
+          <section class="instrument-card adopt-card" id="adopt-card">
+            <div class="adopt-summary">
+              <div class="adopt-eyebrow">REVIEW-FIRST OPTIMAL PROPOSAL</div>
+              <div class="adopt-headline" id="adopt-headline">Complete a campaign to generate a readback-verified optimal profile.</div>
+            </div>
+            <div class="adopt-controls">
+              <input type="text" id="adopt-name" value="Opt-R9700-Eff" maxlength="44" placeholder="Profile name" />
+              <button type="button" class="chip-btn" id="btn-adopt-save" disabled>Save Profile</button>
+              <button type="button" class="commit-btn compact" id="btn-adopt-apply" disabled>Save &amp; Apply</button>
+            </div>
+          </section>
+        </div>
       </div>
     </main>
 

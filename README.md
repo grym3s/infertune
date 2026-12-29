@@ -38,17 +38,22 @@ Press **`T`** anytime to switch instantaneously between **Obsidian Foundry** (br
   <img src="docs/assets/infertune-dual-theme-poster.png" alt="InferTune Studio Obsidian Foundry and Titanium Lab themes" width="100%" />
 </p>
 
-### Live Hardware & 4-Lane Telemetry Studio
+### Live Hardware, Inference Optimizer & 4-Lane Telemetry
 
-| Live Host Hardware (R9700 + 8060S) | 4-Lane Synchronized Telemetry Studio (`F`) |
+| Live Host Hardware (R9700 + 8060S) | Inference Benchmark & Pareto Optimizer (`O`) |
 |---|---|
-| ![Live Hardware](docs/assets/studio-live.png) | ![4-Lane Telemetry](docs/assets/studio-telemetry.png) |
+| ![Live Hardware](docs/assets/studio-live.png) | ![Inference Optimizer](docs/assets/studio-optimize-obsidian.png) |
+
+| Titanium Optimizer View (`O` + `T`) | 4-Lane Synchronized Telemetry Studio (`F`) |
+|---|---|
+| ![Titanium Optimizer](docs/assets/studio-optimize-titanium.png) | ![4-Lane Telemetry](docs/assets/studio-telemetry.png) |
 
 ### Key Instrument Controls
+- **Built-in Inference Benchmark & Pareto Optimizer (`O`):** Measures real streaming `decode tok/s`, `TTFT`, `avg Watts`, `tok/s/W`, and `Wh per 1M tokens` against any local OpenAI-compatible LLM server (`llama-server`, `vLLM`, `Ollama`, `LM Studio`), a built-in WebGL2 GPU compute shader bench, or `--mock` physics sweeps; plots the Pareto frontier with performance floor and offers review-first **Save / Save & Apply / Export JSON**.
 - **Interactive 2.5D Isometric Silicon Cutaway (60 FPS):** Real-time PCB, glowing VRM power phases, live GDDR6 VRAM fill, infrared die thermal plume, twin copper heatpipes, and RPM-driven 9-blade axial turbine with hover inspection.
 - **Twin CNC Machined 270° Rotary Dials:** Drag or scroll **Power Ceiling (`PPT W`)** with live draw sweeping inside the target arc, plus **Undervolt (`VDDGFX mV`)** and a zero-centered **Core Clock Offset (`SCLK MHz`)** ruler.
 - **Smooth Cubic-Bezier Fan Spline:** Drag knots directly with live operating-point reticle and `≥90°C` emergency guard veil.
-- **Keyboard First:** `Tab` switch GPU · `T` flip Obsidian/Titanium · `F` 4-lane telemetry · `H` hardware matrix · `D` JSON-RPC console · `Space` freeze · `Ctrl+K` command palette.
+- **Keyboard First:** `Tab` switch GPU · `T` flip Obsidian/Titanium · `O` inference optimizer · `F` 4-lane telemetry · `H` hardware matrix · `D` JSON-RPC console · `Space` freeze · `Ctrl+K` command palette.
 
 ---
 

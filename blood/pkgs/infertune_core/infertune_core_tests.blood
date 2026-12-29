@@ -233,3 +233,25 @@ test "model: tx transaction invariants hold" {
     let s = verify.spec(move model)
     let _ = s.explore(verify.ExploreOptions { max_states: .Some(50), max_depth: .Some(5) })
 }
+
+test "voltage_schedule clamps safely to hard min and steps monotonically" {
+    let sched = voltage_schedule(0, -90, 20)
+    assert sched.len() == 6
+    assert sched[0] == 0
+    assert sched[1] == -20
+    assert sched[4] == -80
+    assert sched[5] == -90
+
+    let clamped = voltage_schedule(10, -500, 100)
+    assert clamped[0] == 0
+    assert clamped[clamped.len() - 1] == -300
+}
+
+test "select_pareto_winner picks highest tok/s/W meeting floor ratio" {
+    let pts = Vec.new<SweepPoint>()
+    pts.push(SweepPoint { watts: 330, score: 66.0, err: .None }) // 0.200 tok/J (peak)
+    pts.push(SweepPoint { watts: 270, score: 65.0, err: .None }) // 0.241 tok/J (>= 95% floor=62.7)
+    pts.push(SweepPoint { watts: 240, score: 63.5, err: .None }) // 0.265 tok/J (>= 95% floor=62.7) -> WINNER
+    pts.push(SweepPoint { watts: 210, score: 58.0, err: .None }) // below 95% floor -> rejected
+    assert select_pareto_winner(pts, 0.95) == .Some(240)
+}

@@ -99,3 +99,16 @@ test "serve_http binds loopback and exits cleanly on immediate stop" {
         assert res is .Ok(_)
     }
 }
+
+test "optimize_schedule computes power and voltage ladders in all modes" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state = init_web_state("/sys", .None, false)
+        let rp = handle_rpc_body(mut state, "{\"method\":\"optimize_schedule\",\"params\":{\"kind\":\"power\",\"max_w\":330,\"min_w\":210,\"step_w\":30}}", 0u64)
+        assert rp.contains("\"ok\":true")
+        assert rp.contains("[330,300,270,240,210]")
+
+        let rv = handle_rpc_body(mut state, "{\"method\":\"optimize_schedule\",\"params\":{\"kind\":\"voltage\",\"start_mv\":0,\"min_mv\":-60,\"step_mv\":20}}", 0u64)
+        assert rv.contains("\"ok\":true")
+        assert rv.contains("[0,-20,-40,-60]")
+    }
+}

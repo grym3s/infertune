@@ -646,6 +646,36 @@ pub fn handle_rpc_body(mut state: WebState, body: str, sse_clients: u64) -> str 
         std.Malformed { .. } => "{}",
     }
 
+    // Pure Blood core optimization schedule calculation (read-only, works in all modes).
+    if method == "optimize_schedule" {
+        let pbs_opt = std.bytes.of_str(params_raw)
+        let pcur_opt = std.json.Cursor.new(pbs_opt)
+        let kind = c_opt_str(pcur_opt, "kind") ?? "power"
+        if kind == "voltage" {
+            let start_mv = (c_opt_num(pcur_opt, "start_mv") ?? 0.0).to_i32()
+            let min_mv = (c_opt_num(pcur_opt, "min_mv") ?? -90.0).to_i32()
+            let step_mv = (c_opt_num(pcur_opt, "step_mv") ?? 15.0).to_i32()
+            let sched = infertune_core.voltage_schedule(start_mv, min_mv, step_mv)
+            let out = "["
+            for idx in 0..sched.len() {
+                if idx > 0 { out = "${out}," }
+                out = "${out}${std.text.show(sched[idx])}"
+            }
+            return "{\"ok\":true,\"result\":{\"kind\":\"voltage\",\"candidates\":${out}]}}"
+        } else {
+            let max_w = (c_opt_num(pcur_opt, "max_w") ?? 330.0).to_u64()
+            let min_w = (c_opt_num(pcur_opt, "min_w") ?? 210.0).to_u64()
+            let step_w = (c_opt_num(pcur_opt, "step_w") ?? 20.0).to_u64()
+            let sched = infertune_core.sweep_schedule(max_w, min_w, step_w)
+            let out = "["
+            for idx in 0..sched.len() {
+                if idx > 0 { out = "${out}," }
+                out = "${out}${std.text.show(sched[idx])}"
+            }
+            return "{\"ok\":true,\"result\":{\"kind\":\"power\",\"candidates\":${out}]}}"
+        }
+    }
+
     // Proxy directly when connected to infertuned-blood over AF_UNIX.
     if state.socket_path is .Some(sock) {
         state.rpc_seq += 1i64
