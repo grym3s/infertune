@@ -6,8 +6,9 @@
 
 // ADLX_RESULT codes (AdlxDefines.h)
 #define ADLX_OK 0
-#define ADLX_NOT_SUPPORTED 12
 #define ADLX_FAIL 3
+#define ADLX_INVALID_ARGS 4
+#define ADLX_NOT_SUPPORTED 12
 
 typedef int32_t adlx_result;
 typedef uint32_t adlx_uint;

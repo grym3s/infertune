@@ -16,6 +16,7 @@ pub struct ScmReporter {
 extern service WinPipeScm {
     fn win_pipe_validate_path(path: [u8]) -> i32 = "win_pipe_validate_path";
     fn win_pipe_build_dacl(mock: i32, mut out: std.ffi.Ptr<u8>) -> i32 = "win_pipe_build_dacl";
+    fn win_pipe_free_dacl(sa: std.ffi.Ptr<u8>) -> () = "win_pipe_free_dacl";
     fn win_pipe_create_listener(path: [u8], sa: std.ffi.Ptr<u8>, first: i32) -> std.ffi.Ptr<u8> = "win_pipe_create_listener";
     fn win_pipe_accept(listener: std.ffi.Ptr<u8>) -> std.ffi.Ptr<u8> = "win_pipe_accept";
     fn win_pipe_read(pipe: std.ffi.Ptr<u8>, mut buf: [u8], max: i32) -> i32 = "win_pipe_read";
@@ -24,7 +25,7 @@ extern service WinPipeScm {
     fn scm_report_state(mut rep: ScmReporter, state: i32, force: i32) -> () = "scm_report_state";
 }
 
-// Validate a Windows named-pipe path starts with \\.\pipe\
+// Validate a Windows named-pipe path starts with the local pipe prefix.
 pub fn is_valid_pipe_path(path: str) -> bool {
     path.starts_with("\\\\.\\pipe\\")
 }
@@ -47,7 +48,7 @@ pub fn serve_pipe(pipe_path: str, mut ctx: DispatchContext, service_mode: bool) 
     if dacl_ok != 1 {
         return .Err("failed to build pipe DACL")
     }
-    defer std.os.close_quiet(std.os.from_raw(dacl_ptr.raw().to_i32()))
+    defer WinPipeScm.win_pipe_free_dacl(dacl_ptr)
 
     // Create listener (FILE_FLAG_FIRST_PIPE_INSTANCE on first bind).
     let path_bytes = std.bytes.of_str(pipe_path)

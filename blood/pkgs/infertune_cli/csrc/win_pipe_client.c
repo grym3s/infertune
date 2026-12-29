@@ -1,25 +1,28 @@
-// Windows Named Pipe client implementation for infertune_cli and infertune_web.
-// Clean #else stub for Linux (no-op, zero overhead).
+// Windows Named Pipe client implementation for infertune_cli.
+// ABI-exact with Blood v0.0.23 extern service (slices pass ptr, size_t).
 #include "win_pipe_client.h"
 
 #ifdef _WIN32
 
+#include <string.h>
 #include <windows.h>
 
-// Validate a Windows named-pipe path starts with \\.\pipe\
-int win_pipe_client_validate_path(const char *path) {
-    if (!path) return 0;
-    return (strncmp(path, LOCAL_PIPE_PREFIX, 9) == 0);
+int32_t win_pipe_client_validate_path(const uint8_t *path, size_t path_len) {
+    if (!path || path_len < 9) return 0;
+    return (memcmp(path, LOCAL_PIPE_PREFIX, 9) == 0) ? 1 : 0;
 }
 
-// Open a client connection to the named pipe with bounded retry.
-// Returns INVALID_HANDLE_VALUE on failure.
-HANDLE win_pipe_client_open(const char *path, int timeout_ms) {
-    DWORD deadline = GetTickCount() + timeout_ms;
-    
-    while (true) {
+void *win_pipe_client_open(const uint8_t *path, size_t path_len, int32_t timeout_ms) {
+    if (!path || path_len == 0 || path_len >= 260) return NULL;
+    char zpath[260];
+    memcpy(zpath, path, path_len);
+    zpath[path_len] = '\0';
+
+    DWORD deadline = GetTickCount() + (DWORD)(timeout_ms > 0 ? timeout_ms : 0);
+
+    for (;;) {
         HANDLE h = CreateFileA(
-            path,
+            zpath,
             PIPE_CLIENT_ACCESS,
             0,
             NULL,
@@ -27,57 +30,55 @@ HANDLE win_pipe_client_open(const char *path, int timeout_ms) {
             0,
             NULL
         );
-        
+
         if (h != INVALID_HANDLE_VALUE) {
-            return h;
+            return (void *)h;
         }
-        
+
         DWORD err = GetLastError();
-        if (err != ERROR_PIPE_BUSY && err != ERROR_FILE_NOT_FOUND && err != ERROR_PIPE_NOT_AVAILABLE) {
-            return INVALID_HANDLE_VALUE;
+        if (err != ERROR_PIPE_BUSY && err != ERROR_FILE_NOT_FOUND && err != ERROR_SEM_TIMEOUT) {
+            return NULL;
         }
-        
+
         if (GetTickCount() >= deadline) {
-            return INVALID_HANDLE_VALUE;
+            return NULL;
         }
-        
-        // Wait for the pipe to become available (up to 250ms per retry).
-        WaitNamedPipeA(path, 250);
+
+        WaitNamedPipeA(zpath, 250);
     }
 }
 
-// Read up to max_bytes from the pipe. Returns bytes read, or -1 on error/EOF.
-int win_pipe_client_read(HANDLE pipe, char *buf, int max_bytes) {
+int32_t win_pipe_client_read(void *pipe, uint8_t *buf, size_t buf_len, int32_t max_bytes) {
+    if (!pipe || pipe == (void *)INVALID_HANDLE_VALUE || !buf || max_bytes <= 0) return -1;
+    size_t want = (size_t)max_bytes;
+    if (want > buf_len) want = buf_len;
     DWORD bytes_read = 0;
-    BOOL ok = ReadFile(pipe, buf, max_bytes, &bytes_read, NULL);
-    if (!ok) {
-        return -1;
-    }
-    return (int)bytes_read;
+    BOOL ok = ReadFile((HANDLE)pipe, buf, (DWORD)want, &bytes_read, NULL);
+    if (!ok) return -1;
+    return (int32_t)bytes_read;
 }
 
-// Write all bytes to the pipe. Returns 1 on success, 0 on failure.
-int win_pipe_client_write(HANDLE pipe, const char *data, int len) {
+int32_t win_pipe_client_write(void *pipe, const uint8_t *data, size_t data_len, int32_t len) {
+    if (!pipe || pipe == (void *)INVALID_HANDLE_VALUE || !data || len < 0) return 0;
+    size_t want = (size_t)len;
+    if (want > data_len) want = data_len;
     DWORD bytes_written = 0;
-    BOOL ok = WriteFile(pipe, data, len, &bytes_written, NULL);
-    return (ok && (int)bytes_written == len) ? 1 : 0;
+    BOOL ok = WriteFile((HANDLE)pipe, data, (DWORD)want, &bytes_written, NULL);
+    return (ok && (size_t)bytes_written == want) ? 1 : 0;
 }
 
-// Close the client pipe handle.
-void win_pipe_client_close(HANDLE pipe) {
-    if (pipe != INVALID_HANDLE_VALUE && pipe != NULL) {
-        CloseHandle(pipe);
+void win_pipe_client_close(void *pipe) {
+    if (pipe && pipe != (void *)INVALID_HANDLE_VALUE) {
+        CloseHandle((HANDLE)pipe);
     }
 }
 
 #else // !_WIN32
 
-#include <stdint.h>
-
-// Linux fallbacks for extern service WinPipeClient (main.blood links these on all targets).
-int win_pipe_client_open(const uint8_t *path, int timeout_ms) { (void)path; (void)timeout_ms; return -1; }
-int win_pipe_client_read(intptr_t pipe, uint8_t *buf, int max) { (void)pipe; (void)buf; (void)max; return -1; }
-int win_pipe_client_write(intptr_t pipe, const uint8_t *data, int len) { (void)pipe; (void)data; (void)len; return -1; }
-void win_pipe_client_close(intptr_t pipe) { (void)pipe; }
+int32_t win_pipe_client_validate_path(const uint8_t *path, size_t path_len) { (void)path; (void)path_len; return 0; }
+void *win_pipe_client_open(const uint8_t *path, size_t path_len, int32_t timeout_ms) { (void)path; (void)path_len; (void)timeout_ms; return NULL; }
+int32_t win_pipe_client_read(void *pipe, uint8_t *buf, size_t buf_len, int32_t max_bytes) { (void)pipe; (void)buf; (void)buf_len; (void)max_bytes; return -1; }
+int32_t win_pipe_client_write(void *pipe, const uint8_t *data, size_t data_len, int32_t len) { (void)pipe; (void)data; (void)data_len; (void)len; return 0; }
+void win_pipe_client_close(void *pipe) { (void)pipe; }
 
 #endif // _WIN32

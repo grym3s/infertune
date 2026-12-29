@@ -19,7 +19,10 @@ test "win_pipe_build_dacl returns success for mock and service modes" {
     provide { WinPipeScm, std.Unsafe } {
         let dacl_ptr: std.ffi.Ptr<u8> = std.ffi.Ptr.from_raw(0)
         assert WinPipeScm.win_pipe_build_dacl(1, mut dacl_ptr) == 1  // mock mode
-        assert WinPipeScm.win_pipe_build_dacl(0, mut dacl_ptr) == 1  // service mode
+        WinPipeScm.win_pipe_free_dacl(dacl_ptr)
+        let dacl_ptr2: std.ffi.Ptr<u8> = std.ffi.Ptr.from_raw(0)
+        assert WinPipeScm.win_pipe_build_dacl(0, mut dacl_ptr2) == 1  // service mode
+        WinPipeScm.win_pipe_free_dacl(dacl_ptr2)
     }
 }
 
