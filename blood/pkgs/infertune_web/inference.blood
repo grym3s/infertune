@@ -1,0 +1,888 @@
+// Zero-config local inference endpoint auto-discovery and same-origin loopback streaming benchmark.
+// Works cross-platform (Linux + Windows): combines env hints, well-known inference ports,
+// and Linux /proc/net/tcp listening socket inspection with fast non-blocking loopback HTTP probes.
+namespace infertune_web
+
+pub struct DiscoveredEndpoint {
+    pub port: u16,
+    pub url: str,
+    pub engine: str,
+    pub role: str,
+    pub models: Vec<str>,
+    pub active_model: str,
+    pub latency_ms: f64,
+    pub rank: i64,
+}
+
+pub struct ParsedHttpResponse {
+    pub status: u16,
+    pub headers_lower: str,
+    pub body: str,
+}
+
+@derive(Copy)
+pub struct SseDeltaInfo {
+    pub is_done: bool,
+    pub token_hit: u64,
+    pub usage_tokens: Option<u64>,
+    pub engine_tps: Option<f64>,
+}
+
+priv fn hex_val(b: u8) -> Option<u64> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some((b - 48u8).to_u64())
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some((b - 55u8).to_u64())
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some((b - 87u8).to_u64())
+    } else {
+        .None
+    }
+}
+
+pub fn parse_hex_u64(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    let acc: u64 = 0u64
+    for i in 0..t.len() {
+        let .Some(d) = hex_val(t.byte(i)) else { return .None }
+        if acc > 0x0FFF_FFFF_FFFF_FFFFu64 { return .None }
+        acc = (acc << 4u64) | d
+    }
+    .Some(acc)
+}
+
+priv fn is_skipped_non_llm_port(p: u16, self_port: u16) -> bool {
+    if p == 0u16 || p == self_port { return true }
+    if p < 1024u16 { return true }
+    if p >= 32768u16 && p != 39281u16 { return true }
+    p == 3306u16 || p == 3389u16 || p == 5432u16 || p == 6379u16 ||
+        p == 7233u16 || p == 9050u16 || p == 9222u16 || p == 9304u16 ||
+        p == 20241u16 || p == 27017u16
+}
+
+priv fn push_unique_port(mut out: Vec<u16>, p: u16, self_port: u16) {
+    if p == 0u16 || p == self_port { return }
+    for i in 0..out.len() {
+        if out[i] == p { return }
+    }
+    out.push(p)
+}
+
+// Parse Linux /proc/net/tcp or /proc/net/tcp6 for local/wildcard LISTEN sockets (state 0A).
+pub fn parse_proc_net_tcp_ports(content: str, self_port: u16) -> Vec<u16> {
+    let out = Vec.new<u16>()
+    let first = true
+    for raw_line in content.lines() {
+        if first {
+            first = false
+            continue
+        }
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        let cols = Vec.new<str>()
+        for tok in line.split(" ") {
+            if !tok.is_empty() {
+                cols.push(tok.clone())
+            }
+        }
+        if cols.len() < 4u64 { continue }
+        if cols[3u64] != "0A" { continue }
+        let local = cols[1u64]
+        let colon = try { local.find(":")? } catch { std.NotFound { .. } => continue }
+        let ip_hex = local[0u64..colon]
+        let port_hex = local[colon + 1u64..local.len()]
+        let is_local = ip_hex == "0100007F" || ip_hex == "00000000" ||
+            ip_hex == "00000000000000000000000001000000" ||
+            ip_hex == "00000000000000000000000000000000"
+        if !is_local { continue }
+        if parse_hex_u64(port_hex) is .Some(pv) {
+            if pv >= 1u64 && pv <= 65535u64 {
+                let port = pv.to_u16()
+                if !is_skipped_non_llm_port(port, self_port) {
+                    push_unique_port(mut out, port, self_port)
+                }
+            }
+        }
+    }
+    out
+}
+
+// Extract port ONLY if the URL explicitly targets localhost / 127.0.0.1 (SSRF guard).
+pub fn extract_loopback_port(raw_url: str) -> Option<u16> {
+    let s = raw_url.trim()
+    let rest = if s.starts_with("http://") {
+        s[7u64..s.len()].clone()
+    } else if s.starts_with("https://") {
+        return .None
+    } else {
+        s.clone()
+    }
+    let slash = try { rest.find("/")? } catch { std.NotFound { .. } => rest.len() }
+    let hostport = rest[0u64..slash]
+    let colon = try { hostport.find(":")? } catch { std.NotFound { .. } => return .None }
+    let host = hostport[0u64..colon].lower()
+    if host != "127.0.0.1" && host != "localhost" && host != "0.0.0.0" {
+        return .None
+    }
+    let port_str = hostport[colon + 1u64..hostport.len()]
+    let .Some(pv) = infertune_amdgpu.parse_u64(port_str) else { return .None }
+    if pv < 1u64 || pv > 65535u64 { return .None }
+    .Some(pv.to_u16())
+}
+
+// Decode chunked transfer encoding into plain bytes.
+pub fn decode_chunked_body(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes = std.bytes.of_str(raw)
+    let n = bytes.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        // Find CRLF ending chunk size line.
+        let crlf: Option<u64> = .None
+        let i = pos
+        while i + 1u64 < n {
+            if bytes[i] == 13u8 && bytes[i + 1u64] == 10u8 {
+                crlf = .Some(i)
+                break
+            }
+            i += 1u64
+        }
+        let .Some(line_end) = crlf else { break }
+        let size_line = try { std.text.from_utf8_slice(bytes[pos..line_end])? } catch { std.Malformed { .. } => break }
+        let semi = try { size_line.find(";")? } catch { std.NotFound { .. } => size_line.len() }
+        let .Some(chunk_len) = parse_hex_u64(size_line[0u64..semi]) else { break }
+        pos = line_end + 2u64
+        if chunk_len == 0u64 { break }
+        let take = if pos + chunk_len <= n { chunk_len } else { n - pos }
+        out.push_bytes(bytes[pos..pos + take])
+        pos += take
+        if pos + 1u64 < n && bytes[pos] == 13u8 && bytes[pos + 1u64] == 10u8 {
+            pos += 2u64
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn decode_http_response(raw: str) -> Option<ParsedHttpResponse> {
+    let sep = try { raw.find("\r\n\r\n")? } catch { std.NotFound { .. } => return .None }
+    let hdr_block = raw[0u64..sep]
+    let body_raw = raw[sep + 4u64..raw.len()]
+    let status: u16 = 0u16
+    let first = true
+    for line in hdr_block.lines() {
+        if first {
+            first = false
+            let parts = line.trim().split(" ")
+            if parts.len() >= 2u64 {
+                if infertune_amdgpu.parse_u64(parts[1u64]) is .Some(code) {
+                    status = code.to_u16()
+                }
+            }
+            break
+        }
+    }
+    if status == 0u16 { return .None }
+    let hdr_low = hdr_block.lower()
+    let body = if hdr_low.contains("transfer-encoding:") && hdr_low.contains("chunked") {
+        decode_chunked_body(body_raw)
+    } else {
+        body_raw.clone()
+    }
+    .Some(ParsedHttpResponse { status: status, headers_lower: hdr_low, body: body })
+}
+
+pub fn classify_model_role(model_id: str) -> str {
+    let m = model_id.lower()
+    if m.contains("rerank") {
+        return "rerank"
+    }
+    if m.contains("embed") || m.starts_with("bge-") || m.starts_with("e5-") ||
+        m.contains("minilm") || m.starts_with("gte-") || m.contains("arctic-embed") {
+        return "embed"
+    }
+    "chat"
+}
+
+priv fn infer_engine_name(headers_lower: str, owned_by: str, port: u16) -> str {
+    let ob = owned_by.lower()
+    if ob.contains("ferrite") { return "Ferrite" }
+    if ob.contains("llamacpp") || headers_lower.contains("server: llama.cpp") { return "llama.cpp" }
+    if ob.contains("vllm") { return "vLLM" }
+    if ob.contains("sglang") { return "SGLang" }
+    if ob.contains("kobold") { return "KoboldCpp" }
+    if ob.contains("lmstudio") || ob == "organization_owner" { return "LM Studio" }
+    if ob == "library" || headers_lower.contains("ollama") { return "Ollama" }
+    if ob.contains("lemonade") || port == 15262u16 { return "Lemonade" }
+    if port == 11434u16 { return "Ollama" }
+    if port == 1234u16 { return "LM Studio" }
+    if port == 8012u16 { return "Ferrite" }
+    if port == 8080u16 || port == 8081u16 { return "llama.cpp" }
+    if port == 8000u16 || port == 8001u16 { return "vLLM" }
+    if port == 30000u16 { return "SGLang" }
+    if port == 5000u16 || port == 5001u16 { return "KoboldCpp" }
+    if port == 1337u16 || port == 39281u16 { return "Jan" }
+    if port == 4891u16 { return "GPT4All" }
+    "OpenAI-compat"
+}
+
+// Validate & extract model IDs + engine from an OpenAI /v1/models or Ollama /api/tags JSON body.
+pub fn parse_models_payload(body: str, headers_lower: str, port: u16) -> Option<(str, Vec<str>)> {
+    let trimmed = body.trim()
+    if !trimmed.starts_with("{") { return .None }
+    let bs = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bs)
+    let models = Vec.new<str>()
+    let owned_by = ""
+    let has_valid_list = false
+
+    let data_opt = try { cur.opt_field("data")? } catch { std.json.Bad { .. } => .None }
+    if data_opt is .Some(dc) {
+        let dcm = dc
+        let is_arr = try {
+            let k = dcm.kind()?
+            k == .Array
+        } catch { std.json.Bad { .. } => false }
+        if is_arr {
+            has_valid_list = true
+            while true {
+                let elem = try { dcm.next_elem()? } catch { std.json.Bad { .. } => .None }
+                if elem is .Some(ec) {
+                    if try { ec.opt_str("id")? } catch { std.json.Bad { .. } => .None } is .Some(mid) {
+                        if !mid.is_empty() {
+                            models.push(mid)
+                        }
+                    }
+                    if owned_by.is_empty() {
+                        if try { ec.opt_str("owned_by")? } catch { std.json.Bad { .. } => .None } is .Some(ob) {
+                            owned_by = ob
+                        }
+                    }
+                } else {
+                    break
+                }
+            }
+        }
+    }
+
+    if models.is_empty() {
+        let m_opt = try { cur.opt_field("models")? } catch { std.json.Bad { .. } => .None }
+        if m_opt is .Some(mc) {
+            let mcm = mc
+            let is_arr = try {
+                let k = mcm.kind()?
+                k == .Array
+            } catch { std.json.Bad { .. } => false }
+            if is_arr {
+                has_valid_list = true
+                while true {
+                    let elem = try { mcm.next_elem()? } catch { std.json.Bad { .. } => .None }
+                    if elem is .Some(ec) {
+                        let nm = try { ec.opt_str("name")? } catch { std.json.Bad { .. } => .None }
+                        if nm is .Some(s) && !s.is_empty() {
+                            models.push(s)
+                        } else if try { ec.opt_str("model")? } catch { std.json.Bad { .. } => .None } is .Some(s2) && !s2.is_empty() {
+                            models.push(s2)
+                        }
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    if !has_valid_list {
+        return .None
+    }
+    // Reject non-inference servers returning an empty data array without object:"list" or llama/ollama hints.
+    if models.is_empty() {
+        let obj_val = try { cur.opt_str("object")? } catch { std.json.Bad { .. } => .None }
+        if obj_val != .Some("list") {
+            return .None
+        }
+    }
+    let engine = infer_engine_name(headers_lower, owned_by, port)
+    .Some((engine, models))
+}
+
+// Parse one SSE `data: ...` line from /v1/chat/completions (supports both standard + reasoning models).
+pub fn parse_sse_chunk_line(raw_line: str) -> SseDeltaInfo {
+    let line = raw_line.trim()
+    if !line.starts_with("data:") {
+        return SseDeltaInfo { is_done: false, token_hit: 0u64, usage_tokens: .None, engine_tps: .None }
+    }
+    let payload = line[5u64..line.len()].trim()
+    if payload == "[DONE]" {
+        return SseDeltaInfo { is_done: true, token_hit: 0u64, usage_tokens: .None, engine_tps: .None }
+    }
+    if !payload.starts_with("{") {
+        return SseDeltaInfo { is_done: false, token_hit: 0u64, usage_tokens: .None, engine_tps: .None }
+    }
+    let bs = std.bytes.of_str(payload)
+    let cur = std.json.Cursor.new(bs)
+    let hit: u64 = 0u64
+    let usage_toks: Option<u64> = .None
+    let eng_tps: Option<f64> = .None
+
+    let ch_opt = try { cur.opt_field("choices")? } catch { std.json.Bad { .. } => .None }
+    if ch_opt is .Some(cc) {
+        let ccm = cc
+        let first_opt = try { ccm.next_elem()? } catch { std.json.Bad { .. } => .None }
+        if first_opt is .Some(c0) {
+            let delta_opt = try { c0.opt_field("delta")? } catch { std.json.Bad { .. } => .None }
+            if delta_opt is .Some(dc) {
+                if try { dc.opt_str("content")? } catch { std.json.Bad { .. } => .None } is .Some(s) && !s.is_empty() {
+                    hit = 1u64
+                } else if try { dc.opt_str("reasoning_content")? } catch { std.json.Bad { .. } => .None } is .Some(s2) && !s2.is_empty() {
+                    hit = 1u64
+                } else if try { dc.opt_str("reasoning")? } catch { std.json.Bad { .. } => .None } is .Some(s3) && !s3.is_empty() {
+                    hit = 1u64
+                }
+            }
+            if hit == 0u64 {
+                if try { c0.opt_str("text")? } catch { std.json.Bad { .. } => .None } is .Some(st) && !st.is_empty() {
+                    hit = 1u64
+                }
+            }
+        }
+    }
+
+    let u_opt = try { cur.opt_field("usage")? } catch { std.json.Bad { .. } => .None }
+    if u_opt is .Some(uc) {
+        if try { uc.opt_u64("completion_tokens")? } catch { std.json.Bad { .. } => .None } is .Some(ct) {
+            if ct > 0u64 { usage_toks = .Some(ct) }
+        }
+    }
+    let t_opt = try { cur.opt_field("timings")? } catch { std.json.Bad { .. } => .None }
+    if t_opt is .Some(tc) {
+        if try { tc.opt_f64("predicted_per_second")? } catch { std.json.Bad { .. } => .None } is .Some(tps) {
+            if tps > 0.0 { eng_tps = .Some(tps) }
+        }
+    }
+
+    SseDeltaInfo { is_done: false, token_hit: hit, usage_tokens: usage_toks, engine_tps: eng_tps }
+}
+
+// Fast non-blocking single-request HTTP GET on 127.0.0.1:<port> with strict connect + read timeouts.
+priv fn loopback_http_get(port: u16, path: str, connect_ms: i64, read_ms: u64) -> Option<ParsedHttpResponse> needs { std.os.Libc, std.sys.Clock, std.sys.Poll } {
+    let fd_res: Result<std.os.Fd, std.os.Errno> = try {
+        .Ok(std.os.tcp_connect(0x7F000001u32, port, .Some(std.os.Timespec { sec: 0i64, nsec: connect_ms * 1_000_000i64 }))?)
+    } catch {
+        std.os.Errno { code } => .Err(std.os.Errno { code }),
+    }
+    let .Ok(fd) = fd_res else { return .None }
+    defer std.os.close_quiet(move fd)
+
+    let req = "GET ${path} HTTP/1.1\r\nHost: 127.0.0.1:${std.text.show(port)}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    let sent_ok = try {
+        std.os.send_all(fd, std.bytes.of_str(req))?
+        true
+    } catch { std.os.Errno { .. } => false }
+    if !sent_ok { return .None }
+
+    let _ = try { std.os.set_nonblocking(fd)? } catch { std.os.Errno { .. } => () }
+    let poller_res: Result<std.sys.Poller, ()> = try { .Ok(std.sys.Poll.open()?) } catch { std.sys.IoError { .. } => .Err(()) }
+    let .Ok(poller) = poller_res else { return .None }
+    let raw_fd = fd.borrow().raw_fd()
+    let reg_ok = try {
+        std.sys.Poll.register(mut poller, raw_fd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !reg_ok {
+        let _ = try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => () }
+        return .None
+    }
+
+    let acc = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    for _ in 0u64..8192u64 { chunk.push_byte(0u8) }
+    let events = Vec.new<std.sys.PollEvent>()
+    let deadline_ns = std.sys.Clock.now() + read_ms * 1_000_000u64
+
+    while acc.len() < 65536u64 {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns { break }
+        let rem = deadline_ns - now
+        let wait_ns = if rem > 40_000_000u64 { 40_000_000u64 } else { rem }
+        let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))? } catch { std.sys.IoError { .. } => 0u64 }
+        let got_eof = false
+        while acc.len() < 65536u64 {
+            let rres: Result<u64, std.os.Errno> = try {
+                .Ok(std.os.recv(fd, mut chunk.slice_mut(0u64, 8192u64))?)
+            } catch {
+                std.os.Errno { code } => .Err(std.os.Errno { code }),
+            }
+            match rres {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        got_eof = true
+                        break
+                    }
+                    acc.push_bytes(chunk.view_of()[0u64..n])
+                },
+                .Err(e) => {
+                    if e.code != std.os.EAGAIN { got_eof = true }
+                    break
+                },
+            }
+        }
+        if got_eof { break }
+    }
+
+    let _ = try { std.sys.Poll.deregister(mut poller, raw_fd)? } catch { std.sys.IoError { .. } => () }
+    let _ = try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => () }
+
+    let raw_str = acc.to_str() ?? ""
+    if raw_str.is_empty() { return .None }
+    decode_http_response(raw_str)
+}
+
+pub fn probe_loopback_endpoint(port: u16) -> Option<DiscoveredEndpoint> needs { std.os.Libc, std.sys.Clock, std.sys.Poll } {
+    let t0 = std.sys.Clock.now()
+    let resp_opt = loopback_http_get(port, "/v1/models", 80i64, 180u64)
+    let parsed: Option<(str, Vec<str>)> = .None
+    if resp_opt is .Some(resp) {
+        if resp.status >= 200u16 && resp.status < 300u16 {
+            parsed = parse_models_payload(resp.body, resp.headers_lower, port)
+        }
+    }
+    // Ollama fallback on /api/tags when /v1/models is empty or disabled.
+    if parsed is .None && (port == 11434u16 || port == 11435u16) {
+        if loopback_http_get(port, "/api/tags", 80i64, 180u64) is .Some(r2) {
+            if r2.status >= 200u16 && r2.status < 300u16 {
+                parsed = parse_models_payload(r2.body, r2.headers_lower, port)
+            }
+        }
+    }
+    let .Some((engine, models)) = parsed else { return .None }
+    let t1 = std.sys.Clock.now()
+    let lat_ms = if t1 >= t0 { (t1 - t0).to_f64() / 1_000_000.0 } else { 1.0 }
+
+    let active_model = ""
+    let role = "chat"
+    if !models.is_empty() {
+        let found_chat = for i in 0..models.len() {
+            let m = models[i]
+            if classify_model_role(m) == "chat" {
+                active_model = m.clone()
+                role = "chat"
+                break true
+            }
+        } else {
+            false
+        }
+        if !found_chat {
+            active_model = models[0u64].clone()
+            role = classify_model_role(active_model)
+        }
+    }
+
+    let rank: i64 = 0i64
+    if role == "chat" { rank += 200i64 }
+    if !active_model.is_empty() && active_model != "default" { rank += 30i64 }
+    if engine != "OpenAI-compat" { rank += 20i64 }
+    rank -= lat_ms.to_i64()
+
+    .Some(DiscoveredEndpoint {
+        port: port,
+        url: "http://127.0.0.1:${std.text.show(port)}/v1",
+        engine: engine,
+        role: role,
+        models: models,
+        active_model: active_model,
+        latency_ms: lat_ms,
+        rank: rank,
+    })
+}
+
+priv fn endpoint_to_json(ep: DiscoveredEndpoint) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"port\":${std.text.show(ep.port)},\"url\":${jstr(ep.url)},\"engine\":${jstr(ep.engine)},\"role\":${jstr(ep.role)},\"active_model\":${jstr(ep.active_model)},\"latency_ms\":${std.text.show(ep.latency_ms)},\"rank\":${std.text.show(ep.rank)},\"models\":[")
+    for i in 0..ep.models.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str(jstr(ep.models[i]))
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+pub fn discover_local_endpoints_json(self_port: u16) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Poll } {
+    let t0 = std.sys.Clock.now()
+    let candidates = Vec.new<u16>()
+
+    // 1. Check user environment variables first (cross-platform Linux + Windows).
+    let env_keys = Vec.new<str>()
+    env_keys.push("OPENAI_BASE_URL")
+    env_keys.push("LLAMA_SERVER_URL")
+    env_keys.push("OLLAMA_HOST")
+    env_keys.push("VLLM_HOST")
+    for i in 0..env_keys.len() {
+        if std.sys.Env.var_non_empty(env_keys[i]) is .Some(v) {
+            if extract_loopback_port(v) is .Some(p) {
+                push_unique_port(mut candidates, p, self_port)
+            }
+        }
+    }
+
+    // 2. Well-known local LLM inference server ports (cross-platform Linux + Windows).
+    let well_known: [u16; 20] = [
+        8012u16, 8080u16, 11434u16, 1234u16, 8000u16,
+        8081u16, 8001u16, 5000u16, 5001u16, 30000u16,
+        1337u16, 39281u16, 4891u16, 8082u16, 8088u16,
+        8888u16, 9000u16, 11435u16, 1260u16, 1261u16,
+    ]
+    for i in 0u64..20u64 {
+        push_unique_port(mut candidates, well_known[i], self_port)
+    }
+
+    // 3. On Linux, also discover any custom-port local LISTEN sockets via /proc/net/tcp{,6}.
+    let extra_added: u64 = 0u64
+    let proc_paths = Vec.new<str>()
+    proc_paths.push("/proc/net/tcp")
+    proc_paths.push("/proc/net/tcp6")
+    for pi in 0..proc_paths.len() {
+        let txt = try { std.sys.Fs.read_text(proc_paths[pi])? } catch {
+            std.sys.IoError { .. } => "",
+            std.Malformed { .. } => "",
+        }
+        if !txt.is_empty() {
+            let ports = parse_proc_net_tcp_ports(txt, self_port)
+            for j in 0..ports.len() {
+                if extra_added >= 24u64 { break }
+                let before = candidates.len()
+                push_unique_port(mut candidates, ports[j], self_port)
+                if candidates.len() > before {
+                    extra_added += 1u64
+                }
+            }
+        }
+    }
+
+    let found = Vec.new<DiscoveredEndpoint>()
+    for i in 0..candidates.len() {
+        if probe_loopback_endpoint(candidates[i]) is .Some(ep) {
+            found.push(ep)
+        }
+    }
+
+    // Sort found endpoints descending by rank (best generative chat LLM first).
+    let n = found.len()
+    let a: u64 = 0u64
+    while a < n {
+        let best_i = a
+        let b = a + 1u64
+        while b < n {
+            if found[b].rank > found[best_i].rank {
+                best_i = b
+            }
+            b += 1u64
+        }
+        if best_i != a {
+            let tmp = found[a].clone()
+            found[a] = found[best_i].clone()
+            found[best_i] = tmp
+        }
+        a += 1u64
+    }
+
+    let t1 = std.sys.Clock.now()
+    let scan_ms = if t1 >= t0 { (t1 - t0).to_f64() / 1_000_000.0 } else { 0.0 }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"endpoints\":[")
+    for i in 0..found.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str(endpoint_to_json(found[i]))
+    }
+    let rec = if found.len() > 0u64 { endpoint_to_json(found[0u64]) } else { "null" }
+    out.push_str("],\"recommended\":${rec},\"scanned_ports\":${std.text.show(candidates.len())},\"scan_ms\":${std.text.show(scan_ms)}}")
+    out.to_str() ?? "{\"endpoints\":[],\"recommended\":null,\"scanned_ports\":0,\"scan_ms\":0}"
+}
+
+pub fn probe_endpoint_url_json(url: str, self_port: u16) -> str needs { std.os.Libc, std.sys.Clock, std.sys.Poll } {
+    let .Some(port) = extract_loopback_port(url) else {
+        return "{\"ok\":false,\"error\":{\"code\":1002,\"message\":\"Only localhost / 127.0.0.1 endpoints can be server-probed\"}}"
+    }
+    if port == self_port {
+        return "{\"ok\":false,\"error\":{\"code\":1002,\"message\":\"Cannot probe InferTune Studio's own port\"}}"
+    }
+    match probe_loopback_endpoint(port) {
+        .Some(ep) => "{\"ok\":true,\"result\":${endpoint_to_json(ep)}}",
+        .None => "{\"ok\":false,\"error\":{\"code\":1004,\"message\":\"No OpenAI-compatible inference server responded on 127.0.0.1:${std.text.show(port)}\"}}",
+    }
+}
+
+// Sample current live GPU power (W) and peak temperature (C) from WebState without touching /dev/dri or writing /sys.
+priv fn sample_gpu_power_temp(mut state: WebState, gpu_id: str) -> (Option<f64>, Option<f64>) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let tel_json = if state.socket_path is .Some(sock) {
+        state.rpc_seq += 1i64
+        match unix_rpc_call(sock, state.rpc_seq, "get_telemetry", "{\"gpu\":${jstr(gpu_id)}}") {
+            .Ok(line) => match extract_rpc_result(line) { .Ok(r) => r, .Err(_) => "" },
+            .Err(_) => "",
+        }
+    } else if find_gpu_idx(state, gpu_id) is .Some(idx) {
+        local_telemetry_for_gpu(state, idx)
+    } else {
+        ""
+    }
+    if tel_json.is_empty() { return (.None, .None) }
+    let bs = std.bytes.of_str(tel_json)
+    let cur = std.json.Cursor.new(bs)
+    let pw = try { cur.opt_f64("power_w")? } catch { std.json.Bad { .. } => .None }
+    let tc: Option<f64> = .None
+    let t_opt = try { cur.opt_field("temp_c")? } catch { std.json.Bad { .. } => .None }
+    if t_opt is .Some(tcur) {
+        let j = try { tcur.opt_f64("junction")? } catch { std.json.Bad { .. } => .None }
+        if j is .Some(jv) {
+            tc = .Some(jv)
+        } else {
+            tc = try { tcur.opt_f64("edge")? } catch { std.json.Bad { .. } => .None }
+        }
+    }
+    (pw, tc)
+}
+
+// Execute a streaming loopback OpenAI /v1/chat/completions benchmark directly from Blood (zero CORS!),
+// while sampling live GPU power/temperature at 4 Hz and keeping Studio SSE clients fed at cadence.
+pub fn run_loopback_inference_bench(
+    params_raw: str,
+    self_port: u16,
+    mut state: WebState,
+    mut conns: Vec<HttpConn>,
+    interval_ns: u64,
+    mut last_push_ns: u64,
+) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Poll } {
+    let pbs = std.bytes.of_str(params_raw)
+    let pcur = std.json.Cursor.new(pbs)
+    let url = c_opt_str(pcur, "url") ?? ""
+    let model = c_opt_str(pcur, "model") ?? "default"
+    let gpu_id = c_opt_str(pcur, "gpu") ?? ""
+    let max_tok_raw = c_opt_i64(pcur, "max_tokens") ?? 64i64
+    let max_tokens = if max_tok_raw < 8i64 { 8i64 } else if max_tok_raw > 512i64 { 512i64 } else { max_tok_raw }
+
+    let .Some(port) = extract_loopback_port(url) else {
+        return "{\"ok\":false,\"error\":{\"code\":1002,\"message\":\"Server-side benchmark requires a localhost / 127.0.0.1 URL\"}}"
+    }
+    if port == self_port {
+        return "{\"ok\":false,\"error\":{\"code\":1002,\"message\":\"Cannot benchmark InferTune Studio's own port\"}}"
+    }
+
+    let fd_res: Result<std.os.Fd, std.os.Errno> = try {
+        .Ok(std.os.tcp_connect(0x7F000001u32, port, .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))?)
+    } catch {
+        std.os.Errno { code } => .Err(std.os.Errno { code }),
+    }
+    let .Ok(fd) = fd_res else {
+        return "{\"ok\":false,\"error\":{\"code\":1004,\"message\":\"Could not connect to 127.0.0.1:${std.text.show(port)}\"}}"
+    }
+    defer std.os.close_quiet(move fd)
+
+    let req_body = "{\"model\":${jstr(model)},\"stream\":true,\"stream_options\":{\"include_usage\":true},\"temperature\":0.0,\"max_tokens\":${std.text.show(max_tokens)},\"messages\":[{\"role\":\"system\",\"content\":\"You are a concise technical benchmark responder.\"},{\"role\":\"user\",\"content\":\"Explain how GPU power capping affects memory-bandwidth-bound LLM decode latency and energy efficiency in 6 concise bullet points.\"}]}"
+    let req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:${std.text.show(port)}\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: ${std.text.show(req_body.len())}\r\nConnection: close\r\n\r\n${req_body}"
+
+    let t_start = std.sys.Clock.now()
+    let sent_ok = try {
+        std.os.send_all(fd, std.bytes.of_str(req))?
+        true
+    } catch { std.os.Errno { .. } => false }
+    if !sent_ok {
+        return "{\"ok\":false,\"error\":{\"code\":1004,\"message\":\"Failed sending benchmark request to 127.0.0.1:${std.text.show(port)}\"}}"
+    }
+
+    let _ = try { std.os.set_nonblocking(fd)? } catch { std.os.Errno { .. } => () }
+    let poller_res: Result<std.sys.Poller, ()> = try { .Ok(std.sys.Poll.open()?) } catch { std.sys.IoError { .. } => .Err(()) }
+    let .Ok(poller) = poller_res else {
+        return "{\"ok\":false,\"error\":{\"code\":1004,\"message\":\"Failed to open poll queue for benchmark\"}}"
+    }
+    let raw_fd = fd.borrow().raw_fd()
+    let reg_ok = try {
+        std.sys.Poll.register(mut poller, raw_fd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !reg_ok {
+        let _ = try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => () }
+        return "{\"ok\":false,\"error\":{\"code\":1004,\"message\":\"Failed to register benchmark socket\"}}"
+    }
+
+    let raw_buf = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    for _ in 0u64..8192u64 { chunk.push_byte(0u8) }
+    let events = Vec.new<std.sys.PollEvent>()
+
+    let headers_done = false
+    let http_status: u16 = 0u16
+    let scan_offset: u64 = 0u64
+    let t_first: Option<u64> = .None
+    let chunk_tokens: u64 = 0u64
+    let usage_tokens: Option<u64> = .None
+    let engine_tps: Option<f64> = .None
+    let done = false
+
+    let sum_w = 0.0
+    let w_samples: u64 = 0u64
+    let peak_c = 0.0
+    let last_sample_ns: u64 = 0u64
+    let deadline_ns = t_start + 35_000_000_000u64
+
+    while !done {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns { break }
+
+        // Sample live GPU power/temperature every 100ms while inference executes!
+        if !gpu_id.is_empty() && (last_sample_ns == 0u64 || now >= last_sample_ns + 100_000_000u64) {
+            last_sample_ns = now
+            let (pw_opt, tc_opt) = sample_gpu_power_temp(mut state, gpu_id)
+            if pw_opt is .Some(pw) && pw > 0.0 {
+                sum_w += pw
+                w_samples += 1u64
+            }
+            if tc_opt is .Some(tc) && tc > peak_c {
+                peak_c = tc
+            }
+        }
+
+        // Keep Studio SSE telemetry clients smoothly fed during the inference call.
+        let sse_cnt = count_sse_clients(conns)
+        if sse_cnt > 0u64 && now >= last_push_ns && (now - last_push_ns) >= interval_ns {
+            last_push_ns = now
+            let snap = build_snapshot_json(mut state, sse_cnt)
+            let frame_bytes = std.bytes.of_str("event: snapshot\ndata: ${snap}\n\n")
+            for ci in 0..conns.len() {
+                if !conns[ci].closed && conns[ci].is_sse {
+                    let _ = send_raw_all(conns[ci].raw_fd, frame_bytes)
+                }
+            }
+        }
+
+        let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(80_000_000u64))? } catch { std.sys.IoError { .. } => 0u64 }
+
+        let got_eof = false
+        while true {
+            let rres: Result<u64, std.os.Errno> = try {
+                .Ok(std.os.recv(fd, mut chunk.slice_mut(0u64, 8192u64))?)
+            } catch {
+                std.os.Errno { code } => .Err(std.os.Errno { code }),
+            }
+            match rres {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        got_eof = true
+                        break
+                    }
+                    if raw_buf.len() + n <= 524_288u64 {
+                        raw_buf.push_bytes(chunk.view_of()[0u64..n])
+                    }
+                },
+                .Err(e) => {
+                    if e.code != std.os.EAGAIN { got_eof = true }
+                    break
+                },
+            }
+        }
+
+        // Parse HTTP headers once arrived.
+        if !headers_done {
+            let view = raw_buf.view_of()
+            let vlen = view.len
+            let i: u64 = 0u64
+            while i + 3u64 < vlen {
+                if view[i] == 13u8 && view[i + 1u64] == 10u8 && view[i + 2u64] == 13u8 && view[i + 3u64] == 10u8 {
+                    let hdr = try { std.text.from_utf8_slice(view[0u64..i])? } catch { std.Malformed { .. } => "" }
+                    for hline in hdr.lines() {
+                        let parts = hline.trim().split(" ")
+                        if parts.len() >= 2u64 {
+                            if infertune_amdgpu.parse_u64(parts[1u64]) is .Some(code) {
+                                http_status = code.to_u16()
+                            }
+                        }
+                        break
+                    }
+                    headers_done = true
+                    scan_offset = i + 4u64
+                    break
+                }
+                i += 1u64
+            }
+            if headers_done && (http_status < 200u16 || http_status >= 300u16) {
+                done = true
+            }
+        }
+
+        // Scan any newly arrived complete SSE lines (works cleanly even over chunked transfer framing!).
+        if headers_done && !done {
+            let view = raw_buf.view_of()
+            let vlen = view.len
+            while scan_offset < vlen {
+                let nl: Option<u64> = .None
+                let j = scan_offset
+                while j < vlen {
+                    if view[j] == 10u8 {
+                        nl = .Some(j)
+                        break
+                    }
+                    j += 1u64
+                }
+                let .Some(nl_idx) = nl else { break }
+                let line_str = try { std.text.from_utf8_slice(view[scan_offset..nl_idx])? } catch { std.Malformed { .. } => "" }
+                scan_offset = nl_idx + 1u64
+                let info = parse_sse_chunk_line(line_str)
+                if info.token_hit > 0u64 {
+                    if t_first is .None {
+                        t_first = .Some(std.sys.Clock.now())
+                    }
+                    chunk_tokens += info.token_hit
+                }
+                if info.usage_tokens is .Some(ut) {
+                    usage_tokens = .Some(ut)
+                }
+                if info.engine_tps is .Some(et) {
+                    engine_tps = .Some(et)
+                }
+                if info.is_done {
+                    done = true
+                    break
+                }
+            }
+        }
+
+        if got_eof { break }
+    }
+
+    let t_end = std.sys.Clock.now()
+    let _ = try { std.sys.Poll.deregister(mut poller, raw_fd)? } catch { std.sys.IoError { .. } => () }
+    let _ = try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => () }
+
+    if !headers_done || http_status < 200u16 || http_status >= 300u16 {
+        let code_str = if headers_done { std.text.show(http_status) } else { "timeout" }
+        return "{\"ok\":false,\"error\":{\"code\":1004,\"message\":\"Inference server 127.0.0.1:${std.text.show(port)} returned HTTP ${code_str}\"}}"
+    }
+
+    // Final active-load power/temp sample right at completion.
+    if !gpu_id.is_empty() {
+        let (pw_opt, tc_opt) = sample_gpu_power_temp(mut state, gpu_id)
+        if pw_opt is .Some(pw) && pw > 0.0 {
+            sum_w += pw
+            w_samples += 1u64
+        }
+        if tc_opt is .Some(tc) && tc > peak_c {
+            peak_c = tc
+        }
+    }
+
+    let first_ns = t_first ?? t_end
+    let ttft_ms = if first_ns >= t_start { (first_ns - t_start).to_f64() / 1_000_000.0 } else { 0.0 }
+    let decode_raw_s = if t_end >= first_ns { (t_end - first_ns).to_f64() / 1_000_000_000.0 } else { 0.05 }
+    let decode_s = if decode_raw_s < 0.05 { 0.05 } else { decode_raw_s }
+    let gen_tokens = usage_tokens ?? (if chunk_tokens > 0u64 { chunk_tokens } else { 1u64 })
+    let tok_per_s = if chunk_tokens == 0u64 && usage_tokens is .None {
+        if engine_tps is .Some(et) { et } else { 0.0 }
+    } else {
+        gen_tokens.to_f64() / decode_s
+    }
+    if tok_per_s <= 0.0 {
+        return "{\"ok\":false,\"error\":{\"code\":1004,\"message\":\"No tokens streamed from ${model} (check if model is a chat LLM, not an embedding model)\"}}"
+    }
+
+    let avg_w = if w_samples > 0u64 { sum_w / w_samples.to_f64() } else { 1.0 }
+    "{\"ok\":true,\"result\":{\"endpoint\":${jstr("http://127.0.0.1:${std.text.show(port)}/v1")},\"model\":${jstr(model)},\"tokens\":${std.text.show(gen_tokens)},\"ttft_ms\":${std.text.show(ttft_ms)},\"decode_s\":${std.text.show(decode_s)},\"tok_per_s\":${std.text.show(tok_per_s)},\"avg_w\":${std.text.show(avg_w)},\"peak_c\":${std.text.show(peak_c)},\"samples\":${std.text.show(w_samples)},\"unit\":\"tok/s\"}}"
+}

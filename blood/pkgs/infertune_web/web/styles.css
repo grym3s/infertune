@@ -1034,6 +1034,80 @@ input[type="text"]:focus, textarea:focus { border-color: var(--signal-line); }
   flex-direction: column;
   gap: 7px;
 }
+.opt-disc-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.opt-disc-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  color: var(--ink-2);
+  min-width: 0;
+}
+.opt-disc-badge em {
+  font-style: normal;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.disc-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--amber);
+  flex-shrink: 0;
+}
+.opt-disc-badge.connected { color: var(--mint); }
+.opt-disc-badge.connected .disc-dot { background: var(--mint); box-shadow: 0 0 8px var(--mint); }
+.opt-disc-badge.none { color: var(--ink-3); }
+.opt-disc-badge.none .disc-dot { background: var(--ink-3); }
+.opt-disc-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  max-height: 58px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.disc-pill {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--hairline);
+  background: var(--bg-panel);
+  color: var(--ink-2);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+  max-width: 100%;
+}
+.disc-pill:hover { border-color: var(--hairline-hi); color: var(--ink); }
+.disc-pill.active {
+  background: rgba(16, 185, 129, 0.14);
+  border-color: rgba(16, 185, 129, 0.55);
+  color: var(--ink);
+  font-weight: 700;
+}
+.disc-pill .dp-tag {
+  font-size: 8px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--bg-well);
+  color: var(--ink-3);
+  text-transform: uppercase;
+}
+.disc-pill.active .dp-tag { background: rgba(16, 185, 129, 0.22); color: var(--mint); }
+.disc-pill.muted { opacity: 0.72; }
 .opt-row { display: flex; gap: 6px; align-items: center; }
 .opt-num {
   width: 74px;

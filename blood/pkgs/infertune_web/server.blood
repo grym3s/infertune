@@ -162,6 +162,27 @@ priv fn find_conn_by_token(conns: Vec<HttpConn>, tok: u64) -> Option<u64> {
     .None
 }
 
+priv fn extract_bench_params(body: str) -> Option<str> {
+    let bs = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(bs)
+    let m = c_opt_str(cur, "method")
+    if m != .Some("inference_bench") {
+        return .None
+    }
+    let params_raw = try {
+        let pf = cur.opt_field("params")?
+        if pf is .Some(pc) {
+            std.text.from_utf8_slice(pc.raw()?)?
+        } else {
+            "{}"
+        }
+    } catch {
+        std.json.Bad { .. } => "{}",
+        std.Malformed { .. } => "{}",
+    }
+    .Some(params_raw)
+}
+
 pub fn serve_http(
     bind_addr: u32,
     port: u16,
@@ -169,7 +190,8 @@ pub fn serve_http(
     assets_dir: Option<str>,
     mut state: WebState,
     stop_immediately: bool,
-) -> std.Result<(), str> needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Signals } {
+) -> std.Result<(), str> needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Signals } {
+    state.self_port = port
     let listener_res: Result<std.os.Fd, std.os.Errno> = try { .Ok(std.os.tcp_listen(bind_addr, port, 128i32)?) } catch { std.os.Errno { code } => .Err(std.os.Errno { code }) }
     let .Ok(listener) = listener_res else {
         return .Err("failed to bind TCP port ${std.text.show(port)}")
@@ -306,7 +328,12 @@ pub fn serve_http(
                                 } else if req.method == "GET" && req.path == "/api/bootstrap" {
                                     build_http_response("200 OK", "application/json", build_bootstrap_json(mut state, sse_cnt))
                                 } else if req.method == "POST" && req.path == "/api/rpc" {
-                                    build_http_response("200 OK", "application/json", handle_rpc_body(mut state, req.body, sse_cnt))
+                                    let rpc_json = if extract_bench_params(req.body) is .Some(bparams) {
+                                        run_loopback_inference_bench(bparams, port, mut state, mut conns, interval_ns, mut last_push_ns)
+                                    } else {
+                                        handle_rpc_body(mut state, req.body, sse_cnt)
+                                    }
+                                    build_http_response("200 OK", "application/json", rpc_json)
                                 } else {
                                     build_http_response("404 Not Found", "application/json", "{\"ok\":false,\"error\":\"not found\"}")
                                 }

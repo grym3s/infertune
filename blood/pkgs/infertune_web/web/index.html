@@ -322,17 +322,23 @@
             </div>
           </div>
 
-          <!-- OpenAI-compatible Endpoint Settings -->
+          <!-- OpenAI-compatible Endpoint Settings (Auto-Discovered & Zero-CORS Loopback) -->
           <div class="opt-well" id="opt-openai-box">
+            <div class="opt-disc-head">
+              <span class="opt-disc-badge" id="opt-conn-badge"><i class="disc-dot"></i><em id="opt-conn-text">Scanning local servers…</em></span>
+              <button type="button" class="mini-chip" id="btn-opt-scan" title="Auto-discover local llama.cpp, Ollama, vLLM, LM Studio, Ferrite servers">↻ Auto-Find</button>
+            </div>
+            <div class="opt-disc-list hidden" id="opt-disc-list"></div>
             <div class="opt-row">
-              <input type="text" id="opt-api-url" value="http://127.0.0.1:8080/v1" placeholder="http://127.0.0.1:8080/v1" />
+              <input type="text" id="opt-api-url" value="" placeholder="Auto-detected or http://127.0.0.1:8080/v1" />
               <button type="button" class="chip-btn" id="btn-opt-probe">Probe</button>
             </div>
             <div class="opt-row">
-              <input type="text" id="opt-model" value="" placeholder="Model ID (auto-detected on Probe)" />
-              <input type="number" id="opt-max-tokens" value="64" min="16" max="512" title="Output tokens per step" class="opt-num" />
+              <input type="text" id="opt-model" list="opt-models-list" value="" placeholder="Model ID (auto-selected)" />
+              <datalist id="opt-models-list"></datalist>
+              <input type="number" id="opt-max-tokens" value="128" min="16" max="512" title="Output tokens per step" class="opt-num" />
             </div>
-            <div class="opt-hint" id="opt-probe-hint">Works with llama-server, vLLM, Ollama &amp; LM Studio on localhost</div>
+            <div class="opt-hint" id="opt-probe-hint">Auto-detects llama-server, Ferrite, Ollama, vLLM &amp; LM Studio (zero-CORS loopback bridge)</div>
           </div>
 
           <div class="opt-section">

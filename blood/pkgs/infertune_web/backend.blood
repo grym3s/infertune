@@ -21,6 +21,7 @@ pub struct WebState {
     pub sysfs_root: str,
     pub socket_path: Option<str>,
     pub mock_mode: bool,
+    pub self_port: u16,
     pub start_ns: u64,
     pub gpus: Vec<infertune_amdgpu.PciDevice>,
     pub mock_state: infertune_amdgpu.MockDriverState,
@@ -126,6 +127,7 @@ pub fn init_web_state(sysfs_root: str, socket_path: Option<str>, mock_mode: bool
         sysfs_root: sysfs_root.clone(),
         socket_path: socket_path.clone(),
         mock_mode: mock_mode,
+        self_port: 7797u16,
         start_ns: std.sys.Clock.now(),
         gpus: gpus,
         mock_state: mock_state,
@@ -627,7 +629,7 @@ priv fn c_opt_bool(c: std.json.Cursor, key: str) -> Option<bool> {
     try { c.opt_bool(key)? } catch { std.json.Bad { .. } => .None }
 }
 
-pub fn handle_rpc_body(mut state: WebState, body: str, sse_clients: u64) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+pub fn handle_rpc_body(mut state: WebState, body: str, sse_clients: u64) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Poll } {
     let bs = std.bytes.of_str(body)
     let cur = std.json.Cursor.new(bs)
     let method_opt = c_opt_str(cur, "method")
@@ -644,6 +646,18 @@ pub fn handle_rpc_body(mut state: WebState, body: str, sse_clients: u64) -> str 
     } catch {
         std.json.Bad { .. } => "{}",
         std.Malformed { .. } => "{}",
+    }
+
+    // Zero-config local inference endpoint discovery & server-side loopback probe (works in all modes, zero CORS).
+    if method == "discover_inference" {
+        let res_j = discover_local_endpoints_json(state.self_port)
+        return "{\"ok\":true,\"result\":${res_j}}"
+    }
+    if method == "probe_inference" {
+        let pbs_pr = std.bytes.of_str(params_raw)
+        let pcur_pr = std.json.Cursor.new(pbs_pr)
+        let url = c_opt_str(pcur_pr, "url") ?? ""
+        return probe_endpoint_url_json(url, state.self_port)
     }
 
     // Pure Blood core optimization schedule calculation (read-only, works in all modes).

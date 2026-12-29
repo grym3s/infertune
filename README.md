@@ -49,7 +49,7 @@ Press **`T`** anytime to switch instantaneously between **Obsidian Foundry** (br
 | ![Titanium Optimizer](docs/assets/studio-optimize-titanium.png) | ![4-Lane Telemetry](docs/assets/studio-telemetry.png) |
 
 ### Key Instrument Controls
-- **Built-in Inference Benchmark & Pareto Optimizer (`O`):** Measures real streaming `decode tok/s`, `TTFT`, `avg Watts`, `tok/s/W`, and `Wh per 1M tokens` against any local OpenAI-compatible LLM server (`llama-server`, `vLLM`, `Ollama`, `LM Studio`), a built-in WebGL2 GPU compute shader bench, or `--mock` physics sweeps; plots the Pareto frontier with performance floor and offers review-first **Save / Save & Apply / Export JSON**.
+- **Zero-Config Inference Auto-Discovery & Pareto Optimizer (`O`):** Automatically discovers and connects to running local LLM servers (`Ferrite`, `llama-server`, `Ollama`, `vLLM`, `LM Studio`, `Lemonade`, `SGLang`, `KoboldCpp`) via a zero-CORS loopback Blood bridge—including custom ports on Linux (`/proc/net/tcp`) and standard ports + env hints on Windows. Ranks generative chat models ahead of embed/rerank endpoints, counts both standard and thinking-model (`reasoning_content`) streams, samples live GPU Watts/°C at 10 Hz, plots the Pareto frontier, and offers review-first **Save / Save & Apply / Export JSON**.
 - **Interactive 2.5D Isometric Silicon Cutaway (60 FPS):** Real-time PCB, glowing VRM power phases, live GDDR6 VRAM fill, infrared die thermal plume, twin copper heatpipes, and RPM-driven 9-blade axial turbine with hover inspection.
 - **Twin CNC Machined 270° Rotary Dials:** Drag or scroll **Power Ceiling (`PPT W`)** with live draw sweeping inside the target arc, plus **Undervolt (`VDDGFX mV`)** and a zero-centered **Core Clock Offset (`SCLK MHz`)** ruler.
 - **Smooth Cubic-Bezier Fan Spline:** Drag knots directly with live operating-point reticle and `≥90°C` emergency guard veil.
@@ -67,7 +67,7 @@ Download **[`InferTuneStudio-Setup-x64.exe`](https://github.com/grym3s/infertune
 - Creates Start Menu entries for **InferTune Studio**, **InferTune Studio (Mock Sandbox)**, and **InferTune Terminal TUI**.
 - Portable ZIP (`infertune-studio-0.0.23-windows-x64.zip`, `1.9 MiB`) is also attached to every release.
 
-> **Windows Beta Note:** Native Windows builds and all `120/120` Blood unit tests pass on `windows-latest` CI. Physical AMD `amdadlx64.dll` hardware receipts are tracked in [`docs/acceptance/windows-beta.md`](docs/acceptance/windows-beta.md).
+> **Windows Beta Note:** Native Windows builds and all `125/125` Blood unit tests pass on `windows-latest` CI. Physical AMD `amdadlx64.dll` hardware receipts are tracked in [`docs/acceptance/windows-beta.md`](docs/acceptance/windows-beta.md).
 
 ### Linux x64 (Blood `v0.0.23`)
 

@@ -35,7 +35,9 @@
     events: [],
     opt: {
       mode: "power",
+      modePicked: false,
       source: "openai",
+      sourcePicked: false,
       objective: "efficiency",
       floorPct: 95,
       running: false,
@@ -46,6 +48,10 @@
       unitLabel: "tok/s",
       proposal: null,
       baseline: null,
+      discovered: [],
+      connectedEp: null,
+      discoverScanned: false,
+      manualEndpoint: false,
     },
   };
 
@@ -1167,7 +1173,11 @@
     $$("#view-tabs .vtab").forEach((b) => b.classList.toggle("active", b.dataset.view === v));
     $$(".view-stage").forEach((s) => s.classList.toggle("active", s.id === `view-${v}`));
     if (v === "cockpit") setTimeout(drawScope, 30);
-    if (v === "optimize") { syncOptUi(); setTimeout(drawPareto, 30); }
+    if (v === "optimize") {
+      syncOptUi();
+      if (!state.opt.discoverScanned) autoDiscoverInference(true);
+      setTimeout(drawPareto, 30);
+    }
     if (v === "telemetry") setTimeout(drawFullScope, 30);
     if (v === "hardware") renderHardwareMatrix();
     if (v === "console") renderConsole();
@@ -1195,7 +1205,7 @@
   function selectGpu(gid) {
     state.selectedGpu = gid;
     syncDraftFromState();
-    if (state.mode === "mock" || state.mode === "daemon_mock") {
+    if (!state.opt.sourcePicked && (state.mode === "mock" || state.mode === "daemon_mock")) {
       state.opt.source = "sim";
     }
     syncOptUi();
@@ -1222,6 +1232,7 @@
       }});
     }
     if (state.writable) cmds.push({ label: "Toggle 85% Simulated Inference Load", hint: "L", run: () => $("#btn-sim-load").click() });
+    cmds.push({ label: "Auto-Find & Connect Local LLM Servers", hint: "SCAN", run: () => { switchView("optimize"); state.opt.source = "openai"; state.opt.sourcePicked = true; syncOptUi(); autoDiscoverInference(false); } });
     cmds.push({ label: "Open Inference Benchmark & Optimizer", hint: "O", run: () => switchView("optimize") });
     cmds.push({ label: "Open 4-Lane Telemetry Studio", hint: "F", run: () => switchView("telemetry") });
     cmds.push({ label: "Open Hardware Matrix", hint: "H", run: () => switchView("hardware") });
@@ -1268,7 +1279,10 @@
       for (const [gid, t] of Object.entries(state.telemetry)) if (t) pushHist(gid, t);
     }
     syncDraftFromState();
-    if (state.mode === "mock" || state.mode === "daemon_mock") {
+    if (!state.opt.modePicked) {
+      state.opt.mode = state.writable ? "power" : "quick";
+    }
+    if (!state.opt.sourcePicked && (state.mode === "mock" || state.mode === "daemon_mock")) {
       state.opt.source = "sim";
     }
     syncOptUi();
@@ -1543,6 +1557,11 @@
 
     const canSweep = state.writable && (g?.supports?.power_cap !== false);
     $("#opt-guard-note").classList.toggle("hidden", canSweep);
+    if (!state.opt.running) {
+      $("#btn-opt-run").textContent = state.opt.mode === "quick"
+        ? "▶ Run Live Quick Bench"
+        : "▶ Run Optimization Campaign";
+    }
 
     if (state.opt.mode === "power") {
       $("#opt-b1-lbl").textContent = "MAX W";
@@ -1563,32 +1582,155 @@
       : `Throughput (${state.opt.unitLabel}) vs Live Package Power (W)`;
   }
 
+  function isLoopbackUrl(raw) {
+    const s = (raw || "").trim().toLowerCase();
+    return /^http:\/\/(127\.0\.0\.1|localhost|0\.0\.0\.0):\d+/.test(s);
+  }
+
+  function populateModelList(models) {
+    const dl = $("#opt-models-list");
+    if (!dl) return;
+    dl.innerHTML = (models || []).map((m) => `<option value="${m.replace(/"/g, "&quot;")}"></option>`).join("");
+  }
+
+  function connectEndpoint(ep, notify = false) {
+    if (!ep) return;
+    state.opt.connectedEp = ep;
+    $("#opt-api-url").value = ep.url;
+    populateModelList(ep.models || []);
+    if (ep.active_model) {
+      $("#opt-model").value = ep.active_model;
+    } else if (Array.isArray(ep.models) && ep.models.length) {
+      $("#opt-model").value = ep.models[0];
+    }
+    const badge = $("#opt-conn-badge");
+    badge.className = "opt-disc-badge connected";
+    const mShort = ($("#opt-model").value || "ready").slice(0, 26);
+    $("#opt-conn-text").textContent = `CONNECTED · ${ep.engine} :${ep.port} · ${mShort}`;
+    const roleNote = ep.role && ep.role !== "chat" ? ` (${ep.role} model — pick a chat LLM for tok/s)` : "";
+    $("#opt-probe-hint").textContent = `✓ Auto-connected ${ep.engine} on :${ep.port} (${(ep.models || []).length} model(s), ${fmt(ep.latency_ms, 1)}ms)${roleNote}`;
+    renderDiscoveredPills();
+    if (notify) toast(`✓ Connected to ${ep.engine} :${ep.port} (${$("#opt-model").value})`);
+  }
+
+  function renderDiscoveredPills() {
+    const list = $("#opt-disc-list");
+    if (!list) return;
+    const eps = state.opt.discovered || [];
+    if (!eps.length) {
+      list.classList.add("hidden");
+      list.innerHTML = "";
+      return;
+    }
+    list.classList.remove("hidden");
+    list.innerHTML = "";
+    const curUrl = $("#opt-api-url").value.trim();
+    for (const ep of eps) {
+      const b = document.createElement("button");
+      b.type = "button";
+      const isActive = curUrl === ep.url;
+      b.className = `disc-pill${isActive ? " active" : ""}${ep.role !== "chat" ? " muted" : ""}`;
+      const mDisp = (ep.active_model || "ready").slice(0, 20);
+      b.innerHTML = `<span>${ep.engine} :${ep.port} · ${mDisp}</span><span class="dp-tag">${ep.role || "chat"}</span>`;
+      b.title = `${ep.url} (${(ep.models || []).join(", ")})`;
+      b.addEventListener("click", () => {
+        state.opt.manualEndpoint = false;
+        state.opt.source = "openai";
+        state.opt.sourcePicked = true;
+        connectEndpoint(ep, true);
+        syncOptUi();
+      });
+      list.appendChild(b);
+    }
+  }
+
+  async function autoDiscoverInference(silent = false) {
+    const badge = $("#opt-conn-badge");
+    badge.className = "opt-disc-badge";
+    $("#opt-conn-text").textContent = "Scanning local servers…";
+    try {
+      const res = await rpc("discover_inference", {});
+      state.opt.discoverScanned = true;
+      state.opt.discovered = Array.isArray(res.endpoints) ? res.endpoints : [];
+      const rec = res.recommended || state.opt.discovered[0] || null;
+      if (rec) {
+        if (!state.opt.manualEndpoint || !$("#opt-api-url").value.trim()) {
+          connectEndpoint(rec, !silent);
+        } else {
+          renderDiscoveredPills();
+        }
+        pushLog("DISCOVER", `Found ${state.opt.discovered.length} local LLM server(s) in ${fmt(res.scan_ms, 0)}ms · auto-connected ${rec.engine} :${rec.port} (${rec.active_model})`, "ok");
+      } else {
+        badge.className = "opt-disc-badge none";
+        $("#opt-conn-text").textContent = "No local LLM server running";
+        if (!$("#opt-api-url").value.trim()) $("#opt-api-url").value = "http://127.0.0.1:8080/v1";
+        $("#opt-probe-hint").textContent = `Scanned ${res.scanned_ports || 0} ports in ${fmt(res.scan_ms, 0)}ms — start llama-server/Ollama/vLLM or use GPU Shader`;
+        renderDiscoveredPills();
+        if (!silent) toast("No local inference server detected (try GPU Shader or start llama-server)", "err");
+      }
+    } catch (e) {
+      badge.className = "opt-disc-badge none";
+      $("#opt-conn-text").textContent = "Auto-discovery unavailable";
+      if (!silent) toast(`Scan failed: ${e.message}`, "err");
+    }
+  }
+
   async function probeOpenAiModels() {
     const base = $("#opt-api-url").value.trim().replace(/\/+$/, "");
-    $("#opt-probe-hint").textContent = `Probing ${base}/models…`;
+    if (!base) { await autoDiscoverInference(false); return; }
+    $("#opt-probe-hint").textContent = `Probing ${base}…`;
     try {
+      if (isLoopbackUrl(base)) {
+        const ep = await rpc("probe_inference", { url: base });
+        const exists = state.opt.discovered.findIndex((x) => x.port === ep.port);
+        if (exists >= 0) state.opt.discovered[exists] = ep;
+        else state.opt.discovered.unshift(ep);
+        connectEndpoint(ep, true);
+        return;
+      }
       const r = await fetch(`${base}/models`, { signal: AbortSignal.timeout(4000) });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const d = await r.json();
       const models = Array.isArray(d.data) ? d.data.map((m) => m.id) : [];
+      populateModelList(models);
       if (models.length) {
         $("#opt-model").value = models[0];
+        $("#opt-conn-badge").className = "opt-disc-badge connected";
+        $("#opt-conn-text").textContent = `CONNECTED · Remote · ${models[0].slice(0, 24)}`;
         $("#opt-probe-hint").textContent = `✓ Found ${models.length} model(s): ${models[0]}`;
         toast(`✓ Connected to ${models[0]}`);
       } else {
         $("#opt-probe-hint").textContent = "Connected, but /models returned empty list (type model ID manually).";
       }
     } catch (e) {
-      $("#opt-probe-hint").textContent = `Probe failed (${e.message}). Ensure server is up with CORS enabled.`;
+      $("#opt-conn-badge").className = "opt-disc-badge none";
+      $("#opt-conn-text").textContent = "Endpoint unreachable";
+      $("#opt-probe-hint").textContent = `Probe failed (${e.message}). Click Auto-Find to scan running local servers.`;
       toast(`Probe failed: ${e.message}`, "err");
     }
   }
 
-  // Real streaming OpenAI-compatible inference benchmark (measures TTFT + decode tok/s + live GPU telemetry!)
+  // Real streaming OpenAI-compatible inference benchmark (zero-CORS Blood loopback bridge for localhost, direct fetch for LAN!)
   async function measureOpenAiBench(gid) {
-    const base = $("#opt-api-url").value.trim().replace(/\/+$/, "");
+    let base = $("#opt-api-url").value.trim().replace(/\/+$/, "");
+    if (!base && !state.opt.discoverScanned) {
+      await autoDiscoverInference(true);
+      base = $("#opt-api-url").value.trim().replace(/\/+$/, "");
+    }
+    if (!base) throw new Error("No inference server connected — click Auto-Find or switch to GPU Shader");
     const model = $("#opt-model").value.trim() || "default";
     const maxTokens = Math.max(16, Math.min(512, Number($("#opt-max-tokens").value) || 64));
+
+    if (isLoopbackUrl(base)) {
+      const r = await rpc("inference_bench", { url: base, model, max_tokens: maxTokens, gpu: gid });
+      return {
+        score: Number(r.tok_per_s),
+        ttftMs: Number(r.ttft_ms),
+        avgW: Math.max(1, Number(r.avg_w)),
+        peakC: Number(r.peak_c || 0),
+        unit: r.unit || "tok/s",
+      };
+    }
 
     const wattsSamples = [];
     const tempSamples = [];
@@ -1639,8 +1781,9 @@
           if (payload === "[DONE]") continue;
           try {
             const obj = JSON.parse(payload);
-            const delta = obj.choices?.[0]?.delta?.content;
-            if (delta && delta.length > 0) {
+            const d = obj.choices?.[0]?.delta;
+            const tok = d?.content || d?.reasoning_content || d?.reasoning || obj.choices?.[0]?.text;
+            if (tok && tok.length > 0) {
               if (tFirst === null) tFirst = performance.now();
               chunkTokens += 1;
             }
@@ -2123,6 +2266,7 @@
   function wireOptimizer() {
     $$("#opt-mode-segs .seg-btn").forEach((b) => b.addEventListener("click", () => {
       state.opt.mode = b.dataset.omode;
+      state.opt.modePicked = true;
       const lim = state.limits[state.selectedGpu];
       if (state.opt.mode === "power") {
         $("#opt-b1").value = Math.round(lim?.power_cap_w?.max ?? 330);
@@ -2138,7 +2282,9 @@
     }));
     $$("#opt-src-segs .seg-btn").forEach((b) => b.addEventListener("click", () => {
       state.opt.source = b.dataset.osrc;
+      state.opt.sourcePicked = true;
       syncOptUi();
+      if (state.opt.source === "openai" && !state.opt.discoverScanned) autoDiscoverInference(true);
     }));
     $$("#opt-obj-segs .seg-btn").forEach((b) => b.addEventListener("click", () => {
       state.opt.objective = b.dataset.oobj;
@@ -2154,6 +2300,14 @@
       renderOptTable();
       drawPareto();
     });
+    $("#opt-api-url").addEventListener("input", () => { state.opt.manualEndpoint = true; renderDiscoveredPills(); });
+    $("#opt-model").addEventListener("input", () => {
+      if (state.opt.connectedEp) {
+        const mShort = ($("#opt-model").value || "ready").slice(0, 26);
+        $("#opt-conn-text").textContent = `CONNECTED · ${state.opt.connectedEp.engine} :${state.opt.connectedEp.port} · ${mShort}`;
+      }
+    });
+    $("#btn-opt-scan").addEventListener("click", () => { state.opt.manualEndpoint = false; autoDiscoverInference(false); });
     $("#btn-opt-probe").addEventListener("click", probeOpenAiModels);
     $("#btn-opt-run").addEventListener("click", runOptimizationCampaign);
     $("#btn-opt-abort").addEventListener("click", () => { state.opt.aborted = true; });
@@ -2231,6 +2385,8 @@
       await refreshBootstrap(true);
       pushLog("BOOT", `InferTune Studio online (${state.mode})`, "ok");
       connectSse();
+      // Auto-discover & auto-connect local inference endpoints immediately in background.
+      autoDiscoverInference(true);
     } catch (e) {
       toast(`Bootstrap failed: ${e.message}`, "err");
     }

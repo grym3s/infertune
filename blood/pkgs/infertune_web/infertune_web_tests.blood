@@ -57,38 +57,42 @@ test "try_parse_http parses GET and POST with Content-Length" {
 }
 
 test "live read-only mode refuses hardware mutations with 1003" {
-    provide { std.os.Libc, std.sys.MemFs, std.sys.Clock.Fixed } {
-        let state = init_web_state("/sys", .None, false)
-        let resp = handle_rpc_body(mut state, "{\"method\":\"set_power_cap\",\"params\":{\"gpu\":\"0000:c7:00.0\",\"watts\":250}}", 0u64)
-        assert resp.contains("\"ok\":false")
-        assert resp.contains("1003")
+    provide { std.os.Libc, std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let state = init_web_state("/sys", .None, false)
+            let resp = handle_rpc_body(mut state, "{\"method\":\"set_power_cap\",\"params\":{\"gpu\":\"0000:c7:00.0\",\"watts\":250}}", 0u64)
+            assert resp.contains("\"ok\":false")
+            assert resp.contains("1003")
+        }
     }
 }
 
 test "mock mode supports tuning, fan curve, load pin, and profiles" {
-    provide { std.os.Libc, std.sys.MemFs, std.sys.Clock.Fixed } {
-        let state = init_web_state("/sys", .None, true)
-        let boot = build_bootstrap_json(mut state, 1u64)
-        assert boot.contains("\"mode\":\"mock\"")
-        assert boot.contains("0000:c7:00.0")
-        assert boot.contains("0000:c9:00.0")
+    provide { std.os.Libc, std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let state = init_web_state("/sys", .None, true)
+            let boot = build_bootstrap_json(mut state, 1u64)
+            assert boot.contains("\"mode\":\"mock\"")
+            assert boot.contains("0000:c7:00.0")
+            assert boot.contains("0000:c9:00.0")
 
-        let r1 = handle_rpc_body(mut state, "{\"method\":\"set_power_cap\",\"params\":{\"gpu\":\"0000:c7:00.0\",\"watts\":255}}", 1u64)
-        assert r1.contains("\"ok\":true")
-        assert r1.contains("255")
+            let r1 = handle_rpc_body(mut state, "{\"method\":\"set_power_cap\",\"params\":{\"gpu\":\"0000:c7:00.0\",\"watts\":255}}", 1u64)
+            assert r1.contains("\"ok\":true")
+            assert r1.contains("255")
 
-        let r2 = handle_rpc_body(mut state, "{\"method\":\"set_power_cap\",\"params\":{\"gpu\":\"0000:c7:00.0\",\"watts\":450}}", 1u64)
-        assert r2.contains("\"ok\":false")
-        assert r2.contains("1002")
+            let r2 = handle_rpc_body(mut state, "{\"method\":\"set_power_cap\",\"params\":{\"gpu\":\"0000:c7:00.0\",\"watts\":450}}", 1u64)
+            assert r2.contains("\"ok\":false")
+            assert r2.contains("1002")
 
-        let r3 = handle_rpc_body(mut state, "{\"method\":\"set_fan_curve\",\"params\":{\"gpu\":\"0000:c7:00.0\",\"curve\":[[35,25],[70,65],[90,100]]}}", 1u64)
-        assert r3.contains("\"ok\":true")
-        assert r3.contains("\"applied_points\":3")
+            let r3 = handle_rpc_body(mut state, "{\"method\":\"set_fan_curve\",\"params\":{\"gpu\":\"0000:c7:00.0\",\"curve\":[[35,25],[70,65],[90,100]]}}", 1u64)
+            assert r3.contains("\"ok\":true")
+            assert r3.contains("\"applied_points\":3")
 
-        let r4 = handle_rpc_body(mut state, "{\"method\":\"save_profile\",\"params\":{\"profile\":{\"name\":\"TestRun\",\"description\":\"demo\",\"power_cap_w\":255,\"voltage_offset_mv\":-50}}}", 1u64)
-        assert r4.contains("\"ok\":true")
-        let r5 = handle_rpc_body(mut state, "{\"method\":\"apply_profile\",\"params\":{\"gpu\":\"0000:c7:00.0\",\"name\":\"TestRun\"}}", 1u64)
-        assert r5.contains("\"applied\":true")
+            let r4 = handle_rpc_body(mut state, "{\"method\":\"save_profile\",\"params\":{\"profile\":{\"name\":\"TestRun\",\"description\":\"demo\",\"power_cap_w\":255,\"voltage_offset_mv\":-50}}}", 1u64)
+            assert r4.contains("\"ok\":true")
+            let r5 = handle_rpc_body(mut state, "{\"method\":\"apply_profile\",\"params\":{\"gpu\":\"0000:c7:00.0\",\"name\":\"TestRun\"}}", 1u64)
+            assert r5.contains("\"applied\":true")
+        }
     }
 }
 
@@ -101,14 +105,62 @@ test "serve_http binds loopback and exits cleanly on immediate stop" {
 }
 
 test "optimize_schedule computes power and voltage ladders in all modes" {
-    provide { std.os.Libc, std.sys.MemFs, std.sys.Clock.Fixed } {
-        let state = init_web_state("/sys", .None, false)
-        let rp = handle_rpc_body(mut state, "{\"method\":\"optimize_schedule\",\"params\":{\"kind\":\"power\",\"max_w\":330,\"min_w\":210,\"step_w\":30}}", 0u64)
-        assert rp.contains("\"ok\":true")
-        assert rp.contains("[330,300,270,240,210]")
+    provide { std.os.Libc, std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let state = init_web_state("/sys", .None, false)
+            let rp = handle_rpc_body(mut state, "{\"method\":\"optimize_schedule\",\"params\":{\"kind\":\"power\",\"max_w\":330,\"min_w\":210,\"step_w\":30}}", 0u64)
+            assert rp.contains("\"ok\":true")
+            assert rp.contains("[330,300,270,240,210]")
 
-        let rv = handle_rpc_body(mut state, "{\"method\":\"optimize_schedule\",\"params\":{\"kind\":\"voltage\",\"start_mv\":0,\"min_mv\":-60,\"step_mv\":20}}", 0u64)
-        assert rv.contains("\"ok\":true")
-        assert rv.contains("[0,-20,-40,-60]")
+            let rv = handle_rpc_body(mut state, "{\"method\":\"optimize_schedule\",\"params\":{\"kind\":\"voltage\",\"start_mv\":0,\"min_mv\":-60,\"step_mv\":20}}", 0u64)
+            assert rv.contains("\"ok\":true")
+            assert rv.contains("[0,-20,-40,-60]")
+        }
     }
+}
+
+test "inference discovery parsers extract listening ports, models, and SSRF guard" {
+    let tcp_sample = "  sl  local_address rem_address st\n   0: 0100007F:1F4C 00000000:0000 0A 0\n   1: 0100007F:1E75 00000000:0000 0A 0\n   2: 00000000:0016 00000000:0000 0A 0\n   3: 0100007F:04EC 00000000:0000 0A 0\n   4: 0100007F:1F40 00000000:0000 01 0\n"
+    let ports = parse_proc_net_tcp_ports(tcp_sample, 7797u16)
+    assert ports.len() == 2u64
+    assert ports[0u64] == 8012u16
+    assert ports[1u64] == 1260u16
+
+    assert extract_loopback_port("http://127.0.0.1:8012/v1") == .Some(8012u16)
+    assert extract_loopback_port("http://localhost:11434") == .Some(11434u16)
+    assert extract_loopback_port("http://192.168.1.50:8000/v1") == .None
+    assert extract_loopback_port("https://127.0.0.1:8012/v1") == .None
+
+    let ferrite_body = "{\"object\":\"list\",\"data\":[{\"id\":\"qwen4-35b\",\"owned_by\":\"ferrite\"}]}"
+    let parsed_f = parse_models_payload(ferrite_body, "content-type: application/json", 8012u16)
+    assert parsed_f is .Some(_)
+    if parsed_f is .Some((eng, mods)) {
+        assert eng == "Ferrite"
+        assert mods.len() == 1u64
+        assert mods[0u64] == "qwen4-35b"
+        assert classify_model_role(mods[0u64]) == "chat"
+    }
+
+    assert classify_model_role("bge-m3") == "embed"
+    assert classify_model_role("qwen3-reranker-0.6b") == "rerank"
+    assert parse_models_payload("<html>not llm</html>", "content-type: text/html", 8787u16) is .None
+}
+
+test "inference HTTP chunk decoder and SSE delta parser handle reasoning + standard tokens" {
+    let raw_chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n{\"object\":\"list\"\r\n16\r\n,\"data\":[{\"id\":\"m1\"}]}\r\n0\r\n\r\n"
+    let decoded = decode_http_response(raw_chunked)
+    assert decoded is .Some(_)
+    if decoded is .Some(r) {
+        assert r.status == 200u16
+        assert r.body == "{\"object\":\"list\",\"data\":[{\"id\":\"m1\"}]}"
+    }
+
+    let c1 = parse_sse_chunk_line("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"The\"}}]}")
+    assert !c1.is_done && c1.token_hit == 1u64
+
+    let c2 = parse_sse_chunk_line("data: {\"choices\":[{\"delta\":{\"content\":\"GPU\"}}],\"usage\":{\"completion_tokens\":42}}")
+    assert !c2.is_done && c2.token_hit == 1u64 && c2.usage_tokens == .Some(42u64)
+
+    let c3 = parse_sse_chunk_line("data: [DONE]")
+    assert c3.is_done && c3.token_hit == 0u64
 }
