@@ -98,6 +98,28 @@ pub fn write_clock_offset_od(writer: SysfsWriter, od_path: str, mhz: i64) -> Res
     write_sysfs_text(writer, od_path, "c\n")
 }
 
+// Write RDNA2/3/4 maximum memory clock ("m 1 <mhz>\n" then "c\n") to pp_od_clk_voltage.
+pub fn write_mclk_max_od(writer: SysfsWriter, od_path: str, mhz: i64) -> Result<(), str> needs { std.sys.Fs } {
+    write_sysfs_text(writer, od_path, "m 1 ${std.text.show(mhz)}\n")?
+    write_sysfs_text(writer, od_path, "c\n")
+}
+
+// Switch AMD DPM power profile mode (None = "auto" firmware default; Some(idx) = "manual" + profile index).
+pub fn write_power_profile_mode(
+    writer: SysfsWriter,
+    dpm_level_path: str,
+    profile_path: str,
+    mode_idx: Option<i64>,
+) -> Result<(), str> needs { std.sys.Fs } {
+    match mode_idx {
+        .None => write_sysfs_text(writer, dpm_level_path, "auto\n"),
+        .Some(idx) => {
+            write_sysfs_text(writer, dpm_level_path, "manual\n")?
+            write_sysfs_text(writer, profile_path, "${std.text.show(idx)}\n")
+        },
+    }
+}
+
 // Write RDNA3/4 OD hardware fan table ("<idx> <temp> <pwm>\n" per anchor, then "c\n").
 pub fn write_fan_curve_od(writer: SysfsWriter, curve_path: str, points: Vec<Vec<f64>>) -> Result<(), str> needs { std.sys.Fs } {
     for i in 0..points.len() {

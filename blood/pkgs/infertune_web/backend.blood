@@ -26,6 +26,9 @@ pub struct WebState {
     pub gpus: Vec<infertune_amdgpu.PciDevice>,
     pub mock_state: infertune_amdgpu.MockDriverState,
     pub profiles: Vec<WebProfile>,
+    pub auto_switch_rules: Vec<infertune_core.AutoSwitchRule>,
+    pub mock_mclk_max_mhz: i64,
+    pub mock_power_profile: str,
     pub active_profile: Option<str>,
     pub rpc_seq: i64,
 }
@@ -122,6 +125,10 @@ pub fn init_web_state(sysfs_root: str, socket_path: Option<str>, mock_mode: bool
         source: "builtin",
     })
 
+    let default_rules = Vec.new<infertune_core.AutoSwitchRule>()
+    default_rules.push(infertune_core.AutoSwitchRule { process: "ferrite-http", profile: "Quiet Inference", enabled: true })
+    default_rules.push(infertune_core.AutoSwitchRule { process: "llama-server", profile: "Quiet Inference", enabled: true })
+
     WebState {
         mode: mode,
         sysfs_root: sysfs_root.clone(),
@@ -132,6 +139,9 @@ pub fn init_web_state(sysfs_root: str, socket_path: Option<str>, mock_mode: bool
         gpus: gpus,
         mock_state: mock_state,
         profiles: profiles,
+        auto_switch_rules: default_rules,
+        mock_mclk_max_mhz: 1400i64,
+        mock_power_profile: "AUTO",
         active_profile: .Some("Balanced Stock"),
         rpc_seq: 1i64,
     }
@@ -312,15 +322,15 @@ priv fn local_limits_for_gpu(state: WebState, i: u64) -> str needs { std.sys.Fs 
     if state.mock_mode && i < state.mock_state.gpus.len() {
         let mg = state.mock_state.gpus[i]
         if mg.is_igpu {
-            return "{\"gpu\":${jstr(g.bdf)},\"power_cap_w\":{\"min\":null,\"max\":null},\"voltage_offset_mv\":{\"min\":null,\"max\":null},\"clock_offset_mhz\":null,\"fan_pwm_pct\":{\"min\":0,\"max\":100},\"temp_c\":{\"max_safe\":90.0,\"emergency\":95.0},\"source\":\"live\"}"
+            return "{\"gpu\":${jstr(g.bdf)},\"power_cap_w\":{\"min\":null,\"max\":null},\"voltage_offset_mv\":{\"min\":null,\"max\":null},\"clock_offset_mhz\":null,\"mclk_max_mhz\":null,\"power_profiles\":[],\"fan_pwm_pct\":{\"min\":0,\"max\":100},\"temp_c\":{\"max_safe\":90.0,\"emergency\":95.0},\"source\":\"live\"}"
         }
-        return "{\"gpu\":${jstr(g.bdf)},\"power_cap_w\":{\"min\":${std.text.show(mg.power_cap_min_w)},\"max\":${std.text.show(mg.power_cap_max_w)},\"default\":300.0},\"voltage_offset_mv\":{\"min\":-200,\"max\":0},\"clock_offset_mhz\":{\"min\":-500,\"max\":1000},\"fan_pwm_pct\":{\"min\":0,\"max\":100},\"temp_c\":{\"max_safe\":90.0,\"emergency\":95.0},\"source\":\"live\"}"
+        return "{\"gpu\":${jstr(g.bdf)},\"power_cap_w\":{\"min\":${std.text.show(mg.power_cap_min_w)},\"max\":${std.text.show(mg.power_cap_max_w)},\"default\":300.0},\"voltage_offset_mv\":{\"min\":-200,\"max\":0},\"clock_offset_mhz\":{\"min\":-500,\"max\":1000},\"mclk_max_mhz\":{\"min\":97,\"max\":1500},\"power_profiles\":[\"AUTO\",\"COMPUTE\",\"3D_FULL_SCREEN\",\"POWER_SAVING\",\"VIDEO\",\"VR\"],\"fan_pwm_pct\":{\"min\":0,\"max\":100},\"temp_c\":{\"max_safe\":90.0,\"emergency\":95.0},\"source\":\"live\"}"
     }
 
     let dev_path = "${state.sysfs_root}/bus/pci/devices/${g.bdf}"
     let (is_susp, _) = infertune_amdgpu.check_pm_state(dev_path)
     if is_susp == .Some(true) {
-        return "{\"gpu\":${jstr(g.bdf)},\"power_cap_w\":{\"min\":null,\"max\":null},\"voltage_offset_mv\":{\"min\":null,\"max\":null},\"clock_offset_mhz\":null,\"fan_pwm_pct\":{\"min\":0,\"max\":100},\"temp_c\":{\"max_safe\":90.0,\"emergency\":95.0},\"source\":\"unknown\"}"
+        return "{\"gpu\":${jstr(g.bdf)},\"power_cap_w\":{\"min\":null,\"max\":null},\"voltage_offset_mv\":{\"min\":null,\"max\":null},\"clock_offset_mhz\":null,\"mclk_max_mhz\":null,\"power_profiles\":[],\"fan_pwm_pct\":{\"min\":0,\"max\":100},\"temp_c\":{\"max_safe\":90.0,\"emergency\":95.0},\"source\":\"unknown\"}"
     }
     let hwmon = infertune_amdgpu.find_hwmon_dir(dev_path) ?? dev_path.clone()
     let mn = read_hwmon_or_dev(dev_path, hwmon, "power1_cap_min").and_then({ move s => infertune_amdgpu.parse_u64(s).map({ move v => v.to_f64() / 1_000_000.0 }) })
@@ -330,15 +340,35 @@ priv fn local_limits_for_gpu(state: WebState, i: u64) -> str needs { std.sys.Fs 
     let vmax: Option<i64> = .None
     let cmin: Option<i64> = .None
     let cmax: Option<i64> = .None
+    let mmin: Option<i64> = .None
+    let mmax: Option<i64> = .None
     let has_clk = false
+    let has_mclk = false
     if infertune_amdgpu.read_trimmed("${dev_path}/pp_od_clk_voltage") is .Some(txt) {
         let od = infertune_amdgpu.parse_od_clk_voltage(txt)
         vmin = od.vddgfx_min_mv
         vmax = od.vddgfx_max_mv
         cmin = od.sclk_min_mhz
         cmax = od.sclk_max_mhz
+        mmin = od.mclk_min_mhz
+        mmax = od.mclk_max_mhz
         has_clk = od.sclk_offset_range && od.sclk_offset_present
+        has_mclk = od.mclk_range
     }
+    let pp_arr = std.bytes.Bytes.new()
+    pp_arr.push_str("[")
+    if infertune_amdgpu.read_trimmed("${dev_path}/pp_power_profile_mode") is .Some(ptxt) {
+        let entries = infertune_amdgpu.parse_power_profile_mode(ptxt)
+        if !entries.is_empty() {
+            pp_arr.push_str("\"AUTO\"")
+            for pe in entries {
+                if pe.name != "BOOTUP_DEFAULT" && pe.name != "CUSTOM" {
+                    pp_arr.push_str(",${jstr(pe.name)}")
+                }
+            }
+        }
+    }
+    pp_arr.push_str("]")
     let pwr = if df is .Some(d) {
         "{\"min\":${jopt_f64(mn)},\"max\":${jopt_f64(mx)},\"default\":${std.text.show(d)}}"
     } else {
@@ -349,7 +379,12 @@ priv fn local_limits_for_gpu(state: WebState, i: u64) -> str needs { std.sys.Fs 
     } else {
         "null"
     }
-    "{\"gpu\":${jstr(g.bdf)},\"power_cap_w\":${pwr},\"voltage_offset_mv\":{\"min\":${jopt_i64(vmin)},\"max\":${jopt_i64(vmax)}},\"clock_offset_mhz\":${clk},\"fan_pwm_pct\":{\"min\":0,\"max\":100},\"temp_c\":{\"max_safe\":90.0,\"emergency\":95.0},\"source\":\"live\"}"
+    let mclk = if has_mclk {
+        "{\"min\":${jopt_i64(mmin)},\"max\":${jopt_i64(mmax)}}"
+    } else {
+        "null"
+    }
+    "{\"gpu\":${jstr(g.bdf)},\"power_cap_w\":${pwr},\"voltage_offset_mv\":{\"min\":${jopt_i64(vmin)},\"max\":${jopt_i64(vmax)}},\"clock_offset_mhz\":${clk},\"mclk_max_mhz\":${mclk},\"power_profiles\":${pp_arr.to_str() ?? "[]"},\"fan_pwm_pct\":{\"min\":0,\"max\":100},\"temp_c\":{\"max_safe\":90.0,\"emergency\":95.0},\"source\":\"live\"}"
 }
 
 priv fn local_state_for_gpu(state: WebState, i: u64) -> str needs { std.sys.Fs, std.sys.Clock } {
@@ -360,23 +395,38 @@ priv fn local_state_for_gpu(state: WebState, i: u64) -> str needs { std.sys.Fs, 
         let curve_json = if mg.fan_curve.len() > 0u64 { std.json.encode(mg.fan_curve) } else { "null" }
         let pwm_json = if mg.fan_mode == "manual" { std.text.show(mg.fan_pwm_pct) } else { "null" }
         let prof_json = if i == 0u64 && state.active_profile is .Some(p) { jstr(p) } else { "null" }
-        let stock = mg.voltage_offset_mv == 0i64 && mg.clock_offset_mhz == 0i64 && mg.fan_mode == "auto" && mg.power_cap_w == 300.0
-        return "{\"gpu\":${jstr(g.bdf)},\"power_cap_w\":${std.text.show(mg.power_cap_w)},\"voltage_offset_mv\":${std.text.show(mg.voltage_offset_mv)},\"clock_offset_mhz\":${std.text.show(mg.clock_offset_mhz)},\"fan\":{\"mode\":${jstr(mg.fan_mode)},\"pwm_pct\":${pwm_json},\"curve\":${curve_json}},\"profile\":${prof_json},\"runtime_pm\":{\"status\":\"${if mg.runtime_suspended { "suspended" } else { "active" }}\",\"control\":\"auto\"},\"stock\":${jbool(stock)},\"ts\":${std.text.show(ts)},\"verified_at\":\"verified\"}"
+        let stock = mg.voltage_offset_mv == 0i64 && mg.clock_offset_mhz == 0i64 && mg.fan_mode == "auto" && mg.power_cap_w == 300.0 && state.mock_power_profile == "AUTO"
+        let mclk_j = if mg.is_igpu { "null" } else { std.text.show(state.mock_mclk_max_mhz) }
+        let pp_j = if mg.is_igpu { "null" } else { jstr(state.mock_power_profile) }
+        return "{\"gpu\":${jstr(g.bdf)},\"power_cap_w\":${std.text.show(mg.power_cap_w)},\"voltage_offset_mv\":${std.text.show(mg.voltage_offset_mv)},\"clock_offset_mhz\":${std.text.show(mg.clock_offset_mhz)},\"mclk_max_mhz\":${mclk_j},\"power_profile\":${pp_j},\"fan\":{\"mode\":${jstr(mg.fan_mode)},\"pwm_pct\":${pwm_json},\"curve\":${curve_json}},\"profile\":${prof_json},\"runtime_pm\":{\"status\":\"${if mg.runtime_suspended { "suspended" } else { "active" }}\",\"control\":\"auto\"},\"stock\":${jbool(stock)},\"ts\":${std.text.show(ts)},\"verified_at\":\"verified\"}"
     }
     let dev_path = "${state.sysfs_root}/bus/pci/devices/${g.bdf}"
     let (is_susp, ctrl) = infertune_amdgpu.check_pm_state(dev_path)
     let ctrl_j = if ctrl is .Some(c) { jstr(c) } else { "null" }
     if is_susp == .Some(true) {
-        return "{\"gpu\":${jstr(g.bdf)},\"power_cap_w\":null,\"voltage_offset_mv\":null,\"clock_offset_mhz\":null,\"fan\":{\"mode\":\"auto\",\"pwm_pct\":null,\"curve\":null},\"profile\":null,\"runtime_pm\":{\"status\":\"suspended\",\"control\":${ctrl_j}},\"stock\":true,\"ts\":${std.text.show(ts)},\"verified_at\":null}"
+        return "{\"gpu\":${jstr(g.bdf)},\"power_cap_w\":null,\"voltage_offset_mv\":null,\"clock_offset_mhz\":null,\"mclk_max_mhz\":null,\"power_profile\":null,\"fan\":{\"mode\":\"auto\",\"pwm_pct\":null,\"curve\":null},\"profile\":null,\"runtime_pm\":{\"status\":\"suspended\",\"control\":${ctrl_j}},\"stock\":true,\"ts\":${std.text.show(ts)},\"verified_at\":null}"
     }
     let hwmon = infertune_amdgpu.find_hwmon_dir(dev_path) ?? dev_path.clone()
     let cap_w = read_hwmon_or_dev(dev_path, hwmon, "power1_cap").and_then({ move s => infertune_amdgpu.parse_u64(s).map({ move v => v.to_f64() / 1_000_000.0 }) })
     let v_off: Option<i64> = .Some(0i64)
     let c_off: Option<i64> = .Some(0i64)
+    let mclk_cur: Option<i64> = .None
     if infertune_amdgpu.read_trimmed("${dev_path}/pp_od_clk_voltage") is .Some(txt) {
         let od = infertune_amdgpu.parse_od_clk_voltage(txt)
         if od.current_vddgfx_mv is .Some(v) { v_off = .Some(v) }
         if od.current_sclk_mhz is .Some(c) { c_off = .Some(c) }
+        mclk_cur = od.current_mclk_max_mhz
+    }
+    let pp_mode = "AUTO"
+    if infertune_amdgpu.read_trimmed("${dev_path}/power_dpm_force_performance_level") == .Some("manual") {
+        if infertune_amdgpu.read_trimmed("${dev_path}/pp_power_profile_mode") is .Some(ptxt) {
+            for pe in infertune_amdgpu.parse_power_profile_mode(ptxt) {
+                if pe.active {
+                    pp_mode = if pe.name == "BOOTUP_DEFAULT" { "AUTO" } else { pe.name.clone() }
+                    break
+                }
+            }
+        }
     }
     let fan_mode = "auto"
     let fan_curve_json = "null"
@@ -387,8 +437,8 @@ priv fn local_state_for_gpu(state: WebState, i: u64) -> str needs { std.sys.Fs, 
             fan_curve_json = std.json.encode(fci.points)
         }
     }
-    let is_stock = v_off == .Some(0i64) && c_off == .Some(0i64) && fan_mode == "auto"
-    "{\"gpu\":${jstr(g.bdf)},\"power_cap_w\":${jopt_f64(cap_w)},\"voltage_offset_mv\":${jopt_i64(v_off)},\"clock_offset_mhz\":${jopt_i64(c_off)},\"fan\":{\"mode\":${jstr(fan_mode)},\"pwm_pct\":null,\"curve\":${fan_curve_json}},\"profile\":null,\"runtime_pm\":{\"status\":\"active\",\"control\":${ctrl_j}},\"stock\":${jbool(is_stock)},\"ts\":${std.text.show(ts)},\"verified_at\":\"live-sysfs\"}"
+    let is_stock = v_off == .Some(0i64) && c_off == .Some(0i64) && fan_mode == "auto" && pp_mode == "AUTO"
+    "{\"gpu\":${jstr(g.bdf)},\"power_cap_w\":${jopt_f64(cap_w)},\"voltage_offset_mv\":${jopt_i64(v_off)},\"clock_offset_mhz\":${jopt_i64(c_off)},\"mclk_max_mhz\":${jopt_i64(mclk_cur)},\"power_profile\":${jstr(pp_mode)},\"fan\":{\"mode\":${jstr(fan_mode)},\"pwm_pct\":null,\"curve\":${fan_curve_json}},\"profile\":null,\"runtime_pm\":{\"status\":\"active\",\"control\":${ctrl_j}},\"stock\":${jbool(is_stock)},\"ts\":${std.text.show(ts)},\"verified_at\":\"live-sysfs\"}"
 }
 
 priv fn local_telemetry_for_gpu(state: WebState, i: u64) -> str needs { std.sys.Fs, std.sys.Clock } {
@@ -670,6 +720,19 @@ pub fn handle_rpc_body(mut state: WebState, body: str, sse_clients: u64) -> str 
         let url = c_opt_str(pcur_pr, "url") ?? ""
         return probe_endpoint_url_json(url, state.self_port)
     }
+    // Drop-in community language packs (read-only, works in all modes).
+    if method == "list_locales" {
+        return "{\"ok\":true,\"result\":${list_custom_locales_json()}}"
+    }
+    if method == "get_locale" {
+        let pbs_l = std.bytes.of_str(params_raw)
+        let pcur_l = std.json.Cursor.new(pbs_l)
+        let code = c_opt_str(pcur_l, "code") ?? ""
+        match read_custom_locale_json(code) {
+            .Some(raw) => return "{\"ok\":true,\"result\":${raw}}",
+            .None => return "{\"ok\":false,\"error\":{\"code\":1001,\"message\":\"Locale pack not found\"}}",
+        }
+    }
 
     // Pure Blood core optimization schedule calculation (read-only, works in all modes).
     if method == "optimize_schedule" {
@@ -748,6 +811,35 @@ pub fn handle_rpc_body(mut state: WebState, body: str, sse_clients: u64) -> str 
             return "{\"ok\":true,\"result\":${local_telemetry_for_gpu(state, i)}}"
         }
         return "{\"ok\":false,\"error\":{\"code\":1001,\"message\":\"GPU not found\"}}"
+    }
+    if method == "list_vram_processes" {
+        if state.mock_mode {
+            let b0 = if state.gpus.len() > 0u64 { state.gpus[0u64].bdf.clone() } else { "0000:c7:00.0" }
+            let b1 = if state.gpus.len() > 1u64 { state.gpus[1u64].bdf.clone() } else { "0000:c9:00.0" }
+            return "{\"ok\":true,\"result\":[{\"pid\":26885,\"name\":\"ferrite-http\",\"bdf\":${jstr(b0)},\"vram_mb\":24120.0,\"gtt_mb\":512.0},{\"pid\":19498,\"name\":\"llama-server\",\"bdf\":${jstr(b0)},\"vram_mb\":1420.0,\"gtt_mb\":128.0},{\"pid\":2443,\"name\":\"chrome\",\"bdf\":${jstr(b1)},\"vram_mb\":380.0,\"gtt_mb\":94.0}]}"
+        }
+        let g_filt = c_opt_str(pcur, "gpu")
+        let rows = infertune_amdgpu.scan_vram_processes("/proc", g_filt)
+        let out = std.bytes.Bytes.new()
+        out.push_str("[")
+        for ri in 0..rows.len() {
+            if ri > 0u64 { out.push_str(",") }
+            let r = rows[ri]
+            out.push_str("{\"pid\":${std.text.show(r.pid)},\"name\":${jstr(r.name)},\"bdf\":${jstr(r.bdf)},\"vram_mb\":${std.text.show(r.vram_mb)},\"gtt_mb\":${std.text.show(r.gtt_mb)}}")
+        }
+        out.push_str("]")
+        return "{\"ok\":true,\"result\":${out.to_str() ?? "[]"}}"
+    }
+    if method == "list_auto_switch" {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"active\":null,\"rules\":[")
+        for ri in 0..state.auto_switch_rules.len() {
+            if ri > 0u64 { out.push_str(",") }
+            let r = state.auto_switch_rules[ri]
+            out.push_str("{\"process\":${jstr(r.process)},\"profile\":${jstr(r.profile)},\"enabled\":${jbool(r.enabled)}}")
+        }
+        out.push_str("]}")
+        return "{\"ok\":true,\"result\":${out.to_str() ?? "{\"active\":null,\"rules\":[]}"}}"
     }
 
     // Strict hardware safety: refuse mutations on live /sys without daemon/mock!
@@ -977,6 +1069,71 @@ pub fn handle_rpc_body(mut state: WebState, body: str, sse_clients: u64) -> str 
         }
         state.profiles = kept
         return "{\"ok\":true,\"result\":{\"name\":${jstr(pname)},\"deleted\":true}}"
+    }
+
+    if method == "set_mclk_max" {
+        let gid = c_opt_str(pcur, "gpu") ?? ""
+        let .Some(i) = find_gpu_idx(state, gid) else {
+            return "{\"ok\":false,\"error\":{\"code\":1001,\"message\":\"GPU not found\"}}"
+        }
+        if state.mock_state.gpus[i].is_igpu {
+            return "{\"ok\":false,\"error\":{\"code\":1003,\"message\":\"Unsupported on iGPU\"}}"
+        }
+        let .Some(mhz) = c_opt_i64(pcur, "mhz") else {
+            return "{\"ok\":false,\"error\":{\"code\":-32602,\"message\":\"missing mhz\"}}"
+        }
+        if mhz < 97i64 || mhz > 1500i64 {
+            return "{\"ok\":false,\"error\":{\"code\":1002,\"message\":\"MCLK out of range [97..1500 MHz]\"}}"
+        }
+        state.mock_mclk_max_mhz = mhz
+        return "{\"ok\":true,\"result\":{\"applied_mhz\":${std.text.show(mhz)},\"readback_mhz\":${std.text.show(mhz)},\"rolled_back\":false}}"
+    }
+
+    if method == "set_power_profile" {
+        let gid = c_opt_str(pcur, "gpu") ?? ""
+        let .Some(i) = find_gpu_idx(state, gid) else {
+            return "{\"ok\":false,\"error\":{\"code\":1001,\"message\":\"GPU not found\"}}"
+        }
+        if state.mock_state.gpus[i].is_igpu {
+            return "{\"ok\":false,\"error\":{\"code\":1003,\"message\":\"Unsupported on iGPU\"}}"
+        }
+        let prof = (c_opt_str(pcur, "profile") ?? "AUTO").upper().trim()
+        state.mock_power_profile = prof.clone()
+        return "{\"ok\":true,\"result\":{\"applied_profile\":${jstr(prof)},\"rolled_back\":false}}"
+    }
+
+    if method == "set_auto_switch" {
+        let proc = (c_opt_str(pcur, "process") ?? "").trim()
+        let prof = (c_opt_str(pcur, "profile") ?? "").trim()
+        let en = c_opt_bool(pcur, "enabled") ?? true
+        if proc.is_empty() || prof.is_empty() {
+            return "{\"ok\":false,\"error\":{\"code\":-32602,\"message\":\"process and profile required\"}}"
+        }
+        let next = Vec.new<infertune_core.AutoSwitchRule>()
+        let replaced = false
+        for r in state.auto_switch_rules {
+            if r.process == proc {
+                next.push(infertune_core.AutoSwitchRule { process: proc.clone(), profile: prof.clone(), enabled: en })
+                replaced = true
+            } else {
+                next.push(r.clone())
+            }
+        }
+        if !replaced {
+            next.push(infertune_core.AutoSwitchRule { process: proc.clone(), profile: prof.clone(), enabled: en })
+        }
+        state.auto_switch_rules = next
+        return "{\"ok\":true,\"result\":{\"process\":${jstr(proc)},\"profile\":${jstr(prof)},\"enabled\":${jbool(en)}}}"
+    }
+
+    if method == "delete_auto_switch" {
+        let proc = c_opt_str(pcur, "process") ?? ""
+        let kept = Vec.new<infertune_core.AutoSwitchRule>()
+        for r in state.auto_switch_rules {
+            if r.process != proc { kept.push(r.clone()) }
+        }
+        state.auto_switch_rules = kept
+        return "{\"ok\":true,\"result\":{\"deleted\":true,\"process\":${jstr(proc)}}}"
     }
 
     "{\"ok\":false,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}"

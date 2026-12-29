@@ -245,3 +245,38 @@ test "live /sys writer refuses writes when lactd.sock exists even with allow_liv
         assert write_voltage_offset_od(w_live, "/sys/bus/pci/devices/0000:c7:00.0/pp_od_clk_voltage", -50i64) is .Ok(_)
     }
 }
+
+test "parse_od_clk_voltage extracts MCLK range and parse_power_profile_mode finds active COMPUTE" {
+    let od = "OD_SCLK_OFFSET:\n0Mhz\nOD_MCLK:\n0: 97Mhz\n1: 1400MHz\nOD_RANGE:\nSCLK_OFFSET: -500Mhz 1000Mhz\nMCLK: 97Mhz 1500Mhz\nVDDGFX_OFFSET: -200mv 0mv\nOD_VDDGFX_OFFSET:\n-50mV\n"
+    let p = parse_od_clk_voltage(od)
+    assert p.mclk_range
+    assert p.mclk_min_mhz == .Some(97i64)
+    assert p.mclk_max_mhz == .Some(1500i64)
+    assert p.current_mclk_max_mhz == .Some(1400i64)
+
+    let ppm = "PROFILE_INDEX(NAME)\n 0 BOOTUP_DEFAULT :\n 1 3D_FULL_SCREEN :\n 5        COMPUTE*:\n"
+    let profs = parse_power_profile_mode(ppm)
+    assert profs.len() == 3u64
+    assert profs[2u64].index == 5i64 && profs[2u64].name == "COMPUTE" && profs[2u64].active
+}
+
+test "scan_vram_processes deduplicates drm-client-id and sorts top VRAM consumers" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proc/100/fdinfo")?
+        std.sys.Fs.write("/proc/100/comm", b"ferrite-http\n")?
+        let fd_big = "drm-driver:\tamdgpu\ndrm-client-id:\t42\ndrm-pdev:\t0000:c7:00.0\ndrm-memory-vram:\t20971520 KiB\ndrm-memory-gtt:\t102400 KiB\n"
+        std.sys.Fs.write("/proc/100/fdinfo/3", std.bytes.of_str(fd_big))?
+        // Duplicate FD with same client-id 42 MUST NOT double-count!
+        std.sys.Fs.write("/proc/100/fdinfo/4", std.bytes.of_str(fd_big))?
+
+        std.sys.Fs.make_dir_all("/proc/200/fdinfo")?
+        std.sys.Fs.write("/proc/200/comm", b"llama-server\n")?
+        std.sys.Fs.write("/proc/200/fdinfo/5", b"drm-driver:\tamdgpu\ndrm-client-id:\t99\ndrm-pdev:\t0000:c7:00.0\ndrm-memory-vram:\t1048576 KiB\ndrm-memory-gtt:\t8192 KiB\n")?
+
+        let rows = scan_vram_processes("/proc", .Some("0000:c7:00.0"))
+        assert rows.len() == 2u64
+        assert rows[0u64].name == "ferrite-http" && rows[0u64].vram_mb == 20480.0
+        assert rows[1u64].name == "llama-server" && rows[1u64].vram_mb == 1024.0
+    }
+}
+

@@ -56,6 +56,50 @@ pub fn save_profile(store: StateStore, move prof: infertune_core.Profile) -> Res
     .Ok(())
 }
 
+@derive(std.Json, std.Eq)
+pub struct ActiveGpuProfile {
+    pub gpu: str,
+    pub profile: str,
+}
+
+@derive(std.Json)
+pub struct PersistedState {
+    pub active_profiles: Vec<ActiveGpuProfile>,
+    pub auto_switch_rules: Vec<infertune_core.AutoSwitchRule>,
+}
+
+pub fn load_persisted_state(store: StateStore) -> PersistedState needs { std.sys.Fs } {
+    let path = "${store.state_dir}/active_state.json"
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    if text.is_empty() {
+        return PersistedState {
+            active_profiles: Vec.new<ActiveGpuProfile>(),
+            auto_switch_rules: Vec.new<infertune_core.AutoSwitchRule>(),
+        }
+    }
+    try { std.json.decode<PersistedState>(text)? } catch {
+        std.json.Bad { .. } => PersistedState {
+            active_profiles: Vec.new<ActiveGpuProfile>(),
+            auto_switch_rules: Vec.new<infertune_core.AutoSwitchRule>(),
+        },
+    }
+}
+
+pub fn save_persisted_state(store: StateStore, state: PersistedState) -> Result<(), str> needs { std.sys.Fs } {
+    try { std.sys.Fs.make_dir_all(store.state_dir)? } catch {
+        std.sys.IoError { .. } => return .Err("Failed to create state directory"),
+    }
+    let path = "${store.state_dir}/active_state.json"
+    let encoded = std.json.encode(state)
+    try { std.sys.Fs.write_atomic(path, std.bytes.of_str(encoded))? } catch {
+        std.sys.IoError { .. } => return .Err("Failed to save active_state.json"),
+    }
+    .Ok(())
+}
+
 pub fn delete_profile(store: StateStore, name: str) -> Result<bool, str> needs { std.sys.Fs } {
     let path = "${store.state_dir}/profiles/${name}.json"
     let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }

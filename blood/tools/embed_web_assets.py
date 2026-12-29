@@ -19,6 +19,7 @@ def to_blood_raw_str(text: str) -> str:
 def main() -> None:
     html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
     css = (WEB_DIR / "styles.css").read_text(encoding="utf-8")
+    i18n = (WEB_DIR / "i18n.js").read_text(encoding="utf-8")
     js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
 
     content = (
@@ -26,10 +27,11 @@ def main() -> None:
         "namespace infertune_web\n\n"
         f"pub const ASSET_HTML: str = {to_blood_raw_str(html)}\n\n"
         f"pub const ASSET_CSS: str = {to_blood_raw_str(css)}\n\n"
+        f"pub const ASSET_I18N: str = {to_blood_raw_str(i18n)}\n\n"
         f"pub const ASSET_JS: str = {to_blood_raw_str(js)}\n"
     )
     OUT_FILE.write_text(content, encoding="utf-8")
-    print(f"Embedded web assets -> {OUT_FILE} (html={len(html)}B css={len(css)}B js={len(js)}B)")
+    print(f"Embedded web assets -> {OUT_FILE} (html={len(html)}B css={len(css)}B i18n={len(i18n)}B js={len(js)}B)")
 
 
 if __name__ == "__main__":

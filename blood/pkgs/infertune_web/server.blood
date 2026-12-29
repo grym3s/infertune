@@ -321,6 +321,8 @@ pub fn serve_http(
                                     build_http_response("200 OK", "text/html; charset=utf-8", load_asset(assets_dir, "index.html", ASSET_HTML))
                                 } else if req.method == "GET" && req.path == "/styles.css" {
                                     build_http_response("200 OK", "text/css; charset=utf-8", load_asset(assets_dir, "styles.css", ASSET_CSS))
+                                } else if req.method == "GET" && req.path == "/i18n.js" {
+                                    build_http_response("200 OK", "application/javascript; charset=utf-8", load_asset(assets_dir, "i18n.js", ASSET_I18N))
                                 } else if req.method == "GET" && req.path == "/app.js" {
                                     build_http_response("200 OK", "application/javascript; charset=utf-8", load_asset(assets_dir, "app.js", ASSET_JS))
                                 } else if req.method == "GET" && req.path == "/health" {

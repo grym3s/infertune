@@ -67,6 +67,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc,
 
     let store = new_state_store(state_dir)
     ctx.profiles = load_profiles(store)
+    let persisted = load_persisted_state(store)
+    ctx.active_profiles = persisted.active_profiles
+    ctx.auto_switch_rules = persisted.auto_switch_rules
 
     // OS dispatch: infertune_win_adlx on .Windows vs infertune_amdgpu on .Linux.
     if mock_mode {

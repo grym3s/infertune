@@ -269,7 +269,7 @@ test "daemon_status returns correct structure" {
         let json = res.unwrap_or("")
         assert json.contains("\"driver\":\"mock\"")
         assert json.contains("\"gpus\":[")
-        assert json.contains("\"watchdog\":{\"armed\":false")
+        assert json.contains("\"watchdog\":{\"armed\":true")
     }
 }
 
@@ -449,3 +449,58 @@ test "fake-sysfs supports RX 7900 XTX 460W cap, OD voltage/clock, OD fan curve, 
         assert std.sys.Fs.read_text("${hwm}/power1_cap")?.trim() == "355000000"
     }
 }
+
+test "thermal watchdog trips at >=95C, forces max fan & safe power, and recovers after 30s cool" {
+    provide { std.sys.MemFs } {
+        let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state")
+        ctx.gpus.push(infertune_amdgpu.PciDevice { bdf: "0000:c7:00.0".clone(), vendor: 0x1002, device: 0x7551, class: 0x030000 })
+        ctx.mock_state.gpus[0u64].junction_c = 96.5
+        tick_thermal_watchdog(mut ctx, 10_000_000_000u64)
+        assert ctx.watchdog_tripped
+        assert ctx.mock_state.gpus[0u64].fan_pwm_pct == 100i64
+        assert ctx.watchdog_last_event is .Some(_)
+
+        // Cool down to 72C and advance 31s -> auto-recovers
+        ctx.mock_state.gpus[0u64].junction_c = 72.0
+        tick_thermal_watchdog(mut ctx, 41_000_000_000u64)
+        assert !ctx.watchdog_tripped
+    }
+}
+
+test "boot profile re-apply, MCLK, COMPUTE power profile, and process auto-switch work end-to-end" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state_boot")
+        ctx.gpus.push(infertune_amdgpu.PciDevice { bdf: "0000:c7:00.0".clone(), vendor: 0x1002, device: 0x7551, class: 0x030000 })
+        let _ = dispatch_mut(mut ctx, "save_profile", .Some("{\"profile\":{\"name\":\"LLM-Quiet\",\"description\":\"240W -50mV\",\"power_cap_w\":240,\"voltage_offset_mv\":-50}}"), 0u32)
+        let _ = dispatch_mut(mut ctx, "apply_profile", .Some("{\"gpu\":\"0000:c7:00.0\",\"name\":\"LLM-Quiet\"}"), 0u32)
+
+        // MCLK + COMPUTE power profile
+        let rm = dispatch_mut(mut ctx, "set_mclk_max", .Some("{\"gpu\":\"0000:c7:00.0\",\"mhz\":1480}"), 0u32)
+        assert match rm { .Ok(s) => s.contains("1480"), _ => false }
+        let rp = dispatch_mut(mut ctx, "set_power_profile", .Some("{\"gpu\":\"0000:c7:00.0\",\"profile\":\"COMPUTE\"}"), 0u32)
+        assert match rp { .Ok(s) => s.contains("COMPUTE"), _ => false }
+
+        // Save auto-switch rule + verify persisted active_state.json survives simulated reboot
+        let _ = dispatch_mut(mut ctx, "set_auto_switch", .Some("{\"process\":\"ferrite-http\",\"profile\":\"LLM-Quiet\",\"enabled\":true}"), 0u32)
+        let store = new_state_store("/tmp/state_boot")
+        let loaded = load_persisted_state(store)
+        assert loaded.active_profiles.len() == 1u64 && loaded.active_profiles[0u64].profile == "LLM-Quiet"
+        assert loaded.auto_switch_rules.len() == 1u64 && loaded.auto_switch_rules[0u64].process == "ferrite-http"
+
+        // Simulated reboot: fresh context re-applies persisted LLM-Quiet (240W) automatically
+        let boot_ctx = new_dispatch_context(true, "/tmp", "/tmp/test.sock", "/tmp/state_boot")
+        boot_ctx.gpus.push(infertune_amdgpu.PciDevice { bdf: "0000:c7:00.0".clone(), vendor: 0x1002, device: 0x7551, class: 0x030000 })
+        boot_ctx.profiles = load_profiles(store)
+        boot_ctx.active_profiles = loaded.active_profiles
+        boot_ctx.auto_switch_rules = loaded.auto_switch_rules
+        reapply_boot_profiles(mut boot_ctx)
+        assert boot_ctx.mock_state.gpus[0u64].power_cap_w == 240.0
+
+        // Simulate running ferrite-http in /proc and verify auto-switch matches
+        std.sys.Fs.make_dir_all("/proc_sim/555")?
+        std.sys.Fs.write("/proc_sim/555/comm", b"ferrite-http\n")?
+        evaluate_auto_switch(mut boot_ctx, "/proc_sim")
+        assert boot_ctx.auto_switch_active == .Some("ferrite-http")
+    }
+}
+

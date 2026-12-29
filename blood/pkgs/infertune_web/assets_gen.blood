@@ -42,17 +42,19 @@ pub const ASSET_HTML: str = r##"<!DOCTYPE html>
       <!-- NAVIGATION & INSTRUMENT CONTROLS -->
       <div class="top-actions">
         <nav class="view-tabs" id="view-tabs" aria-label="Workspace Views">
-          <button class="vtab active" data-view="cockpit">Cockpit</button>
-          <button class="vtab" data-view="optimize">Optimize</button>
-          <button class="vtab" data-view="telemetry">Telemetry</button>
-          <button class="vtab" data-view="hardware">Hardware</button>
-          <button class="vtab" data-view="console">Console</button>
+          <button class="vtab active" data-view="cockpit" data-i18n="nav_cockpit">Cockpit</button>
+          <button class="vtab" data-view="optimize" data-i18n="nav_optimize">Optimize</button>
+          <button class="vtab" data-view="telemetry" data-i18n="nav_telemetry">Telemetry</button>
+          <button class="vtab" data-view="hardware" data-i18n="nav_hardware">Hardware</button>
+          <button class="vtab" data-view="console" data-i18n="nav_console">Console</button>
         </nav>
 
         <button class="sim-pill hidden" id="btn-sim-load" title="Toggle 85% simulated inference workload (L)">
           <span class="sim-led"></span>
           <span id="sim-load-label">Sim 85%</span>
         </button>
+
+        <select class="lang-select" id="lang-select" aria-label="Language" title="Switch language (8 built-in + custom locales/*.json)"></select>
 
         <button class="tool-btn" id="btn-theme" title="Toggle Obsidian / Titanium Studio Theme (T)">
           <span class="theme-swatch" id="theme-swatch"></span>
@@ -89,7 +91,7 @@ pub const ASSET_HTML: str = r##"<!DOCTYPE html>
                 </div>
                 <div class="headroom-wrap">
                   <div class="headroom-meta">
-                    <span>JUNCTION THERMAL</span>
+                    <span data-i18n="hero_junction">JUNCTION THERMAL</span>
                     <strong id="hero-headroom">--°C MARGIN</strong>
                   </div>
                   <div class="hair-bar"><div class="hair-fill thermal" id="hero-temp-bar"></div></div>
@@ -113,7 +115,7 @@ pub const ASSET_HTML: str = r##"<!DOCTYPE html>
                 </div>
                 <div class="headroom-wrap">
                   <div class="headroom-meta">
-                    <span>PACKAGE PPT</span>
+                    <span data-i18n="hero_power">PACKAGE PPT</span>
                     <strong id="hero-cap-ref">/ -- W CAP</strong>
                   </div>
                   <div class="hair-bar"><div class="hair-fill power" id="hero-power-bar"></div></div>
@@ -130,22 +132,22 @@ pub const ASSET_HTML: str = r##"<!DOCTYPE html>
               <!-- Flush Bottom Architectural Metric Rail -->
               <div class="iso-rail">
                 <div class="rail-cell">
-                  <span class="rail-k">CORE CLOCK</span>
+                  <span class="rail-k" data-i18n="rail_sclk">CORE CLOCK</span>
                   <strong class="rail-v" id="rail-sclk">-- MHz</strong>
                 </div>
                 <div class="rail-cell">
-                  <span class="rail-k">MEMORY CLOCK</span>
+                  <span class="rail-k" data-i18n="rail_mclk">MEMORY CLOCK</span>
                   <strong class="rail-v" id="rail-mclk">-- MHz</strong>
                 </div>
                 <div class="rail-cell wide">
                   <div class="rail-vram-top">
-                    <span class="rail-k">VRAM ALLOCATION</span>
+                    <span class="rail-k" data-i18n="rail_vram">VRAM ALLOCATION</span>
                     <strong class="rail-v" id="rail-vram">-- / -- GiB</strong>
                   </div>
                   <div class="hair-bar slim"><div class="hair-fill vram" id="rail-vram-bar"></div></div>
                 </div>
                 <div class="rail-cell">
-                  <span class="rail-k">COOLING</span>
+                  <span class="rail-k" data-i18n="rail_fan">COOLING</span>
                   <strong class="rail-v" id="rail-fan">-- RPM</strong>
                 </div>
               </div>
@@ -156,21 +158,21 @@ pub const ASSET_HTML: str = r##"<!DOCTYPE html>
           <section class="instrument-card horizon-card">
             <div class="card-bar">
               <div class="card-title-group">
-                <span class="card-title">TELEMETRY HORIZON</span>
+                <span class="card-title" data-i18n="horizon_title">TELEMETRY HORIZON</span>
                 <span class="card-meta" id="scope-cadence">2.0 Hz · 60s</span>
               </div>
               <div class="bar-controls">
                 <div class="seg-group" id="lane-mode-segs">
-                  <button class="seg-btn active" data-lmode="ribbon">Ribbon</button>
-                  <button class="seg-btn" data-lmode="split">4-Lane</button>
+                  <button class="seg-btn active" data-lmode="ribbon" data-i18n="ribbon">Ribbon</button>
+                  <button class="seg-btn" data-lmode="split" data-i18n="split4">4-Lane</button>
                 </div>
                 <div class="seg-group" id="win-segs">
                   <button class="seg-btn" data-win="60">30s</button>
                   <button class="seg-btn active" data-win="120">60s</button>
                   <button class="seg-btn" data-win="240">120s</button>
                 </div>
-                <button class="chip-btn" id="btn-freeze" title="Freeze trace (Space)">Live</button>
-                <button class="chip-btn" id="btn-zen" title="Expand Telemetry Focus (F)">Expand</button>
+                <button class="chip-btn" id="btn-freeze" title="Freeze trace (Space)" data-i18n="live">Live</button>
+                <button class="chip-btn" id="btn-zen" title="Expand Telemetry Focus (F)" data-i18n="expand">Expand</button>
               </div>
             </div>
 
@@ -192,10 +194,10 @@ pub const ASSET_HTML: str = r##"<!DOCTYPE html>
         <aside class="instrument-card console-column" id="tune-console">
           <div class="card-bar">
             <div class="card-title-group">
-              <span class="card-title">HARDWARE CONSOLE</span>
+              <span class="card-title" data-i18n="tune_title">HARDWARE CONSOLE</span>
               <span class="status-pill" id="write-mode-chip">CHECKING</span>
             </div>
-            <button class="chip-btn" id="btn-reset" title="Reset tuning to stock defaults">Stock Reset</button>
+            <button class="chip-btn" id="btn-reset" title="Reset tuning to stock defaults" data-i18n="reset_stock">Stock Reset</button>
           </div>
 
           <!-- Profile Preset Strip -->
@@ -209,7 +211,7 @@ pub const ASSET_HTML: str = r##"<!DOCTYPE html>
             <!-- DIAL 1: POWER CEILING (WITH LIVE DRAW INNER SWEEP) -->
             <div class="dial-unit" data-dial="power">
               <div class="dial-label-row">
-                <span class="dial-title">POWER CEILING</span>
+                <span class="dial-title" data-i18n="dial_power">POWER CEILING</span>
                 <span class="dial-bounds" id="dial-power-bounds">210–330 W</span>
               </div>
               <div class="dial-svg-wrap" id="dial-wrap-power" tabindex="0" role="slider" aria-label="Power Cap Watts">
@@ -217,7 +219,7 @@ pub const ASSET_HTML: str = r##"<!DOCTYPE html>
               </div>
               <div class="dial-actions">
                 <button class="step-btn" data-nudge="power" data-delta="-5" aria-label="Decrease power cap">−</button>
-                <button class="commit-btn" id="apply-power">Apply Cap</button>
+                <button class="commit-btn" id="apply-power" data-i18n="btn_apply_cap">Apply Cap</button>
                 <button class="step-btn" data-nudge="power" data-delta="5" aria-label="Increase power cap">+</button>
               </div>
             </div>
@@ -225,7 +227,7 @@ pub const ASSET_HTML: str = r##"<!DOCTYPE html>
             <!-- DIAL 2: UNDERVOLT OFFSET -->
             <div class="dial-unit" data-dial="volt">
               <div class="dial-label-row">
-                <span class="dial-title">UNDERVOLT</span>
+                <span class="dial-title" data-i18n="dial_volt">UNDERVOLT</span>
                 <span class="dial-bounds" id="dial-volt-bounds">-200..0 mV</span>
               </div>
               <div class="dial-svg-wrap" id="dial-wrap-volt" tabindex="0" role="slider" aria-label="Voltage Offset mV">
@@ -233,7 +235,7 @@ pub const ASSET_HTML: str = r##"<!DOCTYPE html>
               </div>
               <div class="dial-actions">
                 <button class="step-btn" data-nudge="volt" data-delta="-5" aria-label="Decrease voltage offset">−</button>
-                <button class="commit-btn ice" id="apply-volt">Apply mV</button>
+                <button class="commit-btn ice" id="apply-volt" data-i18n="btn_apply_uv">Apply mV</button>
                 <button class="step-btn" data-nudge="volt" data-delta="5" aria-label="Increase voltage offset">+</button>
               </div>
             </div>
@@ -243,14 +245,14 @@ pub const ASSET_HTML: str = r##"<!DOCTYPE html>
           <div class="ruler-unit">
             <div class="ruler-head">
               <div>
-                <span class="dial-title">CORE CLOCK OFFSET</span>
+                <span class="dial-title" data-i18n="ruler_sclk">CORE CLOCK OFFSET</span>
                 <span class="ruler-sub" id="fader-clock-bounds">-500 .. +1000 MHz</span>
               </div>
               <div class="ruler-ctrls">
                 <button class="step-btn" data-nudge="clock" data-delta="-25">−</button>
                 <span class="ruler-val" id="val-fader-clock">+0 MHz</span>
                 <button class="step-btn" data-nudge="clock" data-delta="25">+</button>
-                <button class="commit-btn compact" id="apply-clock">Apply</button>
+                <button class="commit-btn compact" id="apply-clock" data-i18n="btn_apply">Apply</button>
               </div>
             </div>
             <div class="ruler-track" id="track-clock" tabindex="0" role="slider" aria-label="Core Clock Offset MHz">
@@ -261,20 +263,38 @@ pub const ASSET_HTML: str = r##"<!DOCTYPE html>
             </div>
           </div>
 
+          <!-- AMD POWER PROFILE (COMPUTE / 3D / SAVING) + MCLK MAX STRIP -->
+          <div class="ppm-mclk-strip" id="ppm-mclk-strip">
+            <div class="ppm-group">
+              <span class="ppm-lbl" data-i18n="ppm_title">PROFILE</span>
+              <div class="seg-group compact" id="ppm-pills">
+                <button class="seg-btn active" data-ppm="AUTO">Auto</button>
+                <button class="seg-btn" data-ppm="COMPUTE">Compute</button>
+                <button class="seg-btn" data-ppm="3D_FULL_SCREEN">3D</button>
+                <button class="seg-btn" data-ppm="POWER_SAVING">Eco</button>
+              </div>
+            </div>
+            <div class="mclk-group" id="mclk-group">
+              <span class="ppm-lbl">MCLK</span>
+              <input type="number" id="mclk-input" value="1400" min="97" max="1500" step="10" class="mclk-in" title="Max memory clock (MHz)" />
+              <button class="commit-btn compact" id="apply-mclk" data-i18n="btn_apply">Apply</button>
+            </div>
+          </div>
+
           <!-- SMOOTH CUBIC-BEZIER INTERACTIVE FAN SPLINE -->
           <div class="fan-unit">
             <div class="fan-head">
               <div class="card-title-group">
-                <span class="dial-title">THERMAL FAN SPLINE</span>
+                <span class="dial-title" data-i18n="fan_title">THERMAL FAN SPLINE</span>
                 <span class="fan-mode-tag" id="fan-mode-lbl">AUTO</span>
               </div>
               <div class="bar-controls">
                 <div class="seg-group compact" id="fan-mode-pills">
-                  <button class="seg-btn active" data-fm="auto">Auto</button>
-                  <button class="seg-btn" data-fm="manual">PWM</button>
-                  <button class="seg-btn" data-fm="curve">Curve</button>
+                  <button class="seg-btn active" data-fm="auto" data-i18n="fan_auto">Auto</button>
+                  <button class="seg-btn" data-fm="manual" data-i18n="fan_pwm">PWM</button>
+                  <button class="seg-btn" data-fm="curve" data-i18n="fan_curve">Curve</button>
                 </div>
-                <button class="commit-btn compact" id="btn-commit-fan">Commit</button>
+                <button class="commit-btn compact" id="btn-commit-fan" data-i18n="btn_commit">Commit</button>
               </div>
             </div>
             <div class="fan-svg-stage">
@@ -301,27 +321,27 @@ pub const ASSET_HTML: str = r##"<!DOCTYPE html>
         <aside class="instrument-card opt-config-col">
           <div class="card-bar">
             <div class="card-title-group">
-              <span class="card-title">INFERENCE OPTIMIZER</span>
+              <span class="card-title" data-i18n="opt_title">INFERENCE OPTIMIZER</span>
               <span class="status-pill" id="opt-status-pill">READY</span>
             </div>
             <span class="card-meta" id="opt-gpu-tag">--</span>
           </div>
 
           <div class="opt-section">
-            <label class="opt-label">CAMPAIGN MODE</label>
+            <label class="opt-label" data-i18n="opt_mode">CAMPAIGN MODE</label>
             <div class="seg-group opt-seg-full" id="opt-mode-segs">
-              <button class="seg-btn active" data-omode="power">Power Sweep</button>
-              <button class="seg-btn" data-omode="voltage">Undervolt Bin</button>
-              <button class="seg-btn" data-omode="quick">Quick Bench</button>
+              <button class="seg-btn active" data-omode="power" data-i18n="opt_power_sweep">Power Sweep</button>
+              <button class="seg-btn" data-omode="voltage" data-i18n="opt_uv_bin">Undervolt Bin</button>
+              <button class="seg-btn" data-omode="quick" data-i18n="opt_quick_bench">Quick Bench</button>
             </div>
           </div>
 
           <div class="opt-section">
-            <label class="opt-label">INFERENCE WORKLOAD SOURCE</label>
+            <label class="opt-label" data-i18n="opt_src">INFERENCE WORKLOAD SOURCE</label>
             <div class="seg-group opt-seg-full" id="opt-src-segs">
-              <button class="seg-btn active" data-osrc="openai">OpenAI / llama.cpp</button>
-              <button class="seg-btn" data-osrc="shader">GPU Shader</button>
-              <button class="seg-btn" data-osrc="sim">Physics Sim</button>
+              <button class="seg-btn active" data-osrc="openai" data-i18n="opt_src_openai">OpenAI / llama.cpp</button>
+              <button class="seg-btn" data-osrc="shader" data-i18n="opt_src_shader">GPU Shader</button>
+              <button class="seg-btn" data-osrc="sim" data-i18n="opt_src_sim">Physics Sim</button>
             </div>
           </div>
 
@@ -329,12 +349,12 @@ pub const ASSET_HTML: str = r##"<!DOCTYPE html>
           <div class="opt-well" id="opt-openai-box">
             <div class="opt-disc-head">
               <span class="opt-disc-badge" id="opt-conn-badge"><i class="disc-dot"></i><em id="opt-conn-text">Scanning local servers…</em></span>
-              <button type="button" class="mini-chip" id="btn-opt-scan" title="Auto-discover local llama.cpp, Ollama, vLLM, LM Studio, Ferrite servers">↻ Auto-Find</button>
+              <button type="button" class="mini-chip" id="btn-opt-scan" data-i18n="opt_autofind" title="Auto-discover local llama.cpp, Ollama, vLLM, LM Studio, Ferrite servers">↻ Auto-Find</button>
             </div>
             <div class="opt-disc-list hidden" id="opt-disc-list"></div>
             <div class="opt-row">
               <input type="text" id="opt-api-url" value="" placeholder="Auto-detected or http://127.0.0.1:8080/v1" />
-              <button type="button" class="chip-btn" id="btn-opt-probe">Probe</button>
+              <button type="button" class="chip-btn" id="btn-opt-probe" data-i18n="opt_probe">Probe</button>
             </div>
             <div class="opt-row">
               <input type="text" id="opt-model" list="opt-models-list" value="" placeholder="Model ID (auto-selected)" />
@@ -345,14 +365,14 @@ pub const ASSET_HTML: str = r##"<!DOCTYPE html>
           </div>
 
           <div class="opt-section">
-            <label class="opt-label">OBJECTIVE &amp; PERFORMANCE FLOOR</label>
+            <label class="opt-label" data-i18n="opt_obj">OBJECTIVE &amp; PERFORMANCE FLOOR</label>
             <div class="seg-group opt-seg-full" id="opt-obj-segs">
-              <button class="seg-btn active" data-oobj="efficiency">Max tok/s/W</button>
-              <button class="seg-btn" data-oobj="throughput">Max tok/s</button>
-              <button class="seg-btn" data-oobj="cool">Cool ≤75°C</button>
+              <button class="seg-btn active" data-oobj="efficiency" data-i18n="opt_obj_eff">Max tok/s/W</button>
+              <button class="seg-btn" data-oobj="throughput" data-i18n="opt_obj_tput">Max tok/s</button>
+              <button class="seg-btn" data-oobj="cool" data-i18n="opt_obj_cool">Cool ≤75°C</button>
             </div>
             <div class="opt-floor-row">
-              <span class="opt-mini-lbl">Min Speed Retained</span>
+              <span class="opt-mini-lbl" data-i18n="opt_floor">Min Speed Retained</span>
               <input type="range" id="opt-floor" min="80" max="99" value="95" />
               <strong id="opt-floor-val">95%</strong>
             </div>
@@ -384,10 +404,10 @@ pub const ASSET_HTML: str = r##"<!DOCTYPE html>
 
           <!-- Live Campaign KPI Summary -->
           <div class="opt-kpi-grid" id="opt-kpi-grid">
-            <div class="opt-kpi"><span>PEAK DECODE</span><strong id="okpi-peak">--</strong></div>
-            <div class="opt-kpi"><span>BEST EFFICIENCY</span><strong id="okpi-eff">--</strong></div>
-            <div class="opt-kpi"><span>POWER SAVED</span><strong id="okpi-save">--</strong></div>
-            <div class="opt-kpi"><span>ENERGY / 1M TOK</span><strong id="okpi-wh">--</strong></div>
+            <div class="opt-kpi"><span data-i18n="opt_kpi_peak">PEAK DECODE</span><strong id="okpi-peak">--</strong></div>
+            <div class="opt-kpi"><span data-i18n="opt_kpi_eff">BEST EFFICIENCY</span><strong id="okpi-eff">--</strong></div>
+            <div class="opt-kpi"><span data-i18n="opt_kpi_save">POWER SAVED</span><strong id="okpi-save">--</strong></div>
+            <div class="opt-kpi"><span data-i18n="opt_kpi_wh">ENERGY / 1M TOK</span><strong id="okpi-wh">--</strong></div>
           </div>
 
           <!-- Progress & Action Controls -->
@@ -410,12 +430,12 @@ pub const ASSET_HTML: str = r##"<!DOCTYPE html>
           <section class="instrument-card pareto-card">
             <div class="card-bar">
               <div class="card-title-group">
-                <span class="card-title">PARETO EFFICIENCY FRONTIER</span>
+                <span class="card-title" data-i18n="opt_pareto_title">PARETO EFFICIENCY FRONTIER</span>
                 <span class="card-meta" id="pareto-meta">Throughput (tok/s) vs Package Power (W)</span>
               </div>
               <div class="bar-controls">
                 <span class="eff-badge" id="pareto-best-chip">NO RUN YET</span>
-                <button type="button" class="chip-btn" id="btn-opt-export">Export JSON</button>
+                <button type="button" class="chip-btn" id="btn-opt-export" data-i18n="opt_export">Export JSON</button>
               </div>
             </div>
             <div class="pareto-wrap" id="pareto-wrap">
@@ -427,7 +447,7 @@ pub const ASSET_HTML: str = r##"<!DOCTYPE html>
           <!-- MIDDLE: MEASURED STEP LEDGER -->
           <section class="instrument-card ledger-card">
             <div class="card-bar">
-              <span class="card-title">MEASURED STEP LEDGER</span>
+              <span class="card-title" data-i18n="opt_ledger_title">MEASURED STEP LEDGER</span>
               <span class="card-meta" id="opt-ledger-meta">Transactional readback &amp; efficiency telemetry</span>
             </div>
             <div class="opt-table-wrap">
@@ -455,13 +475,13 @@ pub const ASSET_HTML: str = r##"<!DOCTYPE html>
           <!-- BOTTOM: REVIEW-FIRST PROFILE ADOPTION STRIP -->
           <section class="instrument-card adopt-card" id="adopt-card">
             <div class="adopt-summary">
-              <div class="adopt-eyebrow">REVIEW-FIRST OPTIMAL PROPOSAL</div>
+              <div class="adopt-eyebrow" data-i18n="opt_adopt_eyebrow">REVIEW-FIRST OPTIMAL PROPOSAL</div>
               <div class="adopt-headline" id="adopt-headline">Complete a campaign to generate a readback-verified optimal profile.</div>
             </div>
             <div class="adopt-controls">
               <input type="text" id="adopt-name" value="Opt-R9700-Eff" maxlength="44" placeholder="Profile name" />
-              <button type="button" class="chip-btn" id="btn-adopt-save" disabled>Save Profile</button>
-              <button type="button" class="commit-btn compact" id="btn-adopt-apply" disabled>Save &amp; Apply</button>
+              <button type="button" class="chip-btn" id="btn-adopt-save" data-i18n="opt_save_prof" disabled>Save Profile</button>
+              <button type="button" class="commit-btn compact" id="btn-adopt-apply" data-i18n="opt_save_apply" disabled>Save &amp; Apply</button>
             </div>
           </section>
         </div>
@@ -494,18 +514,67 @@ pub const ASSET_HTML: str = r##"<!DOCTYPE html>
       </section>
     </main>
 
-    <!-- VIEW 3: HARDWARE ARCHITECTURE MATRIX -->
+    <!-- VIEW 3: HARDWARE ARCHITECTURE MATRIX + LIVE VRAM PROCESS MONITOR + AUTO-SWITCH RULES -->
     <main class="view-stage" id="view-hardware">
-      <section class="instrument-card full-card scroll-body">
-        <div class="card-bar">
-          <div class="card-title-group">
-            <span class="card-title">DETECTED SILICON &amp; SAFETY TOPOLOGY</span>
-            <span class="card-meta">Sysfs direct inspection · Zero /dev/dri access</span>
+      <div class="hw-layout">
+        <section class="instrument-card hw-top-card">
+          <div class="card-bar">
+            <div class="card-title-group">
+              <span class="card-title" data-i18n="hw_title">DETECTED SILICON &amp; SAFETY TOPOLOGY</span>
+              <span class="card-meta">Sysfs direct inspection · Zero /dev/dri access</span>
+            </div>
+            <button class="chip-btn" id="btn-hw-refresh" data-i18n="hw_refresh">Refresh</button>
           </div>
-          <button class="chip-btn" id="btn-hw-refresh">Refresh</button>
+          <div class="hw-grid" id="hw-grid"></div>
+        </section>
+
+        <div class="hw-tools-grid">
+          <!-- LIVE PER-PROCESS VRAM BREAKDOWN -->
+          <section class="instrument-card hw-sub-card">
+            <div class="card-bar">
+              <div class="card-title-group">
+                <span class="card-title" data-i18n="vram_title">LIVE VRAM PROCESS MONITOR</span>
+                <span class="card-meta" data-i18n="vram_meta">Zero /dev/dri opens · /proc fdinfo live breakdown</span>
+              </div>
+              <button class="chip-btn" id="btn-vram-refresh" data-i18n="hw_refresh">Refresh</button>
+            </div>
+            <div class="opt-table-wrap">
+              <table class="opt-table">
+                <thead>
+                  <tr>
+                    <th>PID</th>
+                    <th>PROCESS</th>
+                    <th>GPU</th>
+                    <th>VRAM</th>
+                    <th>GTT</th>
+                    <th>SHARE</th>
+                  </tr>
+                </thead>
+                <tbody id="vram-proc-body">
+                  <tr><td colspan="6" class="opt-empty" data-i18n="vram_empty">No active AMD GPU VRAM allocations detected.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <!-- PROCESS AUTO-SWITCH PROFILE RULES -->
+          <section class="instrument-card hw-sub-card">
+            <div class="card-bar">
+              <div class="card-title-group">
+                <span class="card-title" data-i18n="as_title">AUTO-SWITCH PROCESS RULES</span>
+                <span class="card-meta" data-i18n="as_meta">Auto-apply tuning profiles when LLM servers or apps start</span>
+              </div>
+              <span class="status-pill ok hidden" id="as-active-badge">MATCHED</span>
+            </div>
+            <form class="as-form" id="form-as-rule">
+              <input type="text" id="as-proc-input" data-i18n-ph="as_proc_ph" placeholder="Process (e.g. ferrite-http, llama-server, ollama)" required maxlength="48" />
+              <select id="as-prof-select" class="as-select"></select>
+              <button type="submit" class="commit-btn compact" data-i18n="as_add">Add Rule</button>
+            </form>
+            <div class="as-list" id="as-rules-list"></div>
+          </section>
         </div>
-        <div class="hw-grid" id="hw-grid"></div>
-      </section>
+      </div>
     </main>
 
     <!-- VIEW 4: DAEMON & JSON-RPC STUDIO CONSOLE -->
@@ -574,6 +643,7 @@ pub const ASSET_HTML: str = r##"<!DOCTYPE html>
   </div>
 
   <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
+  <script src="/i18n.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>
@@ -1865,13 +1935,513 @@ input[type="text"]:focus, textarea:focus { border-color: var(--signal-line); }
 .adopt-controls input { width: 170px; flex: 0 0 170px; padding: 5px 9px; font-size: 11px; }
 .adopt-controls button:disabled { opacity: 0.4; cursor: not-allowed; pointer-events: none; }
 
+/* LANGUAGE SWITCHER PILL */
+.lang-select {
+  appearance: none;
+  height: 29px;
+  padding: 0 9px;
+  border-radius: 9px;
+  border: 1px solid var(--hairline);
+  background: var(--bg-panel);
+  color: var(--ink-2);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+  outline: none;
+  flex-shrink: 0;
+}
+.lang-select:hover { border-color: var(--hairline-hi); color: var(--ink); }
+
+/* COMPACT AMD POWER PROFILE + MCLK MAX STRIP */
+.ppm-mclk-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 11px;
+  background: var(--bg-well);
+  border: 1px solid var(--hairline);
+  flex-shrink: 0;
+}
+.ppm-group, .mclk-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.ppm-lbl {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--ink-3);
+  flex-shrink: 0;
+}
+.mclk-in {
+  width: 66px !important;
+  flex: 0 0 66px !important;
+  background: var(--bg-panel);
+  border: 1px solid var(--hairline);
+  border-radius: 7px;
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-weight: 700;
+  padding: 4px 7px !important;
+  font-size: 11px !important;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  outline: none;
+}
+.mclk-in:focus { border-color: var(--signal-line); }
+
+/* HARDWARE VIEW: TOPOLOGY + VRAM PROCESS MONITOR + AUTO-SWITCH RULES */
+.hw-layout {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+}
+.hw-top-card {
+  padding: 12px 15px;
+  gap: 10px;
+  flex-shrink: 0;
+  max-height: 44%;
+  overflow-y: auto;
+}
+.hw-tools-grid {
+  display: grid;
+  grid-template-columns: 1.25fr 1fr;
+  gap: 12px;
+  flex: 1;
+  min-height: 0;
+}
+.hw-sub-card {
+  padding: 12px 15px;
+  gap: 10px;
+  min-height: 0;
+}
+.vram-bar-cell { display: flex; align-items: center; gap: 7px; }
+.vram-mini-bar {
+  width: 68px;
+  height: 6px;
+  border-radius: 99px;
+  background: var(--bg-panel);
+  overflow: hidden;
+  border: 1px solid var(--hairline);
+}
+.vram-mini-fill { height: 100%; background: linear-gradient(90deg, var(--ice), var(--signal)); }
+.as-form { display: flex; gap: 7px; align-items: center; flex-shrink: 0; }
+.as-select {
+  width: 145px;
+  flex: 0 0 145px;
+  background: var(--bg-well);
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  padding: 7px 8px;
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  outline: none;
+}
+.as-list {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.as-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--bg-well);
+  border: 1px solid var(--hairline);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+.as-row.matched { border-color: rgba(16, 185, 129, 0.55); background: rgba(16, 185, 129, 0.08); }
+.as-row-info { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.as-row-info strong { color: var(--ink); }
+.as-row-info span { color: var(--ink-3); }
+.as-row-acts { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+
 @media (max-width: 1180px) {
   html, body { overflow: auto; }
   .studio-shell { height: auto; min-height: 100vh; }
-  .cockpit-grid, .opt-grid { grid-template-columns: 1fr; }
+  .cockpit-grid, .opt-grid, .hw-tools-grid { grid-template-columns: 1fr; }
   .iso-card { min-height: 430px; }
   .horizon-card { min-height: 310px; }
 }
+"#
+
+pub const ASSET_I18N: str = r#"/* InferTune Studio — Zero-Dependency Multi-Language Pack Engine (8 built-in locales + drop-in JSON community packs) */
+(() => {
+  const BUILTIN = {
+    "en": {
+      _label: "English", _short: "EN",
+      nav_cockpit: "Cockpit", nav_optimize: "Optimize", nav_telemetry: "Telemetry", nav_hardware: "Hardware", nav_console: "Console",
+      theme_obsidian: "Obsidian", theme_titanium: "Titanium",
+      hero_junction: "JUNCTION TEMP", hero_power: "PACKAGE POWER",
+      sub_edge: "EDGE", sub_mem: "MEM", sub_vcore: "VCORE", sub_load: "LOAD", sub_pwm: "PWM",
+      rail_sclk: "CORE SCLK", rail_mclk: "MEM MCLK", rail_vram: "VRAM FOOTPRINT", rail_fan: "TURBINE RPM",
+      horizon_title: "TELEMETRY HORIZON", ribbon: "Ribbon", split4: "4-Lane", live: "Live", paused: "Paused", expand: "Expand",
+      tune_title: "PRECISION TUNING", reset_stock: "Reset Stock",
+      dial_power: "POWER CEILING", dial_volt: "UNDERVOLT OFFSET",
+      btn_apply_cap: "Apply Cap", btn_apply_uv: "Apply UV", btn_apply: "Apply", btn_commit: "Commit",
+      ruler_sclk: "CORE CLOCK OFFSET", ruler_mclk: "MEMORY CLOCK (MCLK)",
+      ppm_title: "AMD POWER PROFILE",
+      fan_title: "THERMAL FAN SPLINE", fan_auto: "Auto", fan_pwm: "PWM", fan_curve: "Curve",
+      fan_silent: "Silent", fan_balanced: "Balanced", fan_aggressive: "Aggressive", fan_drag_hint: "Drag knots directly",
+      opt_title: "INFERENCE OPTIMIZER", opt_mode: "CAMPAIGN MODE", opt_src: "INFERENCE WORKLOAD SOURCE",
+      opt_obj: "OBJECTIVE & PERFORMANCE FLOOR", opt_floor: "Min Speed Retained",
+      opt_power_sweep: "Power Sweep", opt_uv_bin: "Undervolt Bin", opt_quick_bench: "Quick Bench",
+      opt_src_openai: "OpenAI / llama.cpp", opt_src_shader: "GPU Shader", opt_src_sim: "Physics Sim",
+      opt_obj_eff: "Max tok/s/W", opt_obj_tput: "Max tok/s", opt_obj_cool: "Cool ≤75°C",
+      opt_autofind: "↻ Auto-Find", opt_probe: "Probe",
+      opt_run_quick: "▶ Run Live Quick Bench", opt_run_campaign: "▶ Run Optimization Campaign", opt_abort: "■ Abort & Restore",
+      opt_kpi_peak: "PEAK DECODE", opt_kpi_eff: "BEST EFFICIENCY", opt_kpi_save: "POWER SAVED", opt_kpi_wh: "ENERGY / 1M TOK",
+      opt_pareto_title: "PARETO EFFICIENCY FRONTIER", opt_ledger_title: "MEASURED STEP LEDGER",
+      opt_adopt_eyebrow: "REVIEW-FIRST OPTIMAL PROPOSAL", opt_save_prof: "Save Profile", opt_save_apply: "Save & Apply", opt_export: "Export JSON",
+      hw_title: "DETECTED SILICON & SAFETY TOPOLOGY", hw_refresh: "Refresh",
+      vram_title: "LIVE VRAM PROCESS MONITOR", vram_meta: "Zero /dev/dri opens · /proc fdinfo live breakdown",
+      vram_empty: "No active AMD GPU VRAM allocations detected.",
+      as_title: "AUTO-SWITCH PROCESS RULES", as_meta: "Auto-apply tuning profiles when LLM servers or apps start",
+      as_add: "Add Rule", as_proc_ph: "Process (e.g. ferrite-http, llama-server, ollama)",
+      as_empty: "No auto-switch rules yet. Add a process name like ferrite-http or llama-server.",
+      tel_title: "4-LANE SYNCHRONIZED TELEMETRY STUDIO", back_cockpit: "← Cockpit",
+      con_title: "DAEMON STATUS & JSON-RPC v1.0", con_stream: "LIVE EVENT STREAM", con_clear: "Clear", con_exec: "Execute",
+      save_prof_title: "SAVE TUNING PROFILE", save_prof_btn: "Save Profile",
+      cmdk_ph: "Jump to GPU, profile, language, power cap, theme, or view…",
+    },
+    "zh-CN": {
+      _label: "简体中文", _short: "中文",
+      nav_cockpit: "驾驶舱", nav_optimize: "推理优化", nav_telemetry: "实时遥测", nav_hardware: "硬件与显存", nav_console: "控制台",
+      theme_obsidian: "黑曜石", theme_titanium: "钛银白",
+      hero_junction: "热点温度", hero_power: "整卡功耗",
+      sub_edge: "核心", sub_mem: "显存", sub_vcore: "电压", sub_load: "负载", sub_pwm: "风速",
+      rail_sclk: "核心频率", rail_mclk: "显存频率", rail_vram: "显存占用", rail_fan: "风扇转速",
+      horizon_title: "实时遥测曲线", ribbon: "叠加", split4: "四通道", live: "实时", paused: "已暂停", expand: "全屏",
+      tune_title: "精密硬件调校", reset_stock: "恢复出厂",
+      dial_power: "功耗墙上限", dial_volt: "降压偏移",
+      btn_apply_cap: "应用功耗", btn_apply_uv: "应用降压", btn_apply: "应用", btn_commit: "提交",
+      ruler_sclk: "核心频率偏移", ruler_mclk: "显存频率上限 (MCLK)",
+      ppm_title: "AMD 电源性能模式",
+      fan_title: "风扇温控曲线", fan_auto: "自动", fan_pwm: "定速", fan_curve: "曲线",
+      fan_silent: "静音", fan_balanced: "均衡", fan_aggressive: "激进", fan_drag_hint: "直接拖动控制点",
+      opt_title: "推理性能与能效优化器", opt_mode: "优化模式", opt_src: "推理负载来源",
+      opt_obj: "优化目标与性能底线", opt_floor: "最低速度保留",
+      opt_power_sweep: "功耗墙扫描", opt_uv_bin: "降压寻优", opt_quick_bench: "快速测速",
+      opt_src_openai: "OpenAI / llama.cpp", opt_src_shader: "GPU 着色器", opt_src_sim: "物理模拟",
+      opt_obj_eff: "最高 tok/s/W", opt_obj_tput: "最高 tok/s", opt_obj_cool: "低温 ≤75°C",
+      opt_autofind: "↻ 自动发现", opt_probe: "检测",
+      opt_run_quick: "▶ 运行实时测速", opt_run_campaign: "▶ 启动自动寻优", opt_abort: "■ 中止并还原",
+      opt_kpi_peak: "峰值生成速度", opt_kpi_eff: "最佳能效比", opt_kpi_save: "节省功耗", opt_kpi_wh: "百万 Token 耗电",
+      opt_pareto_title: "帕累托能效前沿", opt_ledger_title: "实测步进台账",
+      opt_adopt_eyebrow: "确认后应用最优方案", opt_save_prof: "保存配置", opt_save_apply: "保存并应用", opt_export: "导出 JSON",
+      hw_title: "显卡拓扑与安全状态", hw_refresh: "刷新",
+      vram_title: "实时显存进程监控", vram_meta: "零 /dev/dri 唤醒 · /proc fdinfo 实时统计",
+      vram_empty: "当前无活跃 AMD 显存占用进程。",
+      as_title: "进程自动切换规则", as_meta: "检测到推理服务或应用启动时自动应用对应配置",
+      as_add: "添加规则", as_proc_ph: "进程名（如 ferrite-http, llama-server, ollama）",
+      as_empty: "暂无规则。可添加 ferrite-http 或 llama-server 实现自动切换。",
+      tel_title: "四通道同步遥测分析仪", back_cockpit: "← 返回驾驶舱",
+      con_title: "守护进程状态与 JSON-RPC v1.0", con_stream: "实时事件流", con_clear: "清空", con_exec: "执行",
+      save_prof_title: "保存调校配置", save_prof_btn: "保存配置",
+      cmdk_ph: "搜索显卡、配置、语言、功耗、主题或视图…",
+    },
+    "ja": {
+      _label: "日本語", _short: "日本語",
+      nav_cockpit: "コックピット", nav_optimize: "推論最適化", nav_telemetry: "テレメトリ", nav_hardware: "ハードウェア", nav_console: "コンソール",
+      theme_obsidian: "オブシディアン", theme_titanium: "チタニウム",
+      hero_junction: "ジャンクション温度", hero_power: "消費電力",
+      sub_edge: "エッジ", sub_mem: "VRAM", sub_vcore: "電圧", sub_load: "負荷", sub_pwm: "PWM",
+      rail_sclk: "コア周波数", rail_mclk: "メモリ周波数", rail_vram: "VRAM 使用量", rail_fan: "ファン回転数",
+      horizon_title: "テレメトリ波形", ribbon: "リボン", split4: "4レーン", live: "ライブ", paused: "一時停止", expand: "拡大",
+      tune_title: "精密チューニング", reset_stock: "初期値に戻す",
+      dial_power: "電力上限", dial_volt: "低電圧オフセット",
+      btn_apply_cap: "電力適用", btn_apply_uv: "電圧適用", btn_apply: "適用", btn_commit: "確定",
+      ruler_sclk: "コアクロックオフセット", ruler_mclk: "メモリ上限クロック (MCLK)",
+      ppm_title: "AMD パワープロファイル",
+      fan_title: "ファンカーブ", fan_auto: "自動", fan_pwm: "手動", fan_curve: "カーブ",
+      fan_silent: "静音", fan_balanced: "バランス", fan_aggressive: "冷却重視", fan_drag_hint: "ノードを直接ドラッグ",
+      opt_title: "推論ベンチマーク・最適化", opt_mode: "スイープモード", opt_src: "推論ワークロード",
+      opt_obj: "最適化目標と下限速度", opt_floor: "最低維持速度",
+      opt_power_sweep: "電力スイープ", opt_uv_bin: "低電圧探索", opt_quick_bench: "クイック計測",
+      opt_src_openai: "OpenAI / llama.cpp", opt_src_shader: "GPU シェーダー", opt_src_sim: "物理シミュ",
+      opt_obj_eff: "最大 tok/s/W", opt_obj_tput: "最大 tok/s", opt_obj_cool: "低温 ≤75°C",
+      opt_autofind: "↻ 自動検出", opt_probe: "接続確認",
+      opt_run_quick: "▶ クイック計測を実行", opt_run_campaign: "▶ 最適化スイープ開始", opt_abort: "■ 中断して復元",
+      opt_kpi_peak: "ピーク速度", opt_kpi_eff: "最高効率", opt_kpi_save: "削減電力", opt_kpi_wh: "100万 tok 電力",
+      opt_pareto_title: "パレート効率フロンティア", opt_ledger_title: "実測ステップ一覧",
+      opt_adopt_eyebrow: "確認後に最適設定を適用", opt_save_prof: "プロファイル保存", opt_save_apply: "保存して適用", opt_export: "JSON 出力",
+      hw_title: "検出 GPU と安全トポロジー", hw_refresh: "更新",
+      vram_title: "VRAM プロセスモニター", vram_meta: "/dev/dri 非使用 · /proc fdinfo リアルタイム集計",
+      vram_empty: "アクティブな AMD VRAM プロセスはありません。",
+      as_title: "プロセス自動切替ルール", as_meta: "LLM サーバーやアプリ起動時にプロファイルを自動適用",
+      as_add: "ルール追加", as_proc_ph: "プロセス名 (例: ferrite-http, llama-server, ollama)",
+      as_empty: "ルールがありません。ferrite-http や llama-server を追加できます。",
+      tel_title: "4レーン同期テレメトリ", back_cockpit: "← コックピット",
+      con_title: "デーモン状態 & JSON-RPC v1.0", con_stream: "ライブイベント", con_clear: "クリア", con_exec: "実行",
+      save_prof_title: "チューニング保存", save_prof_btn: "保存",
+      cmdk_ph: "GPU・プロファイル・言語・電力・テーマを検索…",
+    },
+    "ko": {
+      _label: "한국어", _short: "한국어",
+      nav_cockpit: "콕핏", nav_optimize: "추론 최적화", nav_telemetry: "텔레메트리", nav_hardware: "하드웨어", nav_console: "콘솔",
+      theme_obsidian: "옵시디언", theme_titanium: "티타늄",
+      hero_junction: "정션 온도", hero_power: "패키지 전력",
+      sub_edge: "코어", sub_mem: "메모리", sub_vcore: "전압", sub_load: "사용률", sub_pwm: "팬",
+      rail_sclk: "코어 클럭", rail_mclk: "메모리 클럭", rail_vram: "VRAM 점유", rail_fan: "팬 속도",
+      horizon_title: "실시간 텔레메트리", ribbon: "리본", split4: "4채널", live: "실시간", paused: "일시정지", expand: "확대",
+      tune_title: "정밀 튜닝", reset_stock: "기본값 복원",
+      dial_power: "전력 제한", dial_volt: "언더볼트 오프셋",
+      btn_apply_cap: "전력 적용", btn_apply_uv: "전압 적용", btn_apply: "적용", btn_commit: "적용",
+      ruler_sclk: "코어 클럭 오프셋", ruler_mclk: "최대 메모리 클럭 (MCLK)",
+      ppm_title: "AMD 전력 프로파일",
+      fan_title: "팬 속도 곡선", fan_auto: "자동", fan_pwm: "수동", fan_curve: "곡선",
+      fan_silent: "저소음", fan_balanced: "균형", fan_aggressive: "강력", fan_drag_hint: "점을 드래그해 조절",
+      opt_title: "추론 벤치마크 및 최적화", opt_mode: "최적화 모드", opt_src: "추론 워크로드",
+      opt_obj: "목표 및 최소 성능 하한", opt_floor: "최소 속도 유지",
+      opt_power_sweep: "전력 스윕", opt_uv_bin: "언더볼트 탐색", opt_quick_bench: "빠른 벤치",
+      opt_src_openai: "OpenAI / llama.cpp", opt_src_shader: "GPU 셰이더", opt_src_sim: "물리 시뮬",
+      opt_obj_eff: "최대 tok/s/W", opt_obj_tput: "최대 tok/s", opt_obj_cool: "저온 ≤75°C",
+      opt_autofind: "↻ 자동 탐색", opt_probe: "확인",
+      opt_run_quick: "▶ 실시간 빠른 벤치", opt_run_campaign: "▶ 최적화 스위프 시작", opt_abort: "■ 중단 및 복원",
+      opt_kpi_peak: "최고 속도", opt_kpi_eff: "최고 효율", opt_kpi_save: "절감 전력", opt_kpi_wh: "100만 tok 전력",
+      opt_pareto_title: "파레토 효율 프론티어", opt_ledger_title: "측정 스텝 기록",
+      opt_adopt_eyebrow: "검토 후 최적 프로파일 적용", opt_save_prof: "프로파일 저장", opt_save_apply: "저장 및 적용", opt_export: "JSON 내보내기",
+      hw_title: "감지된 GPU 및 안전 토폴로지", hw_refresh: "새로고침",
+      vram_title: "실시간 VRAM 프로세스 모니터", vram_meta: "/dev/dri 미접근 · /proc fdinfo 실시간 분석",
+      vram_empty: "활성 AMD VRAM 프로세스가 없습니다.",
+      as_title: "프로세스 자동 전환 규칙", as_meta: "LLM 서버나 앱 실행 시 프로파일 자동 적용",
+      as_add: "규칙 추가", as_proc_ph: "프로세스명 (예: ferrite-http, llama-server, ollama)",
+      as_empty: "규칙이 없습니다. ferrite-http 또는 llama-server를 추가하세요.",
+      tel_title: "4채널 동기화 텔레메트리", back_cockpit: "← 콕핏",
+      con_title: "데몬 상태 및 JSON-RPC v1.0", con_stream: "실시간 이벤트", con_clear: "지우기", con_exec: "실행",
+      save_prof_title: "튜닝 프로파일 저장", save_prof_btn: "저장",
+      cmdk_ph: "GPU, 프로파일, 언어, 전력, 테마 검색…",
+    },
+    "es": {
+      _label: "Español", _short: "ES",
+      nav_cockpit: "Cabina", nav_optimize: "Optimizar", nav_telemetry: "Telemetría", nav_hardware: "Hardware", nav_console: "Consola",
+      theme_obsidian: "Obsidiana", theme_titanium: "Titanio",
+      hero_junction: "TEMP UNIÓN", hero_power: "POTENCIA",
+      sub_edge: "BORDE", sub_mem: "MEM", sub_vcore: "VOLT", sub_load: "CARGA", sub_pwm: "PWM",
+      rail_sclk: "RELOJ SCLK", rail_mclk: "MEM MCLK", rail_vram: "USO VRAM", rail_fan: "TURBINA RPM",
+      horizon_title: "HORIZONTE TELEMETRÍA", ribbon: "Cinta", split4: "4 Pistas", live: "Vivo", paused: "Pausa", expand: "Ampliar",
+      tune_title: "AJUSTE DE PRECISIÓN", reset_stock: "Valores de fábrica",
+      dial_power: "LÍMITE POTENCIA", dial_volt: "UNDERVOLT",
+      btn_apply_cap: "Aplicar W", btn_apply_uv: "Aplicar mV", btn_apply: "Aplicar", btn_commit: "Guardar",
+      ruler_sclk: "OFFSET RELOJ NÚCLEO", ruler_mclk: "RELOJ MEMORIA (MCLK)",
+      ppm_title: "PERFIL DE ENERGÍA AMD",
+      fan_title: "CURVA DE VENTILADOR", fan_auto: "Auto", fan_pwm: "PWM", fan_curve: "Curva",
+      fan_silent: "Silencio", fan_balanced: "Equilibrado", fan_aggressive: "Agresivo", fan_drag_hint: "Arrastra los puntos",
+      opt_title: "OPTIMIZADOR DE INFERENCIA", opt_mode: "MODO DE BARRIDO", opt_src: "FUENTE DE CARGA",
+      opt_obj: "OBJETIVO Y PISO DE VELOCIDAD", opt_floor: "Velocidad mínima",
+      opt_power_sweep: "Barrido W", opt_uv_bin: "Ajuste UV", opt_quick_bench: "Bench Rápido",
+      opt_src_openai: "OpenAI / llama.cpp", opt_src_shader: "Shader GPU", opt_src_sim: "Sim Física",
+      opt_obj_eff: "Máx tok/s/W", opt_obj_tput: "Máx tok/s", opt_obj_cool: "Frío ≤75°C",
+      opt_autofind: "↻ Auto-Buscar", opt_probe: "Probar",
+      opt_run_quick: "▶ Ejecutar Bench Rápido", opt_run_campaign: "▶ Iniciar Optimización", opt_abort: "■ Abortar y Restaurar",
+      opt_kpi_peak: "PICO DECODE", opt_kpi_eff: "MEJOR EFICIENCIA", opt_kpi_save: "AHORRO W", opt_kpi_wh: "ENERGÍA / 1M TOK",
+      opt_pareto_title: "FRONTERA DE EFICIENCIA PARETO", opt_ledger_title: "REGISTRO DE PASOS MEDIDOS",
+      opt_adopt_eyebrow: "PROPUESTA ÓPTIMA VERIFICADA", opt_save_prof: "Guardar Perfil", opt_save_apply: "Guardar y Aplicar", opt_export: "Exportar JSON",
+      hw_title: "SILICIO DETECTADO Y SEGURIDAD", hw_refresh: "Actualizar",
+      vram_title: "MONITOR DE PROCESOS VRAM", vram_meta: "Cero /dev/dri · desglose /proc fdinfo en vivo",
+      vram_empty: "No hay procesos activos usando VRAM AMD.",
+      as_title: "REGLAS DE CAMBIO AUTOMÁTICO", as_meta: "Aplica perfiles al detectar servidores LLM o aplicaciones",
+      as_add: "Añadir Regla", as_proc_ph: "Proceso (ej. ferrite-http, llama-server, ollama)",
+      as_empty: "Sin reglas aún. Añade un proceso como ferrite-http o llama-server.",
+      tel_title: "ESTUDIO DE TELEMETRÍA 4 PISTAS", back_cockpit: "← Cabina",
+      con_title: "ESTADO DEL DAEMON Y JSON-RPC v1.0", con_stream: "FLUJO DE EVENTOS", con_clear: "Limpiar", con_exec: "Ejecutar",
+      save_prof_title: "GUARDAR PERFIL", save_prof_btn: "Guardar",
+      cmdk_ph: "Ir a GPU, perfil, idioma, potencia, tema o vista…",
+    },
+    "de": {
+      _label: "Deutsch", _short: "DE",
+      nav_cockpit: "Cockpit", nav_optimize: "Optimierer", nav_telemetry: "Telemetrie", nav_hardware: "Hardware", nav_console: "Konsole",
+      theme_obsidian: "Obsidian", theme_titanium: "Titan",
+      hero_junction: "HOTSPOT-TEMP", hero_power: "LEISTUNG",
+      sub_edge: "EDGE", sub_mem: "VRAM", sub_vcore: "SPANNUNG", sub_load: "LAST", sub_pwm: "PWM",
+      rail_sclk: "KERNTAKT", rail_mclk: "SPEICHERTAKT", rail_vram: "VRAM-BELEGUNG", rail_fan: "LÜFTER RPM",
+      horizon_title: "TELEMETRIE-HORIZONT", ribbon: "Band", split4: "4-Spur", live: "Live", paused: "Pause", expand: "Vollbild",
+      tune_title: "PRÄZISIONS-TUNING", reset_stock: "Werkseinstellung",
+      dial_power: "POWER-LIMIT", dial_volt: "UNDERVOLT-OFFSET",
+      btn_apply_cap: "Limit setzen", btn_apply_uv: "UV setzen", btn_apply: "Setzen", btn_commit: "Speichern",
+      ruler_sclk: "KERNTAKT-OFFSET", ruler_mclk: "SPEICHERTAKT MAX (MCLK)",
+      ppm_title: "AMD LEISTUNGSPROFIL",
+      fan_title: "LÜFTERKURVE", fan_auto: "Auto", fan_pwm: "PWM", fan_curve: "Kurve",
+      fan_silent: "Leise", fan_balanced: "Ausgewogen", fan_aggressive: "Stark", fan_drag_hint: "Punkte direkt ziehen",
+      opt_title: "INFERENZ-OPTIMIERER", opt_mode: "MODUS", opt_src: "WORKLOAD-QUELLE",
+      opt_obj: "ZIEL & MINDESTLEISTUNG", opt_floor: "Min. Geschwindigkeit",
+      opt_power_sweep: "Watt-Sweep", opt_uv_bin: "Undervolt", opt_quick_bench: "Kurztest",
+      opt_src_openai: "OpenAI / llama.cpp", opt_src_shader: "GPU-Shader", opt_src_sim: "Physik-Sim",
+      opt_obj_eff: "Max tok/s/W", opt_obj_tput: "Max tok/s", opt_obj_cool: "Kühl ≤75°C",
+      opt_autofind: "↻ Auto-Suche", opt_probe: "Prüfen",
+      opt_run_quick: "▶ Live-Kurztest starten", opt_run_campaign: "▶ Optimierung starten", opt_abort: "■ Abbrechen & Reset",
+      opt_kpi_peak: "SPITZENRATE", opt_kpi_eff: "BESTE EFFIZIENZ", opt_kpi_save: "ERSPARNIS", opt_kpi_wh: "ENERGIE / 1M TOK",
+      opt_pareto_title: "PARETO-EFFIZIENZFRONT", opt_ledger_title: "GEMESSENE SCHRITTE",
+      opt_adopt_eyebrow: "OPTIMALES PROFIL ZUR PRÜFUNG", opt_save_prof: "Profil speichern", opt_save_apply: "Speichern & Aktivieren", opt_export: "JSON-Export",
+      hw_title: "ERKANNTE GPUS & SICHERHEIT", hw_refresh: "Aktualisieren",
+      vram_title: "LIVE-VRAM-PROZESSMONITOR", vram_meta: "Kein /dev/dri · Live /proc fdinfo Übersicht",
+      vram_empty: "Keine aktiven AMD-VRAM-Prozesse erkannt.",
+      as_title: "AUTO-SWITCH PROZESSREGELN", as_meta: "Profile automatisch beim Start von LLM-Servern aktivieren",
+      as_add: "Regel hinzufügen", as_proc_ph: "Prozess (z.B. ferrite-http, llama-server, ollama)",
+      as_empty: "Noch keine Regeln. Füge ferrite-http oder llama-server hinzu.",
+      tel_title: "4-SPUR SYNCHRONE TELEMETRIE", back_cockpit: "← Cockpit",
+      con_title: "DAEMON-STATUS & JSON-RPC v1.0", con_stream: "LIVE-EREIGNISSE", con_clear: "Leeren", con_exec: "Ausführen",
+      save_prof_title: "PROFIL SPEICHERN", save_prof_btn: "Speichern",
+      cmdk_ph: "GPU, Profil, Sprache, Limit, Theme oder Ansicht…",
+    },
+    "fr": {
+      _label: "Français", _short: "FR",
+      nav_cockpit: "Cockpit", nav_optimize: "Optimiseur", nav_telemetry: "Télémétrie", nav_hardware: "Matériel", nav_console: "Console",
+      theme_obsidian: "Obsidienne", theme_titanium: "Titane",
+      hero_junction: "TEMP JONCTION", hero_power: "PUISSANCE",
+      sub_edge: "BORD", sub_mem: "MÉM", sub_vcore: "TENSION", sub_load: "CHARGE", sub_pwm: "PWM",
+      rail_sclk: "FRÉQ SCLK", rail_mclk: "FRÉQ MCLK", rail_vram: "EMPREINTE VRAM", rail_fan: "TURBINE RPM",
+      horizon_title: "HORIZON TÉLÉMÉTRIE", ribbon: "Ruban", split4: "4 Voies", live: "Direct", paused: "Pause", expand: "Agrandir",
+      tune_title: "RÉGLAGE DE PRÉCISION", reset_stock: "Valeurs d'usine",
+      dial_power: "PLAFOND WATTS", dial_volt: "SOUS-TENSION",
+      btn_apply_cap: "Appliquer W", btn_apply_uv: "Appliquer mV", btn_apply: "Appliquer", btn_commit: "Valider",
+      ruler_sclk: "OFFSET HORLOGE CŒUR", ruler_mclk: "HORLOGE MÉMOIRE (MCLK)",
+      ppm_title: "PROFIL ÉNERGIE AMD",
+      fan_title: "COURBE VENTILATEUR", fan_auto: "Auto", fan_pwm: "PWM", fan_curve: "Courbe",
+      fan_silent: "Silence", fan_balanced: "Équilibré", fan_aggressive: "Agressif", fan_drag_hint: "Glissez les points",
+      opt_title: "OPTIMISEUR D'INFÉRENCE", opt_mode: "MODE", opt_src: "SOURCE DE CHARGE",
+      opt_obj: "OBJECTIF & PLANCHER DE VITESSE", opt_floor: "Vitesse minimale",
+      opt_power_sweep: "Balayage W", opt_uv_bin: "Sous-tension", opt_quick_bench: "Bench Rapide",
+      opt_src_openai: "OpenAI / llama.cpp", opt_src_shader: "Shader GPU", opt_src_sim: "Sim Physique",
+      opt_obj_eff: "Max tok/s/W", opt_obj_tput: "Max tok/s", opt_obj_cool: "Frais ≤75°C",
+      opt_autofind: "↻ Auto-Détecter", opt_probe: "Tester",
+      opt_run_quick: "▶ Lancer Bench Rapide", opt_run_campaign: "▶ Lancer Optimisation", opt_abort: "■ Arrêter et Restaurer",
+      opt_kpi_peak: "DÉBIT MAX", opt_kpi_eff: "MEILLEURE EFFICACITÉ", opt_kpi_save: "ÉCONOMIE W", opt_kpi_wh: "ÉNERGIE / 1M TOK",
+      opt_pareto_title: "FRONTIÈRE DE PARETO", opt_ledger_title: "JOURNAL DES MESURES",
+      opt_adopt_eyebrow: "PROPOSITION OPTIMALE VÉRIFIÉE", opt_save_prof: "Enregistrer", opt_save_apply: "Enregistrer & Appliquer", opt_export: "Exporter JSON",
+      hw_title: "SILICIUM DÉTECTÉ & SÉCURITÉ", hw_refresh: "Actualiser",
+      vram_title: "MONITEUR DE PROCESSUS VRAM", vram_meta: "Zéro /dev/dri · analyse /proc fdinfo en direct",
+      vram_empty: "Aucun processus VRAM AMD actif détecté.",
+      as_title: "RÈGLES DE BASCULE AUTO", as_meta: "Applique un profil dès qu'un serveur LLM démarre",
+      as_add: "Ajouter", as_proc_ph: "Processus (ex. ferrite-http, llama-server, ollama)",
+      as_empty: "Aucune règle. Ajoutez ferrite-http ou llama-server.",
+      tel_title: "TÉLÉMÉTRIE SYNCHRONISÉE 4 VOIES", back_cockpit: "← Cockpit",
+      con_title: "ÉTAT DU DAEMON & JSON-RPC v1.0", con_stream: "FLUX D'ÉVÉNEMENTS", con_clear: "Effacer", con_exec: "Exécuter",
+      save_prof_title: "ENREGISTRER LE PROFIL", save_prof_btn: "Enregistrer",
+      cmdk_ph: "GPU, profil, langue, puissance, thème ou vue…",
+    },
+    "pt": {
+      _label: "Português", _short: "PT",
+      nav_cockpit: "Painel", nav_optimize: "Otimizar", nav_telemetry: "Telemetria", nav_hardware: "Hardware", nav_console: "Console",
+      theme_obsidian: "Obsidiana", theme_titanium: "Titânio",
+      hero_junction: "TEMP JUNÇÃO", hero_power: "POTÊNCIA",
+      sub_edge: "BORDA", sub_mem: "MEM", sub_vcore: "TENSÃO", sub_load: "USO", sub_pwm: "PWM",
+      rail_sclk: "CLOCK SCLK", rail_mclk: "MEM MCLK", rail_vram: "USO VRAM", rail_fan: "VENTOINHA RPM",
+      horizon_title: "HORIZONTE TELEMETRIA", ribbon: "Fita", split4: "4 Faixas", live: "Vivo", paused: "Pausa", expand: "Expandir",
+      tune_title: "AJUSTE DE PRECISÃO", reset_stock: "Padrão de fábrica",
+      dial_power: "LIMITE POTÊNCIA", dial_volt: "UNDERVOLT",
+      btn_apply_cap: "Aplicar W", btn_apply_uv: "Aplicar mV", btn_apply: "Aplicar", btn_commit: "Salvar",
+      ruler_sclk: "OFFSET CLOCK NÚCLEO", ruler_mclk: "CLOCK MEMÓRIA (MCLK)",
+      ppm_title: "PERFIL DE ENERGIA AMD",
+      fan_title: "CURVA DA VENTOINHA", fan_auto: "Auto", fan_pwm: "PWM", fan_curve: "Curva",
+      fan_silent: "Silencioso", fan_balanced: "Equilibrado", fan_aggressive: "Agressivo", fan_drag_hint: "Arraste os pontos",
+      opt_title: "OTIMIZADOR DE INFERÊNCIA", opt_mode: "MODO DE VARREDURA", opt_src: "FONTE DE CARGA",
+      opt_obj: "OBJETIVO E PISO DE VELOCIDADE", opt_floor: "Velocidade mínima",
+      opt_power_sweep: "Varredura W", opt_uv_bin: "Undervolt", opt_quick_bench: "Bench Rápido",
+      opt_src_openai: "OpenAI / llama.cpp", opt_src_shader: "Shader GPU", opt_src_sim: "Sim Física",
+      opt_obj_eff: "Máx tok/s/W", opt_obj_tput: "Máx tok/s", opt_obj_cool: "Frio ≤75°C",
+      opt_autofind: "↻ Auto-Buscar", opt_probe: "Testar",
+      opt_run_quick: "▶ Executar Bench Rápido", opt_run_campaign: "▶ Iniciar Otimização", opt_abort: "■ Abortar e Restaurar",
+      opt_kpi_peak: "PICO DECODE", opt_kpi_eff: "MELHOR EFICIÊNCIA", opt_kpi_save: "ECONOMIA W", opt_kpi_wh: "ENERGIA / 1M TOK",
+      opt_pareto_title: "FRONTEIRA DE PARETO", opt_ledger_title: "REGISTRO DE ETAPAS",
+      opt_adopt_eyebrow: "PROPOSTA ÓTIMA VERIFICADA", opt_save_prof: "Salvar Perfil", opt_save_apply: "Salvar e Aplicar", opt_export: "Exportar JSON",
+      hw_title: "SILÍCIO DETECTADO E SEGURANÇA", hw_refresh: "Atualizar",
+      vram_title: "MONITOR DE PROCESSOS VRAM", vram_meta: "Zero /dev/dri · leitura /proc fdinfo ao vivo",
+      vram_empty: "Nenhum processo usando VRAM AMD no momento.",
+      as_title: "REGRAS DE TROCA AUTOMÁTICA", as_meta: "Aplica perfil automaticamente ao iniciar servidores LLM",
+      as_add: "Adicionar", as_proc_ph: "Processo (ex. ferrite-http, llama-server, ollama)",
+      as_empty: "Sem regras ainda. Adicione ferrite-http ou llama-server.",
+      tel_title: "TELEMETRIA SINCRONIZADA 4 FAIXAS", back_cockpit: "← Painel",
+      con_title: "STATUS DO DAEMON E JSON-RPC v1.0", con_stream: "EVENTOS AO VIVO", con_clear: "Limpar", con_exec: "Executar",
+      save_prof_title: "SALVAR PERFIL", save_prof_btn: "Salvar",
+      cmdk_ph: "Ir para GPU, perfil, idioma, potência, tema ou tela…",
+    },
+  };
+
+  const packs = { ...BUILTIN };
+  let activeLang = "en";
+
+  function normalizeCode(raw) {
+    if (!raw) return "en";
+    const s = String(raw).trim();
+    if (packs[s]) return s;
+    const low = s.toLowerCase();
+    if (low.startsWith("zh")) return "zh-CN";
+    const base = low.split("-")[0];
+    for (const k of Object.keys(packs)) {
+      if (k.toLowerCase() === low || k.toLowerCase().split("-")[0] === base) return k;
+    }
+    return "en";
+  }
+
+  function detectLocale() {
+    const saved = localStorage.getItem("infertune_lang");
+    if (saved && packs[saved]) return saved;
+    return normalizeCode(navigator.language || "en");
+  }
+
+  function t(key, vars) {
+    let txt = packs[activeLang]?.[key] ?? packs.en[key] ?? key;
+    if (vars) {
+      for (const [k, v] of Object.entries(vars)) {
+        txt = txt.replaceAll(`{${k}}`, String(v));
+      }
+    }
+    return txt;
+  }
+
+  function applyDom() {
+    document.documentElement.lang = activeLang;
+    document.querySelectorAll("[data-i18n]").forEach((el) => {
+      const k = el.getAttribute("data-i18n");
+      if (k) el.textContent = t(k);
+    });
+    document.querySelectorAll("[data-i18n-ph]").forEach((el) => {
+      const k = el.getAttribute("data-i18n-ph");
+      if (k) el.setAttribute("placeholder", t(k));
+    });
+  }
+
+  function setLang(code) {
+    activeLang = packs[code] ? code : normalizeCode(code);
+    localStorage.setItem("infertune_lang", activeLang);
+    applyDom();
+    return activeLang;
+  }
+
+  function listLocales() {
+    return Object.entries(packs).map(([code, obj]) => ({
+      code,
+      label: obj._label || code,
+      short: obj._short || code.toUpperCase().slice(0, 4),
+      custom: !BUILTIN[code],
+    }));
+  }
+
+  function registerPack(code, dict) {
+    if (!code || !dict || typeof dict !== "object") return;
+    packs[code] = { ...packs.en, ...dict, _label: dict._label || code, _short: dict._short || code.toUpperCase().slice(0, 4) };
+  }
+
+  activeLang = detectLocale();
+  window.InferTuneI18n = { t, setLang, getLang: () => activeLang, applyDom, listLocales, registerPack, normalizeCode };
+})();
 "#
 
 pub const ASSET_JS: str = r##"/* InferTune Studio — 2.5D Isometric GPU Silicon Visualizer + CNC Rotary Dials + Cubic Bezier Fan Spline + Obsidian/Titanium */
@@ -1946,7 +2516,10 @@ pub const ASSET_JS: str = r##"/* InferTune Studio — 2.5D Isometric GPU Silicon
     state.theme = t === "titanium" ? "titanium" : "obsidian";
     document.documentElement.dataset.theme = state.theme;
     localStorage.setItem("infertune_theme", state.theme);
-    $("#theme-label").textContent = state.theme === "titanium" ? "Titanium" : "Obsidian";
+    const I18N = window.InferTuneI18n;
+    $("#theme-label").textContent = I18N
+      ? I18N.t(state.theme === "titanium" ? "theme_titanium" : "theme_obsidian")
+      : (state.theme === "titanium" ? "Titanium" : "Obsidian");
     renderDials();
     renderFanSpline();
     drawScope();
@@ -2961,6 +3534,18 @@ pub const ASSET_JS: str = r##"/* InferTune Studio — 2.5D Isometric GPU Silicon
     renderProfiles();
     renderDials();
     renderFanSpline();
+    // Sync AMD Power Profile pills & MCLK input from live state
+    const ppm = (s?.power_profile || "AUTO").toUpperCase();
+    $$("#ppm-pills .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.ppm === ppm));
+    const hasMclk = Boolean(lim?.mclk_max_mhz?.max);
+    const hasPpm = Array.isArray(lim?.power_profiles) ? lim.power_profiles.length > 0 : !g.is_igpu;
+    $("#ppm-mclk-strip").classList.toggle("hidden", !hasMclk && !hasPpm);
+    $("#mclk-group").classList.toggle("hidden", !hasMclk);
+    if (hasMclk && document.activeElement !== $("#mclk-input")) {
+      $("#mclk-input").min = lim.mclk_max_mhz.min ?? 97;
+      $("#mclk-input").max = lim.mclk_max_mhz.max ?? 1500;
+      if (s?.mclk_max_mhz != null) $("#mclk-input").value = Math.round(s.mclk_max_mhz);
+    }
     drawScope();
     if (state.view === "telemetry") drawFullScope();
     if (state.view === "hardware") renderHardwareMatrix();
@@ -3009,21 +3594,7 @@ pub const ASSET_JS: str = r##"/* InferTune Studio — 2.5D Isometric GPU Silicon
       </div>`;
     }).join("");
 
-    const totVram = state.gpus.reduce((a, g) => a + (g.vram_mb || 0), 0);
-    const totW = state.gpus.reduce((a, g) => a + (state.telemetry[g.id]?.awake ? (state.telemetry[g.id]?.power_w || 0) : 0), 0);
-    const summary = `<div class="hw-card" style="grid-column: 1 / -1;">
-      <div class="hw-top">
-        <div><div class="hw-name">System Safety &amp; Runtime Guard Summary</div><div class="hw-sub">Single-binary Blood v0.0.23 telemetry engine · Zero /dev/dri opens</div></div>
-        <span class="status-pill ${state.writable ? "ok" : "ro"}">${state.writable ? "WRITABLE SANDBOX" : "READ-ONLY GUARD"}</span>
-      </div>
-      <div class="diag-kpis" style="grid-template-columns: repeat(4, 1fr);">
-        <div class="dkpi"><span>Combined VRAM</span><strong>${(totVram / 1024).toFixed(1)} GiB</strong></div>
-        <div class="dkpi"><span>Combined Live Draw</span><strong>${totW.toFixed(1)} W</strong></div>
-        <div class="dkpi"><span>lactd Sibling Guard</span><strong>${state.siblings.lactd ? "ACTIVE · PROTECTED" : "Inactive"}</strong></div>
-        <div class="dkpi"><span>Backend Mode</span><strong>${state.mode.toUpperCase()}</strong></div>
-      </div>
-    </div>`;
-    $("#hw-grid").innerHTML = cards + summary;
+    $("#hw-grid").innerHTML = cards;
   }
 
   function renderConsole() {
@@ -3056,7 +3627,11 @@ pub const ASSET_JS: str = r##"/* InferTune Studio — 2.5D Isometric GPU Silicon
       setTimeout(drawPareto, 30);
     }
     if (v === "telemetry") setTimeout(drawFullScope, 30);
-    if (v === "hardware") renderHardwareMatrix();
+    if (v === "hardware") {
+      renderHardwareMatrix();
+      refreshVramProcesses();
+      refreshAutoSwitchRules();
+    }
     if (v === "console") renderConsole();
   }
 
@@ -3109,6 +3684,11 @@ pub const ASSET_JS: str = r##"/* InferTune Studio — 2.5D Isometric GPU Silicon
       }});
     }
     if (state.writable) cmds.push({ label: "Toggle 85% Simulated Inference Load", hint: "L", run: () => $("#btn-sim-load").click() });
+    if (window.InferTuneI18n) {
+      for (const loc of window.InferTuneI18n.listLocales()) {
+        cmds.push({ label: `Switch Language → ${loc.label}`, hint: loc.short, run: () => setAppLanguage(loc.code) });
+      }
+    }
     cmds.push({ label: "Auto-Find & Connect Local LLM Servers", hint: "SCAN", run: () => { switchView("optimize"); state.opt.source = "openai"; state.opt.sourcePicked = true; syncOptUi(); autoDiscoverInference(false); } });
     cmds.push({ label: "Open Inference Benchmark & Optimizer", hint: "O", run: () => switchView("optimize") });
     cmds.push({ label: "Open 4-Lane Telemetry Studio", hint: "F", run: () => switchView("telemetry") });
@@ -3199,7 +3779,36 @@ pub const ASSET_JS: str = r##"/* InferTune Studio — 2.5D Isometric GPU Silicon
     $$(".step-btn").forEach((b) => b.addEventListener("click", () => nudgeControl(b.dataset.nudge, Number(b.dataset.delta))));
     $$("#view-tabs .vtab").forEach((b) => b.addEventListener("click", () => switchView(b.dataset.view)));
     $("#btn-back-cockpit").addEventListener("click", () => switchView("cockpit"));
-    $("#btn-hw-refresh").addEventListener("click", () => refreshBootstrap(false));
+    $("#btn-hw-refresh").addEventListener("click", () => { refreshBootstrap(false); refreshVramProcesses(); refreshAutoSwitchRules(); });
+    $("#btn-vram-refresh").addEventListener("click", refreshVramProcesses);
+    $("#lang-select").addEventListener("change", (e) => setAppLanguage(e.target.value));
+    $$("#ppm-pills .seg-btn").forEach((b) => b.addEventListener("click", async () => {
+      try {
+        await rpc("set_power_profile", { gpu: state.selectedGpu, profile: b.dataset.ppm });
+        toast(`✓ Power profile: ${b.dataset.ppm}`);
+        await refreshBootstrap(false);
+      } catch (e) { toast(e.message, "err"); }
+    }));
+    $("#apply-mclk").addEventListener("click", async () => {
+      const mhz = Number($("#mclk-input").value);
+      try {
+        const r = await rpc("set_mclk_max", { gpu: state.selectedGpu, mhz });
+        toast(`✓ MCLK max: ${r.readback_mhz ?? mhz} MHz`);
+        await refreshBootstrap(false);
+      } catch (e) { toast(e.message, "err"); }
+    });
+    $("#form-as-rule").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const proc = $("#as-proc-input").value.trim();
+      const prof = $("#as-prof-select").value;
+      if (!proc || !prof) return;
+      try {
+        await rpc("set_auto_switch", { process: proc, profile: prof, enabled: true });
+        $("#as-proc-input").value = "";
+        toast(`✓ Auto-switch rule: ${proc} → ${prof}`);
+        await refreshAutoSwitchRules();
+      } catch (err) { toast(err.message, "err"); }
+    });
     $("#btn-theme").addEventListener("click", () => applyTheme(state.theme === "obsidian" ? "titanium" : "obsidian"));
 
     // Interactive hover on isometric GPU hardware zones
@@ -3435,9 +4044,10 @@ pub const ASSET_JS: str = r##"/* InferTune Studio — 2.5D Isometric GPU Silicon
     const canSweep = state.writable && (g?.supports?.power_cap !== false);
     $("#opt-guard-note").classList.toggle("hidden", canSweep);
     if (!state.opt.running) {
+      const I18N = window.InferTuneI18n;
       $("#btn-opt-run").textContent = state.opt.mode === "quick"
-        ? "▶ Run Live Quick Bench"
-        : "▶ Run Optimization Campaign";
+        ? (I18N ? I18N.t("opt_run_quick") : "▶ Run Live Quick Bench")
+        : (I18N ? I18N.t("opt_run_campaign") : "▶ Run Optimization Campaign");
     }
 
     if (state.opt.mode === "power") {
@@ -4254,12 +4864,148 @@ pub const ASSET_JS: str = r##"/* InferTune Studio — 2.5D Isometric GPU Silicon
     pc.addEventListener("mouseleave", () => $("#pareto-hud").classList.add("hidden"));
   }
 
+  /* =========================================================================
+     7. LIVE VRAM PROCESS MONITOR, AUTO-SWITCH RULES & MULTI-LANGUAGE PACKS
+     ========================================================================= */
+  function populateLangSelect() {
+    const sel = $("#lang-select");
+    const I18N = window.InferTuneI18n;
+    if (!sel || !I18N) return;
+    const cur = I18N.getLang();
+    sel.innerHTML = I18N.listLocales()
+      .map((l) => `<option value="${l.code}" ${l.code === cur ? "selected" : ""}>${l.short}</option>`)
+      .join("");
+  }
+
+  function setAppLanguage(code) {
+    const I18N = window.InferTuneI18n;
+    if (!I18N) return;
+    I18N.setLang(code);
+    populateLangSelect();
+    applyTheme(state.theme);
+    syncOptUi();
+    if (state.view === "hardware") { refreshVramProcesses(); refreshAutoSwitchRules(); }
+  }
+
+  async function initCommunityLocales() {
+    const I18N = window.InferTuneI18n;
+    if (!I18N) return;
+    populateLangSelect();
+    I18N.applyDom();
+    try {
+      const res = await rpc("list_locales", {});
+      const custom = Array.isArray(res?.custom) ? res.custom : [];
+      for (const c of custom) {
+        try {
+          const dict = await rpc("get_locale", { code: c.code });
+          I18N.registerPack(c.code, dict);
+        } catch (_) {}
+      }
+      if (custom.length) {
+        const saved = localStorage.getItem("infertune_lang");
+        if (saved) I18N.setLang(saved);
+        populateLangSelect();
+        pushLog("I18N", `Loaded ${custom.length} community locale pack(s) from ${res.dir}`, "ok");
+      }
+    } catch (_) {}
+  }
+
+  async function refreshVramProcesses() {
+    const tbody = $("#vram-proc-body");
+    if (!tbody) return;
+    try {
+      const rows = await rpc("list_vram_processes", {});
+      if (!Array.isArray(rows) || !rows.length) {
+        const emptyMsg = window.InferTuneI18n ? window.InferTuneI18n.t("vram_empty") : "No active AMD GPU VRAM allocations detected.";
+        tbody.innerHTML = `<tr><td colspan="6" class="opt-empty">${emptyMsg}</td></tr>`;
+        return;
+      }
+      const gpuMap = {};
+      for (const g of state.gpus) {
+        gpuMap[g.id] = {
+          short: g.name.replace(/^AMD Radeon\s*/i, "").replace(/^AI PRO\s*/i, "").replace(/\s*Graphics$/i, "").slice(0, 12),
+          vram: g.vram_mb || 32768,
+        };
+      }
+      tbody.innerHTML = rows.map((r) => {
+        const gi = gpuMap[r.bdf] || { short: r.bdf.slice(-7), vram: 32768 };
+        const pct = Math.min(100, (Number(r.vram_mb || 0) / Math.max(1, gi.vram)) * 100);
+        const vStr = r.vram_mb >= 1024 ? `${(r.vram_mb / 1024).toFixed(2)} GiB` : `${Math.round(r.vram_mb)} MiB`;
+        const gStr = r.gtt_mb >= 1024 ? `${(r.gtt_mb / 1024).toFixed(2)} GiB` : `${Math.round(r.gtt_mb)} MiB`;
+        return `<tr>
+          <td>${r.pid}</td>
+          <td><strong>${r.name}</strong></td>
+          <td>${gi.short}</td>
+          <td style="color:var(--ink);font-weight:700">${vStr}</td>
+          <td>${gStr}</td>
+          <td><div class="vram-bar-cell"><div class="vram-mini-bar"><div class="vram-mini-fill" style="width:${pct.toFixed(1)}%"></div></div><span>${pct.toFixed(0)}%</span></div></td>
+        </tr>`;
+      }).join("");
+    } catch (e) {
+      tbody.innerHTML = `<tr><td colspan="6" class="opt-empty">VRAM scan unavailable: ${e.message}</td></tr>`;
+    }
+  }
+
+  async function refreshAutoSwitchRules() {
+    const sel = $("#as-prof-select");
+    const list = $("#as-rules-list");
+    if (!sel || !list) return;
+    sel.innerHTML = (state.profiles || []).map((p) => `<option value="${p.name.replace(/"/g, "&quot;")}">${p.name}</option>`).join("");
+    try {
+      const res = await rpc("list_auto_switch", {});
+      const rules = Array.isArray(res?.rules) ? res.rules : [];
+      const activeMatch = res?.active || null;
+      const badge = $("#as-active-badge");
+      if (activeMatch) {
+        badge.textContent = `ACTIVE · ${activeMatch}`;
+        badge.classList.remove("hidden");
+      } else {
+        badge.classList.add("hidden");
+      }
+      if (!rules.length) {
+        const emptyMsg = window.InferTuneI18n ? window.InferTuneI18n.t("as_empty") : "No auto-switch rules yet.";
+        list.innerHTML = `<div class="opt-empty">${emptyMsg}</div>`;
+        return;
+      }
+      list.innerHTML = "";
+      for (const r of rules) {
+        const row = document.createElement("div");
+        const isMatch = activeMatch && activeMatch === r.process;
+        row.className = `as-row${isMatch ? " matched" : ""}`;
+        row.innerHTML = `
+          <div class="as-row-info">
+            <strong>${r.process}</strong>
+            <span>→ ${r.profile}</span>
+          </div>
+          <div class="as-row-acts">
+            <button type="button" class="mini-chip" data-toggle-as="${r.process}">${r.enabled ? "ON" : "OFF"}</button>
+            <button type="button" class="mini-chip" data-del-as="${r.process}" title="Delete rule">×</button>
+          </div>`;
+        row.querySelector("[data-toggle-as]").addEventListener("click", async () => {
+          try {
+            await rpc("set_auto_switch", { process: r.process, profile: r.profile, enabled: !r.enabled });
+            await refreshAutoSwitchRules();
+          } catch (e) { toast(e.message, "err"); }
+        });
+        row.querySelector("[data-del-as]").addEventListener("click", async () => {
+          try {
+            await rpc("delete_auto_switch", { process: r.process });
+            toast(`✓ Removed rule for ${r.process}`);
+            await refreshAutoSwitchRules();
+          } catch (e) { toast(e.message, "err"); }
+        });
+        list.appendChild(row);
+      }
+    } catch (_) {}
+  }
+
   async function boot() {
     applyTheme(state.theme);
     wire();
     requestAnimationFrame(animLoop);
     try {
       await refreshBootstrap(true);
+      await initCommunityLocales();
       pushLog("BOOT", `InferTune Studio online (${state.mode})`, "ok");
       connectSse();
       // Auto-discover & auto-connect local inference endpoints immediately in background.

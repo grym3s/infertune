@@ -1284,10 +1284,147 @@ input[type="text"]:focus, textarea:focus { border-color: var(--signal-line); }
 .adopt-controls input { width: 170px; flex: 0 0 170px; padding: 5px 9px; font-size: 11px; }
 .adopt-controls button:disabled { opacity: 0.4; cursor: not-allowed; pointer-events: none; }
 
+/* LANGUAGE SWITCHER PILL */
+.lang-select {
+  appearance: none;
+  height: 29px;
+  padding: 0 9px;
+  border-radius: 9px;
+  border: 1px solid var(--hairline);
+  background: var(--bg-panel);
+  color: var(--ink-2);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+  outline: none;
+  flex-shrink: 0;
+}
+.lang-select:hover { border-color: var(--hairline-hi); color: var(--ink); }
+
+/* COMPACT AMD POWER PROFILE + MCLK MAX STRIP */
+.ppm-mclk-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 11px;
+  background: var(--bg-well);
+  border: 1px solid var(--hairline);
+  flex-shrink: 0;
+}
+.ppm-group, .mclk-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.ppm-lbl {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--ink-3);
+  flex-shrink: 0;
+}
+.mclk-in {
+  width: 66px !important;
+  flex: 0 0 66px !important;
+  background: var(--bg-panel);
+  border: 1px solid var(--hairline);
+  border-radius: 7px;
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-weight: 700;
+  padding: 4px 7px !important;
+  font-size: 11px !important;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  outline: none;
+}
+.mclk-in:focus { border-color: var(--signal-line); }
+
+/* HARDWARE VIEW: TOPOLOGY + VRAM PROCESS MONITOR + AUTO-SWITCH RULES */
+.hw-layout {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+}
+.hw-top-card {
+  padding: 12px 15px;
+  gap: 10px;
+  flex-shrink: 0;
+  max-height: 44%;
+  overflow-y: auto;
+}
+.hw-tools-grid {
+  display: grid;
+  grid-template-columns: 1.25fr 1fr;
+  gap: 12px;
+  flex: 1;
+  min-height: 0;
+}
+.hw-sub-card {
+  padding: 12px 15px;
+  gap: 10px;
+  min-height: 0;
+}
+.vram-bar-cell { display: flex; align-items: center; gap: 7px; }
+.vram-mini-bar {
+  width: 68px;
+  height: 6px;
+  border-radius: 99px;
+  background: var(--bg-panel);
+  overflow: hidden;
+  border: 1px solid var(--hairline);
+}
+.vram-mini-fill { height: 100%; background: linear-gradient(90deg, var(--ice), var(--signal)); }
+.as-form { display: flex; gap: 7px; align-items: center; flex-shrink: 0; }
+.as-select {
+  width: 145px;
+  flex: 0 0 145px;
+  background: var(--bg-well);
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  padding: 7px 8px;
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  outline: none;
+}
+.as-list {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.as-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--bg-well);
+  border: 1px solid var(--hairline);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+.as-row.matched { border-color: rgba(16, 185, 129, 0.55); background: rgba(16, 185, 129, 0.08); }
+.as-row-info { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.as-row-info strong { color: var(--ink); }
+.as-row-info span { color: var(--ink-3); }
+.as-row-acts { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+
 @media (max-width: 1180px) {
   html, body { overflow: auto; }
   .studio-shell { height: auto; min-height: 100vh; }
-  .cockpit-grid, .opt-grid { grid-template-columns: 1fr; }
+  .cockpit-grid, .opt-grid, .hw-tools-grid { grid-template-columns: 1fr; }
   .iso-card { min-height: 430px; }
   .horizon-card { min-height: 310px; }
 }

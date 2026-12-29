@@ -78,12 +78,24 @@ pub struct OdClkVoltageInfo {
     pub vddgfx_offset_range: bool,
     pub sclk_offset_range: bool,
     pub sclk_offset_present: bool,
+    pub mclk_range: bool,
     pub vddgfx_min_mv: Option<i64>,
     pub vddgfx_max_mv: Option<i64>,
     pub sclk_min_mhz: Option<i64>,
     pub sclk_max_mhz: Option<i64>,
+    pub mclk_min_mhz: Option<i64>,
+    pub mclk_max_mhz: Option<i64>,
     pub current_vddgfx_mv: Option<i64>,
     pub current_sclk_mhz: Option<i64>,
+    pub current_mclk_max_mhz: Option<i64>,
+}
+
+// Parsed pp_power_profile_mode entry (e.g. 0 BOOTUP_DEFAULT, 5 COMPUTE).
+@derive(std.Eq)
+pub struct PowerProfileEntry {
+    pub index: i64,
+    pub name: str,
+    pub active: bool,
 }
 
 // Parsed gpu_od/fan_ctrl/fan_curve current anchors and hardware OD_RANGE bounds.
@@ -126,17 +138,21 @@ priv fn parse_range_pair(rest: str, unit_lower: str) -> Option<(i64, i64)> {
     .None
 }
 
-// Parse full pp_od_clk_voltage text (OD_SCLK, OD_VDDGFX_OFFSET, OD_RANGE).
+// Parse full pp_od_clk_voltage text (OD_SCLK, OD_MCLK, OD_VDDGFX_OFFSET, OD_RANGE).
 pub fn parse_od_clk_voltage(content: str) -> OdClkVoltageInfo {
     let vddgfx_range = false
     let sclk_range = false
     let sclk_present = false
+    let mclk_range = false
     let vdd_min: Option<i64> = .None
     let vdd_max: Option<i64> = .None
     let sclk_min: Option<i64> = .None
     let sclk_max: Option<i64> = .None
+    let mclk_min: Option<i64> = .None
+    let mclk_max: Option<i64> = .None
     let cur_vdd: Option<i64> = .None
     let cur_sclk: Option<i64> = .None
+    let cur_mclk_max: Option<i64> = .None
     let section = ""
     let sclk_count: u64 = 0
     let first_sclk_val: Option<i64> = .None
@@ -147,6 +163,10 @@ pub fn parse_od_clk_voltage(content: str) -> OdClkVoltageInfo {
         let upper = line.upper()
         if upper == "OD_SCLK:" || upper == "OD_SCLK_OFFSET:" {
             section = "OD_SCLK"
+            continue
+        }
+        if upper == "OD_MCLK:" {
+            section = "OD_MCLK"
             continue
         }
         if upper == "OD_VDDGFX_OFFSET:" {
@@ -165,6 +185,18 @@ pub fn parse_od_clk_voltage(content: str) -> OdClkVoltageInfo {
             sclk_count += 1
             if sclk_count == 1 {
                 first_sclk_val = parse_num_with_unit(line, "mhz")
+            }
+        } else if section == "OD_MCLK" {
+            // Format: "0: 97Mhz" / "1: 1400MHz"
+            let toks = Vec.new<str>()
+            for p in line.split(" ") {
+                let t = p.trim()
+                if !t.is_empty() { toks.push(t.clone()) }
+            }
+            if toks.len() >= 2u64 && toks[0u64] == "1:" {
+                if parse_num_with_unit(toks[1u64], "mhz") is .Some(mv) {
+                    cur_mclk_max = .Some(mv)
+                }
             }
         } else if section == "OD_VDDGFX_OFFSET" {
             if parse_num_with_unit(line, "mv") is .Some(v) {
@@ -185,6 +217,13 @@ pub fn parse_od_clk_voltage(content: str) -> OdClkVoltageInfo {
                     vdd_min = .Some(a)
                     vdd_max = .Some(b)
                 }
+            } else if upper.starts_with("MCLK:") {
+                let rest = line.replace("MCLK:", "").replace("mclk:", "")
+                if parse_range_pair(rest, "mhz") is .Some((a, b)) {
+                    mclk_range = true
+                    mclk_min = .Some(a)
+                    mclk_max = .Some(b)
+                }
             }
         }
     }
@@ -198,13 +237,41 @@ pub fn parse_od_clk_voltage(content: str) -> OdClkVoltageInfo {
         vddgfx_offset_range: vddgfx_range,
         sclk_offset_range: sclk_range,
         sclk_offset_present: sclk_present,
+        mclk_range: mclk_range,
         vddgfx_min_mv: vdd_min,
         vddgfx_max_mv: vdd_max,
         sclk_min_mhz: sclk_min,
         sclk_max_mhz: sclk_max,
+        mclk_min_mhz: mclk_min,
+        mclk_max_mhz: mclk_max,
         current_vddgfx_mv: cur_vdd,
         current_sclk_mhz: cur_sclk,
+        current_mclk_max_mhz: cur_mclk_max,
     }
+}
+
+// Parse Linux amdgpu pp_power_profile_mode table into indexed profile entries.
+pub fn parse_power_profile_mode(content: str) -> Vec<PowerProfileEntry> {
+    let out = Vec.new<PowerProfileEntry>()
+    for raw in content.lines() {
+        let line = raw.trim()
+        if line.is_empty() || !line.ends_with(":") { continue }
+        let no_colon = line[0u64..line.len() - 1u64].trim()
+        let toks = Vec.new<str>()
+        for p in no_colon.split(" ") {
+            let t = p.trim()
+            if !t.is_empty() { toks.push(t.clone()) }
+        }
+        if toks.len() < 2u64 { continue }
+        let .Some(idx) = parse_i64(toks[0u64]) else { continue }
+        let raw_name = toks[1u64]
+        let is_act = raw_name.ends_with("*") || (toks.len() >= 3u64 && toks[2u64] == "*")
+        let clean = raw_name.replace("*", "").trim()
+        if !clean.is_empty() {
+            out.push(PowerProfileEntry { index: idx, name: clean, active: is_act })
+        }
+    }
+    out
 }
 
 // Parse gpu_od/fan_ctrl/fan_curve text (RDNA3/4 hardware OD fan table).

@@ -199,6 +199,9 @@ pub fn serve_socket(socket_path: str, mut ctx: DispatchContext) -> std.Result<()
     }
 
     let running = true
+    let last_wd_ns: u64 = 0u64
+    let last_as_ns: u64 = 0u64
+    reapply_boot_profiles(mut ctx)
     while running && !ctx.shutdown_requested {
         // Check for SIGTERM/SIGINT before waiting.
         let sig_pre = try { std.sys.Signals.try_recv(watcher)? } catch { std.sys.IoError { .. } => .None }
@@ -356,8 +359,16 @@ pub fn serve_socket(socket_path: str, mut ctx: DispatchContext) -> std.Result<()
             let _ = std.mem.trim_heap()
         }
 
-        // Emit due telemetry subscription notifications.
+        // Emit due telemetry subscription notifications and run 1Hz watchdog + 2s auto-switch.
         let now_ns = std.sys.Clock.now()
+        if last_wd_ns == 0u64 || (now_ns >= last_wd_ns && (now_ns - last_wd_ns) >= 1_000_000_000u64) {
+            last_wd_ns = now_ns
+            tick_thermal_watchdog(mut ctx, now_ns)
+        }
+        if last_as_ns == 0u64 || (now_ns >= last_as_ns && (now_ns - last_as_ns) >= 2_000_000_000u64) {
+            last_as_ns = now_ns
+            evaluate_auto_switch(mut ctx, "/proc")
+        }
         let updated_subs = Vec.new<Subscription>()
         for s_i in 0..subs.subs.len() {
             let sub = subs.subs[s_i]

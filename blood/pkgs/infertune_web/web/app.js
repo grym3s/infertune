@@ -70,7 +70,10 @@
     state.theme = t === "titanium" ? "titanium" : "obsidian";
     document.documentElement.dataset.theme = state.theme;
     localStorage.setItem("infertune_theme", state.theme);
-    $("#theme-label").textContent = state.theme === "titanium" ? "Titanium" : "Obsidian";
+    const I18N = window.InferTuneI18n;
+    $("#theme-label").textContent = I18N
+      ? I18N.t(state.theme === "titanium" ? "theme_titanium" : "theme_obsidian")
+      : (state.theme === "titanium" ? "Titanium" : "Obsidian");
     renderDials();
     renderFanSpline();
     drawScope();
@@ -1085,6 +1088,18 @@
     renderProfiles();
     renderDials();
     renderFanSpline();
+    // Sync AMD Power Profile pills & MCLK input from live state
+    const ppm = (s?.power_profile || "AUTO").toUpperCase();
+    $$("#ppm-pills .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.ppm === ppm));
+    const hasMclk = Boolean(lim?.mclk_max_mhz?.max);
+    const hasPpm = Array.isArray(lim?.power_profiles) ? lim.power_profiles.length > 0 : !g.is_igpu;
+    $("#ppm-mclk-strip").classList.toggle("hidden", !hasMclk && !hasPpm);
+    $("#mclk-group").classList.toggle("hidden", !hasMclk);
+    if (hasMclk && document.activeElement !== $("#mclk-input")) {
+      $("#mclk-input").min = lim.mclk_max_mhz.min ?? 97;
+      $("#mclk-input").max = lim.mclk_max_mhz.max ?? 1500;
+      if (s?.mclk_max_mhz != null) $("#mclk-input").value = Math.round(s.mclk_max_mhz);
+    }
     drawScope();
     if (state.view === "telemetry") drawFullScope();
     if (state.view === "hardware") renderHardwareMatrix();
@@ -1133,21 +1148,7 @@
       </div>`;
     }).join("");
 
-    const totVram = state.gpus.reduce((a, g) => a + (g.vram_mb || 0), 0);
-    const totW = state.gpus.reduce((a, g) => a + (state.telemetry[g.id]?.awake ? (state.telemetry[g.id]?.power_w || 0) : 0), 0);
-    const summary = `<div class="hw-card" style="grid-column: 1 / -1;">
-      <div class="hw-top">
-        <div><div class="hw-name">System Safety &amp; Runtime Guard Summary</div><div class="hw-sub">Single-binary Blood v0.0.23 telemetry engine · Zero /dev/dri opens</div></div>
-        <span class="status-pill ${state.writable ? "ok" : "ro"}">${state.writable ? "WRITABLE SANDBOX" : "READ-ONLY GUARD"}</span>
-      </div>
-      <div class="diag-kpis" style="grid-template-columns: repeat(4, 1fr);">
-        <div class="dkpi"><span>Combined VRAM</span><strong>${(totVram / 1024).toFixed(1)} GiB</strong></div>
-        <div class="dkpi"><span>Combined Live Draw</span><strong>${totW.toFixed(1)} W</strong></div>
-        <div class="dkpi"><span>lactd Sibling Guard</span><strong>${state.siblings.lactd ? "ACTIVE · PROTECTED" : "Inactive"}</strong></div>
-        <div class="dkpi"><span>Backend Mode</span><strong>${state.mode.toUpperCase()}</strong></div>
-      </div>
-    </div>`;
-    $("#hw-grid").innerHTML = cards + summary;
+    $("#hw-grid").innerHTML = cards;
   }
 
   function renderConsole() {
@@ -1180,7 +1181,11 @@
       setTimeout(drawPareto, 30);
     }
     if (v === "telemetry") setTimeout(drawFullScope, 30);
-    if (v === "hardware") renderHardwareMatrix();
+    if (v === "hardware") {
+      renderHardwareMatrix();
+      refreshVramProcesses();
+      refreshAutoSwitchRules();
+    }
     if (v === "console") renderConsole();
   }
 
@@ -1233,6 +1238,11 @@
       }});
     }
     if (state.writable) cmds.push({ label: "Toggle 85% Simulated Inference Load", hint: "L", run: () => $("#btn-sim-load").click() });
+    if (window.InferTuneI18n) {
+      for (const loc of window.InferTuneI18n.listLocales()) {
+        cmds.push({ label: `Switch Language → ${loc.label}`, hint: loc.short, run: () => setAppLanguage(loc.code) });
+      }
+    }
     cmds.push({ label: "Auto-Find & Connect Local LLM Servers", hint: "SCAN", run: () => { switchView("optimize"); state.opt.source = "openai"; state.opt.sourcePicked = true; syncOptUi(); autoDiscoverInference(false); } });
     cmds.push({ label: "Open Inference Benchmark & Optimizer", hint: "O", run: () => switchView("optimize") });
     cmds.push({ label: "Open 4-Lane Telemetry Studio", hint: "F", run: () => switchView("telemetry") });
@@ -1323,7 +1333,36 @@
     $$(".step-btn").forEach((b) => b.addEventListener("click", () => nudgeControl(b.dataset.nudge, Number(b.dataset.delta))));
     $$("#view-tabs .vtab").forEach((b) => b.addEventListener("click", () => switchView(b.dataset.view)));
     $("#btn-back-cockpit").addEventListener("click", () => switchView("cockpit"));
-    $("#btn-hw-refresh").addEventListener("click", () => refreshBootstrap(false));
+    $("#btn-hw-refresh").addEventListener("click", () => { refreshBootstrap(false); refreshVramProcesses(); refreshAutoSwitchRules(); });
+    $("#btn-vram-refresh").addEventListener("click", refreshVramProcesses);
+    $("#lang-select").addEventListener("change", (e) => setAppLanguage(e.target.value));
+    $$("#ppm-pills .seg-btn").forEach((b) => b.addEventListener("click", async () => {
+      try {
+        await rpc("set_power_profile", { gpu: state.selectedGpu, profile: b.dataset.ppm });
+        toast(`✓ Power profile: ${b.dataset.ppm}`);
+        await refreshBootstrap(false);
+      } catch (e) { toast(e.message, "err"); }
+    }));
+    $("#apply-mclk").addEventListener("click", async () => {
+      const mhz = Number($("#mclk-input").value);
+      try {
+        const r = await rpc("set_mclk_max", { gpu: state.selectedGpu, mhz });
+        toast(`✓ MCLK max: ${r.readback_mhz ?? mhz} MHz`);
+        await refreshBootstrap(false);
+      } catch (e) { toast(e.message, "err"); }
+    });
+    $("#form-as-rule").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const proc = $("#as-proc-input").value.trim();
+      const prof = $("#as-prof-select").value;
+      if (!proc || !prof) return;
+      try {
+        await rpc("set_auto_switch", { process: proc, profile: prof, enabled: true });
+        $("#as-proc-input").value = "";
+        toast(`✓ Auto-switch rule: ${proc} → ${prof}`);
+        await refreshAutoSwitchRules();
+      } catch (err) { toast(err.message, "err"); }
+    });
     $("#btn-theme").addEventListener("click", () => applyTheme(state.theme === "obsidian" ? "titanium" : "obsidian"));
 
     // Interactive hover on isometric GPU hardware zones
@@ -1559,9 +1598,10 @@
     const canSweep = state.writable && (g?.supports?.power_cap !== false);
     $("#opt-guard-note").classList.toggle("hidden", canSweep);
     if (!state.opt.running) {
+      const I18N = window.InferTuneI18n;
       $("#btn-opt-run").textContent = state.opt.mode === "quick"
-        ? "▶ Run Live Quick Bench"
-        : "▶ Run Optimization Campaign";
+        ? (I18N ? I18N.t("opt_run_quick") : "▶ Run Live Quick Bench")
+        : (I18N ? I18N.t("opt_run_campaign") : "▶ Run Optimization Campaign");
     }
 
     if (state.opt.mode === "power") {
@@ -2378,12 +2418,148 @@
     pc.addEventListener("mouseleave", () => $("#pareto-hud").classList.add("hidden"));
   }
 
+  /* =========================================================================
+     7. LIVE VRAM PROCESS MONITOR, AUTO-SWITCH RULES & MULTI-LANGUAGE PACKS
+     ========================================================================= */
+  function populateLangSelect() {
+    const sel = $("#lang-select");
+    const I18N = window.InferTuneI18n;
+    if (!sel || !I18N) return;
+    const cur = I18N.getLang();
+    sel.innerHTML = I18N.listLocales()
+      .map((l) => `<option value="${l.code}" ${l.code === cur ? "selected" : ""}>${l.short}</option>`)
+      .join("");
+  }
+
+  function setAppLanguage(code) {
+    const I18N = window.InferTuneI18n;
+    if (!I18N) return;
+    I18N.setLang(code);
+    populateLangSelect();
+    applyTheme(state.theme);
+    syncOptUi();
+    if (state.view === "hardware") { refreshVramProcesses(); refreshAutoSwitchRules(); }
+  }
+
+  async function initCommunityLocales() {
+    const I18N = window.InferTuneI18n;
+    if (!I18N) return;
+    populateLangSelect();
+    I18N.applyDom();
+    try {
+      const res = await rpc("list_locales", {});
+      const custom = Array.isArray(res?.custom) ? res.custom : [];
+      for (const c of custom) {
+        try {
+          const dict = await rpc("get_locale", { code: c.code });
+          I18N.registerPack(c.code, dict);
+        } catch (_) {}
+      }
+      if (custom.length) {
+        const saved = localStorage.getItem("infertune_lang");
+        if (saved) I18N.setLang(saved);
+        populateLangSelect();
+        pushLog("I18N", `Loaded ${custom.length} community locale pack(s) from ${res.dir}`, "ok");
+      }
+    } catch (_) {}
+  }
+
+  async function refreshVramProcesses() {
+    const tbody = $("#vram-proc-body");
+    if (!tbody) return;
+    try {
+      const rows = await rpc("list_vram_processes", {});
+      if (!Array.isArray(rows) || !rows.length) {
+        const emptyMsg = window.InferTuneI18n ? window.InferTuneI18n.t("vram_empty") : "No active AMD GPU VRAM allocations detected.";
+        tbody.innerHTML = `<tr><td colspan="6" class="opt-empty">${emptyMsg}</td></tr>`;
+        return;
+      }
+      const gpuMap = {};
+      for (const g of state.gpus) {
+        gpuMap[g.id] = {
+          short: g.name.replace(/^AMD Radeon\s*/i, "").replace(/^AI PRO\s*/i, "").replace(/\s*Graphics$/i, "").slice(0, 12),
+          vram: g.vram_mb || 32768,
+        };
+      }
+      tbody.innerHTML = rows.map((r) => {
+        const gi = gpuMap[r.bdf] || { short: r.bdf.slice(-7), vram: 32768 };
+        const pct = Math.min(100, (Number(r.vram_mb || 0) / Math.max(1, gi.vram)) * 100);
+        const vStr = r.vram_mb >= 1024 ? `${(r.vram_mb / 1024).toFixed(2)} GiB` : `${Math.round(r.vram_mb)} MiB`;
+        const gStr = r.gtt_mb >= 1024 ? `${(r.gtt_mb / 1024).toFixed(2)} GiB` : `${Math.round(r.gtt_mb)} MiB`;
+        return `<tr>
+          <td>${r.pid}</td>
+          <td><strong>${r.name}</strong></td>
+          <td>${gi.short}</td>
+          <td style="color:var(--ink);font-weight:700">${vStr}</td>
+          <td>${gStr}</td>
+          <td><div class="vram-bar-cell"><div class="vram-mini-bar"><div class="vram-mini-fill" style="width:${pct.toFixed(1)}%"></div></div><span>${pct.toFixed(0)}%</span></div></td>
+        </tr>`;
+      }).join("");
+    } catch (e) {
+      tbody.innerHTML = `<tr><td colspan="6" class="opt-empty">VRAM scan unavailable: ${e.message}</td></tr>`;
+    }
+  }
+
+  async function refreshAutoSwitchRules() {
+    const sel = $("#as-prof-select");
+    const list = $("#as-rules-list");
+    if (!sel || !list) return;
+    sel.innerHTML = (state.profiles || []).map((p) => `<option value="${p.name.replace(/"/g, "&quot;")}">${p.name}</option>`).join("");
+    try {
+      const res = await rpc("list_auto_switch", {});
+      const rules = Array.isArray(res?.rules) ? res.rules : [];
+      const activeMatch = res?.active || null;
+      const badge = $("#as-active-badge");
+      if (activeMatch) {
+        badge.textContent = `ACTIVE · ${activeMatch}`;
+        badge.classList.remove("hidden");
+      } else {
+        badge.classList.add("hidden");
+      }
+      if (!rules.length) {
+        const emptyMsg = window.InferTuneI18n ? window.InferTuneI18n.t("as_empty") : "No auto-switch rules yet.";
+        list.innerHTML = `<div class="opt-empty">${emptyMsg}</div>`;
+        return;
+      }
+      list.innerHTML = "";
+      for (const r of rules) {
+        const row = document.createElement("div");
+        const isMatch = activeMatch && activeMatch === r.process;
+        row.className = `as-row${isMatch ? " matched" : ""}`;
+        row.innerHTML = `
+          <div class="as-row-info">
+            <strong>${r.process}</strong>
+            <span>→ ${r.profile}</span>
+          </div>
+          <div class="as-row-acts">
+            <button type="button" class="mini-chip" data-toggle-as="${r.process}">${r.enabled ? "ON" : "OFF"}</button>
+            <button type="button" class="mini-chip" data-del-as="${r.process}" title="Delete rule">×</button>
+          </div>`;
+        row.querySelector("[data-toggle-as]").addEventListener("click", async () => {
+          try {
+            await rpc("set_auto_switch", { process: r.process, profile: r.profile, enabled: !r.enabled });
+            await refreshAutoSwitchRules();
+          } catch (e) { toast(e.message, "err"); }
+        });
+        row.querySelector("[data-del-as]").addEventListener("click", async () => {
+          try {
+            await rpc("delete_auto_switch", { process: r.process });
+            toast(`✓ Removed rule for ${r.process}`);
+            await refreshAutoSwitchRules();
+          } catch (e) { toast(e.message, "err"); }
+        });
+        list.appendChild(row);
+      }
+    } catch (_) {}
+  }
+
   async function boot() {
     applyTheme(state.theme);
     wire();
     requestAnimationFrame(animLoop);
     try {
       await refreshBootstrap(true);
+      await initCommunityLocales();
       pushLog("BOOT", `InferTune Studio online (${state.mode})`, "ok");
       connectSse();
       // Auto-discover & auto-connect local inference endpoints immediately in background.

@@ -1,0 +1,75 @@
+// Cross-platform drop-in community language pack loader (~/.config/infertune/locales/*.json or %APPDATA%\InferTune\locales\*.json).
+namespace infertune_web
+
+pub fn is_valid_locale_code(code: str) -> bool {
+    if code.len() < 2u64 || code.len() > 16u64 { return false }
+    for i in 0..code.len() {
+        let b = code.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) ||
+            (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn user_locales_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("INFERTUNE_LOCALES_DIR") is .Some(d) {
+        return .Some(d)
+    }
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(xdg) {
+        return .Some("${xdg}/infertune/locales")
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        return .Some("${home}/.config/infertune/locales")
+    }
+    if std.sys.Env.var_non_empty("APPDATA") is .Some(appdata) {
+        return .Some("${appdata}/InferTune/locales")
+    }
+    .None
+}
+
+// List drop-in community locale JSON packs discovered in the user's locales directory.
+pub fn list_custom_locales_json() -> str needs { std.sys.Fs, std.sys.Env } {
+    let dir_opt = user_locales_dir()
+    let dir_str = dir_opt ?? ""
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"dir\":${jstr(dir_str)},\"custom\":[")
+    let count: u64 = 0u64
+
+    if dir_opt is .Some(dir) {
+        let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+        for e in entries {
+            if e.kind != .File || !e.name.ends_with(".json") { continue }
+            let code = e.name[0u64..e.name.len() - 5u64]
+            if !is_valid_locale_code(code) { continue }
+            let txt = try { std.sys.Fs.read_text("${dir}/${e.name}")? } catch {
+                std.sys.IoError { .. } => "",
+                std.Malformed { .. } => "",
+            }
+            if txt.is_empty() || txt.len() > 131_072u64 { continue }
+            let bs = std.bytes.of_str(txt)
+            let cur = std.json.Cursor.new(bs)
+            let lbl = (try { cur.opt_str("_label")? } catch { std.json.Bad { .. } => .None }) ?? code.clone()
+            if count > 0u64 { out.push_str(",") }
+            out.push_str("{\"code\":${jstr(code)},\"label\":${jstr(lbl)}}")
+            count += 1u64
+        }
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{\"dir\":\"\",\"custom\":[]}"
+}
+
+// Read one validated drop-in locale JSON pack safely (no path traversal).
+pub fn read_custom_locale_json(code: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if !is_valid_locale_code(code) { return .None }
+    let .Some(dir) = user_locales_dir() else { return .None }
+    let txt = try { std.sys.Fs.read_text("${dir}/${code}.json")? } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let trimmed = txt.trim()
+    if trimmed.is_empty() || trimmed.len() > 131_072u64 || !trimmed.starts_with("{") {
+        return .None
+    }
+    .Some(trimmed)
+}

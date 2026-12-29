@@ -1,0 +1,152 @@
+// Active 1 Hz thermal emergency watchdog, boot profile re-apply, and 2s process auto-switch watcher.
+// Runs inside infertuned's single-threaded poll loop (zero extra threads, zero /dev/dri opens).
+namespace infertuned
+
+priv fn emergency_cool_gpu(mut ctx: DispatchContext, idx: u64) needs { std.sys.Fs } {
+    if idx >= ctx.gpus.len() { return }
+    if ctx.mock_mode {
+        if idx < ctx.mock_state.gpus.len() && !ctx.mock_state.gpus[idx].is_igpu {
+            let _ = infertune_amdgpu.reset_tuning(mut ctx.mock_state, idx)
+            let _ = infertune_amdgpu.set_fan_mode(mut ctx.mock_state, idx, "manual")
+            let _ = infertune_amdgpu.set_fan_pwm(mut ctx.mock_state, idx, 100i64)
+        }
+        return
+    }
+    if check_write_allowed(ctx) is .Err(_) { return }
+    let bdf = ctx.gpus[idx].bdf
+    let device_path = "${ctx.sysfs_root}/bus/pci/devices/${bdf}"
+    let hwmon_path = resolve_hwmon_path(device_path)
+    let writer = infertune_amdgpu.new_live_writer(ctx.sysfs_root, false, ctx.allow_live_writes)
+
+    // 1. Force firmware/max cooling immediately.
+    let fc_path = "${device_path}/gpu_od/fan_ctrl/fan_curve"
+    if exists_quiet(fc_path) {
+        let _ = infertune_amdgpu.reset_fan_curve_od(writer, fc_path)
+    }
+    let en_path = "${hwmon_path}/pwm1_enable"
+    let pwm_path = "${hwmon_path}/pwm1"
+    if exists_quiet(en_path) && exists_quiet(pwm_path) {
+        let _ = infertune_amdgpu.write_pwm_enable(writer, en_path, 1i64)
+        let _ = infertune_amdgpu.write_pwm_raw(writer, pwm_path, 255i64)
+    }
+    // 2. Drop power cap back to default (or min if default missing) to halt thermal runaway.
+    let cap_path = if exists_quiet("${hwmon_path}/power1_cap") { "${hwmon_path}/power1_cap" } else { "${device_path}/power1_cap" }
+    if exists_quiet(cap_path) {
+        let def_uw = read_hwmon_or_device(device_path, hwmon_path, "power1_cap_default").and_then({ move s => infertune_amdgpu.parse_u64(s) })
+        let min_uw = read_hwmon_or_device(device_path, hwmon_path, "power1_cap_min").and_then({ move s => infertune_amdgpu.parse_u64(s) })
+        if def_uw is .Some(dw) {
+            let _ = infertune_amdgpu.write_power_cap(writer, cap_path, dw)
+        } else if min_uw is .Some(mw) {
+            let _ = infertune_amdgpu.write_power_cap(writer, cap_path, mw)
+        }
+    }
+}
+
+// Evaluate every awake GPU against hard thermal emergency bounds (95C junction / 90C edge).
+pub fn tick_thermal_watchdog(mut ctx: DispatchContext, now_ns: u64) needs { std.sys.Fs } {
+    if !ctx.watchdog_armed { return }
+    let any_hot = false
+    let all_cool = true
+
+    for i in 0..ctx.gpus.len() {
+        if is_gpu_suspended(ctx, i) { continue }
+        let bdf = ctx.gpus[i].bdf
+        let junc_opt: Option<f64> = .None
+        let edge_opt: Option<f64> = .None
+        if ctx.mock_mode && i < ctx.mock_state.gpus.len() {
+            junc_opt = .Some(ctx.mock_state.gpus[i].junction_c)
+            edge_opt = .Some(ctx.mock_state.gpus[i].edge_c)
+        } else {
+            let device_path = "${ctx.sysfs_root}/bus/pci/devices/${bdf}"
+            let hwmon_path = resolve_hwmon_path(device_path)
+            let tel = infertune_amdgpu.read_device_telemetry(device_path, hwmon_path)
+            junc_opt = tel.junction_c
+            edge_opt = tel.edge_c
+        }
+
+        let j_over = if junc_opt is .Some(j) { j >= infertune_core.THERMAL_EMERGENCY_JUNCTION_C } else { false }
+        let e_over = if junc_opt is .None && edge_opt is .Some(e) { e >= infertune_core.THERMAL_EMERGENCY_EDGE_FALLBACK_C } else { false }
+        let cur_t = junc_opt ?? (edge_opt ?? 0.0)
+        if cur_t > infertune_core.THERMAL_CAUTION_C {
+            all_cool = false
+        }
+        if j_over || e_over {
+            any_hot = true
+            ctx.watchdog_tripped = true
+            ctx.watchdog_tripped_ns = now_ns
+            ctx.watchdog_last_event = .Some("thermal_emergency: ${bdf} reached ${std.text.show(cur_t)}C (forced max fan & safe power)")
+            emergency_cool_gpu(mut ctx, i)
+        }
+    }
+
+    if !any_hot && ctx.watchdog_tripped && all_cool {
+        let hold_ns = infertune_core.THERMAL_RECOVERY_HOLD_S * 1_000_000_000u64
+        if now_ns >= ctx.watchdog_tripped_ns && (now_ns - ctx.watchdog_tripped_ns) >= hold_ns {
+            ctx.watchdog_tripped = false
+            ctx.watchdog_last_event = .Some("recovered: all GPUs below 80C for 30s")
+        }
+    }
+}
+
+// Re-apply persisted per-GPU active profiles on daemon startup when writable.
+pub fn reapply_boot_profiles(mut ctx: DispatchContext) needs { std.sys.Fs, std.sys.Clock } {
+    if !is_daemon_writable(ctx) { return }
+    let saved = ctx.active_profiles.clone()
+    for i in 0..saved.len() {
+        let entry = saved[i]
+        if find_gpu_idx(ctx, entry.gpu) is .Some(_) {
+            let params = "{\"gpu\":${json_str(entry.gpu)},\"name\":${json_str(entry.profile)}}"
+            let _ = dispatch_mut(mut ctx, infertune_core.METHOD_APPLY_PROFILE, .Some(params), ctx.daemon_uid)
+        }
+    }
+}
+
+// Match running processes in proc_root against enabled AutoSwitchRule entries and apply profile on transition.
+pub fn evaluate_auto_switch(mut ctx: DispatchContext, proc_root: str) needs { std.sys.Fs, std.sys.Clock } {
+    if ctx.auto_switch_rules.is_empty() || !is_daemon_writable(ctx) { return }
+    let running = infertune_amdgpu.list_running_process_names(proc_root)
+
+    let matched_rule: Option<infertune_core.AutoSwitchRule> = .None
+    for ri in 0..ctx.auto_switch_rules.len() {
+        let rule = ctx.auto_switch_rules[ri]
+        if !rule.enabled || rule.process.is_empty() { continue }
+        let want = rule.process.lower()
+        let hit = for pi in 0..running.len() {
+            if running[pi].lower().contains(want) {
+                break true
+            }
+        } else {
+            false
+        }
+        if hit {
+            matched_rule = .Some(rule.clone())
+            break
+        }
+    }
+
+    match matched_rule {
+        .Some(rule) => {
+            if ctx.auto_switch_active != .Some(rule.process.clone()) {
+                // Find primary discrete GPU (first non-iGPU).
+                let target_bdf: Option<str> = .None
+                for gi in 0..ctx.gpus.len() {
+                    if !infertune_amdgpu.is_igpu_device(ctx.gpus[gi].device) {
+                        target_bdf = .Some(ctx.gpus[gi].bdf.clone())
+                        break
+                    }
+                }
+                if target_bdf is .Some(bdf) {
+                    let params = "{\"gpu\":${json_str(bdf)},\"name\":${json_str(rule.profile)}}"
+                    if dispatch_mut(mut ctx, infertune_core.METHOD_APPLY_PROFILE, .Some(params), ctx.daemon_uid) is .Ok(_) {
+                        ctx.auto_switch_active = .Some(rule.process.clone())
+                    }
+                }
+            }
+        },
+        .None => {
+            if ctx.auto_switch_active is .Some(_) {
+                ctx.auto_switch_active = .None
+            }
+        },
+    }
+}

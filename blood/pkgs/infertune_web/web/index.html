@@ -39,17 +39,19 @@
       <!-- NAVIGATION & INSTRUMENT CONTROLS -->
       <div class="top-actions">
         <nav class="view-tabs" id="view-tabs" aria-label="Workspace Views">
-          <button class="vtab active" data-view="cockpit">Cockpit</button>
-          <button class="vtab" data-view="optimize">Optimize</button>
-          <button class="vtab" data-view="telemetry">Telemetry</button>
-          <button class="vtab" data-view="hardware">Hardware</button>
-          <button class="vtab" data-view="console">Console</button>
+          <button class="vtab active" data-view="cockpit" data-i18n="nav_cockpit">Cockpit</button>
+          <button class="vtab" data-view="optimize" data-i18n="nav_optimize">Optimize</button>
+          <button class="vtab" data-view="telemetry" data-i18n="nav_telemetry">Telemetry</button>
+          <button class="vtab" data-view="hardware" data-i18n="nav_hardware">Hardware</button>
+          <button class="vtab" data-view="console" data-i18n="nav_console">Console</button>
         </nav>
 
         <button class="sim-pill hidden" id="btn-sim-load" title="Toggle 85% simulated inference workload (L)">
           <span class="sim-led"></span>
           <span id="sim-load-label">Sim 85%</span>
         </button>
+
+        <select class="lang-select" id="lang-select" aria-label="Language" title="Switch language (8 built-in + custom locales/*.json)"></select>
 
         <button class="tool-btn" id="btn-theme" title="Toggle Obsidian / Titanium Studio Theme (T)">
           <span class="theme-swatch" id="theme-swatch"></span>
@@ -86,7 +88,7 @@
                 </div>
                 <div class="headroom-wrap">
                   <div class="headroom-meta">
-                    <span>JUNCTION THERMAL</span>
+                    <span data-i18n="hero_junction">JUNCTION THERMAL</span>
                     <strong id="hero-headroom">--°C MARGIN</strong>
                   </div>
                   <div class="hair-bar"><div class="hair-fill thermal" id="hero-temp-bar"></div></div>
@@ -110,7 +112,7 @@
                 </div>
                 <div class="headroom-wrap">
                   <div class="headroom-meta">
-                    <span>PACKAGE PPT</span>
+                    <span data-i18n="hero_power">PACKAGE PPT</span>
                     <strong id="hero-cap-ref">/ -- W CAP</strong>
                   </div>
                   <div class="hair-bar"><div class="hair-fill power" id="hero-power-bar"></div></div>
@@ -127,22 +129,22 @@
               <!-- Flush Bottom Architectural Metric Rail -->
               <div class="iso-rail">
                 <div class="rail-cell">
-                  <span class="rail-k">CORE CLOCK</span>
+                  <span class="rail-k" data-i18n="rail_sclk">CORE CLOCK</span>
                   <strong class="rail-v" id="rail-sclk">-- MHz</strong>
                 </div>
                 <div class="rail-cell">
-                  <span class="rail-k">MEMORY CLOCK</span>
+                  <span class="rail-k" data-i18n="rail_mclk">MEMORY CLOCK</span>
                   <strong class="rail-v" id="rail-mclk">-- MHz</strong>
                 </div>
                 <div class="rail-cell wide">
                   <div class="rail-vram-top">
-                    <span class="rail-k">VRAM ALLOCATION</span>
+                    <span class="rail-k" data-i18n="rail_vram">VRAM ALLOCATION</span>
                     <strong class="rail-v" id="rail-vram">-- / -- GiB</strong>
                   </div>
                   <div class="hair-bar slim"><div class="hair-fill vram" id="rail-vram-bar"></div></div>
                 </div>
                 <div class="rail-cell">
-                  <span class="rail-k">COOLING</span>
+                  <span class="rail-k" data-i18n="rail_fan">COOLING</span>
                   <strong class="rail-v" id="rail-fan">-- RPM</strong>
                 </div>
               </div>
@@ -153,21 +155,21 @@
           <section class="instrument-card horizon-card">
             <div class="card-bar">
               <div class="card-title-group">
-                <span class="card-title">TELEMETRY HORIZON</span>
+                <span class="card-title" data-i18n="horizon_title">TELEMETRY HORIZON</span>
                 <span class="card-meta" id="scope-cadence">2.0 Hz · 60s</span>
               </div>
               <div class="bar-controls">
                 <div class="seg-group" id="lane-mode-segs">
-                  <button class="seg-btn active" data-lmode="ribbon">Ribbon</button>
-                  <button class="seg-btn" data-lmode="split">4-Lane</button>
+                  <button class="seg-btn active" data-lmode="ribbon" data-i18n="ribbon">Ribbon</button>
+                  <button class="seg-btn" data-lmode="split" data-i18n="split4">4-Lane</button>
                 </div>
                 <div class="seg-group" id="win-segs">
                   <button class="seg-btn" data-win="60">30s</button>
                   <button class="seg-btn active" data-win="120">60s</button>
                   <button class="seg-btn" data-win="240">120s</button>
                 </div>
-                <button class="chip-btn" id="btn-freeze" title="Freeze trace (Space)">Live</button>
-                <button class="chip-btn" id="btn-zen" title="Expand Telemetry Focus (F)">Expand</button>
+                <button class="chip-btn" id="btn-freeze" title="Freeze trace (Space)" data-i18n="live">Live</button>
+                <button class="chip-btn" id="btn-zen" title="Expand Telemetry Focus (F)" data-i18n="expand">Expand</button>
               </div>
             </div>
 
@@ -189,10 +191,10 @@
         <aside class="instrument-card console-column" id="tune-console">
           <div class="card-bar">
             <div class="card-title-group">
-              <span class="card-title">HARDWARE CONSOLE</span>
+              <span class="card-title" data-i18n="tune_title">HARDWARE CONSOLE</span>
               <span class="status-pill" id="write-mode-chip">CHECKING</span>
             </div>
-            <button class="chip-btn" id="btn-reset" title="Reset tuning to stock defaults">Stock Reset</button>
+            <button class="chip-btn" id="btn-reset" title="Reset tuning to stock defaults" data-i18n="reset_stock">Stock Reset</button>
           </div>
 
           <!-- Profile Preset Strip -->
@@ -206,7 +208,7 @@
             <!-- DIAL 1: POWER CEILING (WITH LIVE DRAW INNER SWEEP) -->
             <div class="dial-unit" data-dial="power">
               <div class="dial-label-row">
-                <span class="dial-title">POWER CEILING</span>
+                <span class="dial-title" data-i18n="dial_power">POWER CEILING</span>
                 <span class="dial-bounds" id="dial-power-bounds">210–330 W</span>
               </div>
               <div class="dial-svg-wrap" id="dial-wrap-power" tabindex="0" role="slider" aria-label="Power Cap Watts">
@@ -214,7 +216,7 @@
               </div>
               <div class="dial-actions">
                 <button class="step-btn" data-nudge="power" data-delta="-5" aria-label="Decrease power cap">−</button>
-                <button class="commit-btn" id="apply-power">Apply Cap</button>
+                <button class="commit-btn" id="apply-power" data-i18n="btn_apply_cap">Apply Cap</button>
                 <button class="step-btn" data-nudge="power" data-delta="5" aria-label="Increase power cap">+</button>
               </div>
             </div>
@@ -222,7 +224,7 @@
             <!-- DIAL 2: UNDERVOLT OFFSET -->
             <div class="dial-unit" data-dial="volt">
               <div class="dial-label-row">
-                <span class="dial-title">UNDERVOLT</span>
+                <span class="dial-title" data-i18n="dial_volt">UNDERVOLT</span>
                 <span class="dial-bounds" id="dial-volt-bounds">-200..0 mV</span>
               </div>
               <div class="dial-svg-wrap" id="dial-wrap-volt" tabindex="0" role="slider" aria-label="Voltage Offset mV">
@@ -230,7 +232,7 @@
               </div>
               <div class="dial-actions">
                 <button class="step-btn" data-nudge="volt" data-delta="-5" aria-label="Decrease voltage offset">−</button>
-                <button class="commit-btn ice" id="apply-volt">Apply mV</button>
+                <button class="commit-btn ice" id="apply-volt" data-i18n="btn_apply_uv">Apply mV</button>
                 <button class="step-btn" data-nudge="volt" data-delta="5" aria-label="Increase voltage offset">+</button>
               </div>
             </div>
@@ -240,14 +242,14 @@
           <div class="ruler-unit">
             <div class="ruler-head">
               <div>
-                <span class="dial-title">CORE CLOCK OFFSET</span>
+                <span class="dial-title" data-i18n="ruler_sclk">CORE CLOCK OFFSET</span>
                 <span class="ruler-sub" id="fader-clock-bounds">-500 .. +1000 MHz</span>
               </div>
               <div class="ruler-ctrls">
                 <button class="step-btn" data-nudge="clock" data-delta="-25">−</button>
                 <span class="ruler-val" id="val-fader-clock">+0 MHz</span>
                 <button class="step-btn" data-nudge="clock" data-delta="25">+</button>
-                <button class="commit-btn compact" id="apply-clock">Apply</button>
+                <button class="commit-btn compact" id="apply-clock" data-i18n="btn_apply">Apply</button>
               </div>
             </div>
             <div class="ruler-track" id="track-clock" tabindex="0" role="slider" aria-label="Core Clock Offset MHz">
@@ -258,20 +260,38 @@
             </div>
           </div>
 
+          <!-- AMD POWER PROFILE (COMPUTE / 3D / SAVING) + MCLK MAX STRIP -->
+          <div class="ppm-mclk-strip" id="ppm-mclk-strip">
+            <div class="ppm-group">
+              <span class="ppm-lbl" data-i18n="ppm_title">PROFILE</span>
+              <div class="seg-group compact" id="ppm-pills">
+                <button class="seg-btn active" data-ppm="AUTO">Auto</button>
+                <button class="seg-btn" data-ppm="COMPUTE">Compute</button>
+                <button class="seg-btn" data-ppm="3D_FULL_SCREEN">3D</button>
+                <button class="seg-btn" data-ppm="POWER_SAVING">Eco</button>
+              </div>
+            </div>
+            <div class="mclk-group" id="mclk-group">
+              <span class="ppm-lbl">MCLK</span>
+              <input type="number" id="mclk-input" value="1400" min="97" max="1500" step="10" class="mclk-in" title="Max memory clock (MHz)" />
+              <button class="commit-btn compact" id="apply-mclk" data-i18n="btn_apply">Apply</button>
+            </div>
+          </div>
+
           <!-- SMOOTH CUBIC-BEZIER INTERACTIVE FAN SPLINE -->
           <div class="fan-unit">
             <div class="fan-head">
               <div class="card-title-group">
-                <span class="dial-title">THERMAL FAN SPLINE</span>
+                <span class="dial-title" data-i18n="fan_title">THERMAL FAN SPLINE</span>
                 <span class="fan-mode-tag" id="fan-mode-lbl">AUTO</span>
               </div>
               <div class="bar-controls">
                 <div class="seg-group compact" id="fan-mode-pills">
-                  <button class="seg-btn active" data-fm="auto">Auto</button>
-                  <button class="seg-btn" data-fm="manual">PWM</button>
-                  <button class="seg-btn" data-fm="curve">Curve</button>
+                  <button class="seg-btn active" data-fm="auto" data-i18n="fan_auto">Auto</button>
+                  <button class="seg-btn" data-fm="manual" data-i18n="fan_pwm">PWM</button>
+                  <button class="seg-btn" data-fm="curve" data-i18n="fan_curve">Curve</button>
                 </div>
-                <button class="commit-btn compact" id="btn-commit-fan">Commit</button>
+                <button class="commit-btn compact" id="btn-commit-fan" data-i18n="btn_commit">Commit</button>
               </div>
             </div>
             <div class="fan-svg-stage">
@@ -298,27 +318,27 @@
         <aside class="instrument-card opt-config-col">
           <div class="card-bar">
             <div class="card-title-group">
-              <span class="card-title">INFERENCE OPTIMIZER</span>
+              <span class="card-title" data-i18n="opt_title">INFERENCE OPTIMIZER</span>
               <span class="status-pill" id="opt-status-pill">READY</span>
             </div>
             <span class="card-meta" id="opt-gpu-tag">--</span>
           </div>
 
           <div class="opt-section">
-            <label class="opt-label">CAMPAIGN MODE</label>
+            <label class="opt-label" data-i18n="opt_mode">CAMPAIGN MODE</label>
             <div class="seg-group opt-seg-full" id="opt-mode-segs">
-              <button class="seg-btn active" data-omode="power">Power Sweep</button>
-              <button class="seg-btn" data-omode="voltage">Undervolt Bin</button>
-              <button class="seg-btn" data-omode="quick">Quick Bench</button>
+              <button class="seg-btn active" data-omode="power" data-i18n="opt_power_sweep">Power Sweep</button>
+              <button class="seg-btn" data-omode="voltage" data-i18n="opt_uv_bin">Undervolt Bin</button>
+              <button class="seg-btn" data-omode="quick" data-i18n="opt_quick_bench">Quick Bench</button>
             </div>
           </div>
 
           <div class="opt-section">
-            <label class="opt-label">INFERENCE WORKLOAD SOURCE</label>
+            <label class="opt-label" data-i18n="opt_src">INFERENCE WORKLOAD SOURCE</label>
             <div class="seg-group opt-seg-full" id="opt-src-segs">
-              <button class="seg-btn active" data-osrc="openai">OpenAI / llama.cpp</button>
-              <button class="seg-btn" data-osrc="shader">GPU Shader</button>
-              <button class="seg-btn" data-osrc="sim">Physics Sim</button>
+              <button class="seg-btn active" data-osrc="openai" data-i18n="opt_src_openai">OpenAI / llama.cpp</button>
+              <button class="seg-btn" data-osrc="shader" data-i18n="opt_src_shader">GPU Shader</button>
+              <button class="seg-btn" data-osrc="sim" data-i18n="opt_src_sim">Physics Sim</button>
             </div>
           </div>
 
@@ -326,12 +346,12 @@
           <div class="opt-well" id="opt-openai-box">
             <div class="opt-disc-head">
               <span class="opt-disc-badge" id="opt-conn-badge"><i class="disc-dot"></i><em id="opt-conn-text">Scanning local servers…</em></span>
-              <button type="button" class="mini-chip" id="btn-opt-scan" title="Auto-discover local llama.cpp, Ollama, vLLM, LM Studio, Ferrite servers">↻ Auto-Find</button>
+              <button type="button" class="mini-chip" id="btn-opt-scan" data-i18n="opt_autofind" title="Auto-discover local llama.cpp, Ollama, vLLM, LM Studio, Ferrite servers">↻ Auto-Find</button>
             </div>
             <div class="opt-disc-list hidden" id="opt-disc-list"></div>
             <div class="opt-row">
               <input type="text" id="opt-api-url" value="" placeholder="Auto-detected or http://127.0.0.1:8080/v1" />
-              <button type="button" class="chip-btn" id="btn-opt-probe">Probe</button>
+              <button type="button" class="chip-btn" id="btn-opt-probe" data-i18n="opt_probe">Probe</button>
             </div>
             <div class="opt-row">
               <input type="text" id="opt-model" list="opt-models-list" value="" placeholder="Model ID (auto-selected)" />
@@ -342,14 +362,14 @@
           </div>
 
           <div class="opt-section">
-            <label class="opt-label">OBJECTIVE &amp; PERFORMANCE FLOOR</label>
+            <label class="opt-label" data-i18n="opt_obj">OBJECTIVE &amp; PERFORMANCE FLOOR</label>
             <div class="seg-group opt-seg-full" id="opt-obj-segs">
-              <button class="seg-btn active" data-oobj="efficiency">Max tok/s/W</button>
-              <button class="seg-btn" data-oobj="throughput">Max tok/s</button>
-              <button class="seg-btn" data-oobj="cool">Cool ≤75°C</button>
+              <button class="seg-btn active" data-oobj="efficiency" data-i18n="opt_obj_eff">Max tok/s/W</button>
+              <button class="seg-btn" data-oobj="throughput" data-i18n="opt_obj_tput">Max tok/s</button>
+              <button class="seg-btn" data-oobj="cool" data-i18n="opt_obj_cool">Cool ≤75°C</button>
             </div>
             <div class="opt-floor-row">
-              <span class="opt-mini-lbl">Min Speed Retained</span>
+              <span class="opt-mini-lbl" data-i18n="opt_floor">Min Speed Retained</span>
               <input type="range" id="opt-floor" min="80" max="99" value="95" />
               <strong id="opt-floor-val">95%</strong>
             </div>
@@ -381,10 +401,10 @@
 
           <!-- Live Campaign KPI Summary -->
           <div class="opt-kpi-grid" id="opt-kpi-grid">
-            <div class="opt-kpi"><span>PEAK DECODE</span><strong id="okpi-peak">--</strong></div>
-            <div class="opt-kpi"><span>BEST EFFICIENCY</span><strong id="okpi-eff">--</strong></div>
-            <div class="opt-kpi"><span>POWER SAVED</span><strong id="okpi-save">--</strong></div>
-            <div class="opt-kpi"><span>ENERGY / 1M TOK</span><strong id="okpi-wh">--</strong></div>
+            <div class="opt-kpi"><span data-i18n="opt_kpi_peak">PEAK DECODE</span><strong id="okpi-peak">--</strong></div>
+            <div class="opt-kpi"><span data-i18n="opt_kpi_eff">BEST EFFICIENCY</span><strong id="okpi-eff">--</strong></div>
+            <div class="opt-kpi"><span data-i18n="opt_kpi_save">POWER SAVED</span><strong id="okpi-save">--</strong></div>
+            <div class="opt-kpi"><span data-i18n="opt_kpi_wh">ENERGY / 1M TOK</span><strong id="okpi-wh">--</strong></div>
           </div>
 
           <!-- Progress & Action Controls -->
@@ -407,12 +427,12 @@
           <section class="instrument-card pareto-card">
             <div class="card-bar">
               <div class="card-title-group">
-                <span class="card-title">PARETO EFFICIENCY FRONTIER</span>
+                <span class="card-title" data-i18n="opt_pareto_title">PARETO EFFICIENCY FRONTIER</span>
                 <span class="card-meta" id="pareto-meta">Throughput (tok/s) vs Package Power (W)</span>
               </div>
               <div class="bar-controls">
                 <span class="eff-badge" id="pareto-best-chip">NO RUN YET</span>
-                <button type="button" class="chip-btn" id="btn-opt-export">Export JSON</button>
+                <button type="button" class="chip-btn" id="btn-opt-export" data-i18n="opt_export">Export JSON</button>
               </div>
             </div>
             <div class="pareto-wrap" id="pareto-wrap">
@@ -424,7 +444,7 @@
           <!-- MIDDLE: MEASURED STEP LEDGER -->
           <section class="instrument-card ledger-card">
             <div class="card-bar">
-              <span class="card-title">MEASURED STEP LEDGER</span>
+              <span class="card-title" data-i18n="opt_ledger_title">MEASURED STEP LEDGER</span>
               <span class="card-meta" id="opt-ledger-meta">Transactional readback &amp; efficiency telemetry</span>
             </div>
             <div class="opt-table-wrap">
@@ -452,13 +472,13 @@
           <!-- BOTTOM: REVIEW-FIRST PROFILE ADOPTION STRIP -->
           <section class="instrument-card adopt-card" id="adopt-card">
             <div class="adopt-summary">
-              <div class="adopt-eyebrow">REVIEW-FIRST OPTIMAL PROPOSAL</div>
+              <div class="adopt-eyebrow" data-i18n="opt_adopt_eyebrow">REVIEW-FIRST OPTIMAL PROPOSAL</div>
               <div class="adopt-headline" id="adopt-headline">Complete a campaign to generate a readback-verified optimal profile.</div>
             </div>
             <div class="adopt-controls">
               <input type="text" id="adopt-name" value="Opt-R9700-Eff" maxlength="44" placeholder="Profile name" />
-              <button type="button" class="chip-btn" id="btn-adopt-save" disabled>Save Profile</button>
-              <button type="button" class="commit-btn compact" id="btn-adopt-apply" disabled>Save &amp; Apply</button>
+              <button type="button" class="chip-btn" id="btn-adopt-save" data-i18n="opt_save_prof" disabled>Save Profile</button>
+              <button type="button" class="commit-btn compact" id="btn-adopt-apply" data-i18n="opt_save_apply" disabled>Save &amp; Apply</button>
             </div>
           </section>
         </div>
@@ -491,18 +511,67 @@
       </section>
     </main>
 
-    <!-- VIEW 3: HARDWARE ARCHITECTURE MATRIX -->
+    <!-- VIEW 3: HARDWARE ARCHITECTURE MATRIX + LIVE VRAM PROCESS MONITOR + AUTO-SWITCH RULES -->
     <main class="view-stage" id="view-hardware">
-      <section class="instrument-card full-card scroll-body">
-        <div class="card-bar">
-          <div class="card-title-group">
-            <span class="card-title">DETECTED SILICON &amp; SAFETY TOPOLOGY</span>
-            <span class="card-meta">Sysfs direct inspection · Zero /dev/dri access</span>
+      <div class="hw-layout">
+        <section class="instrument-card hw-top-card">
+          <div class="card-bar">
+            <div class="card-title-group">
+              <span class="card-title" data-i18n="hw_title">DETECTED SILICON &amp; SAFETY TOPOLOGY</span>
+              <span class="card-meta">Sysfs direct inspection · Zero /dev/dri access</span>
+            </div>
+            <button class="chip-btn" id="btn-hw-refresh" data-i18n="hw_refresh">Refresh</button>
           </div>
-          <button class="chip-btn" id="btn-hw-refresh">Refresh</button>
+          <div class="hw-grid" id="hw-grid"></div>
+        </section>
+
+        <div class="hw-tools-grid">
+          <!-- LIVE PER-PROCESS VRAM BREAKDOWN -->
+          <section class="instrument-card hw-sub-card">
+            <div class="card-bar">
+              <div class="card-title-group">
+                <span class="card-title" data-i18n="vram_title">LIVE VRAM PROCESS MONITOR</span>
+                <span class="card-meta" data-i18n="vram_meta">Zero /dev/dri opens · /proc fdinfo live breakdown</span>
+              </div>
+              <button class="chip-btn" id="btn-vram-refresh" data-i18n="hw_refresh">Refresh</button>
+            </div>
+            <div class="opt-table-wrap">
+              <table class="opt-table">
+                <thead>
+                  <tr>
+                    <th>PID</th>
+                    <th>PROCESS</th>
+                    <th>GPU</th>
+                    <th>VRAM</th>
+                    <th>GTT</th>
+                    <th>SHARE</th>
+                  </tr>
+                </thead>
+                <tbody id="vram-proc-body">
+                  <tr><td colspan="6" class="opt-empty" data-i18n="vram_empty">No active AMD GPU VRAM allocations detected.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <!-- PROCESS AUTO-SWITCH PROFILE RULES -->
+          <section class="instrument-card hw-sub-card">
+            <div class="card-bar">
+              <div class="card-title-group">
+                <span class="card-title" data-i18n="as_title">AUTO-SWITCH PROCESS RULES</span>
+                <span class="card-meta" data-i18n="as_meta">Auto-apply tuning profiles when LLM servers or apps start</span>
+              </div>
+              <span class="status-pill ok hidden" id="as-active-badge">MATCHED</span>
+            </div>
+            <form class="as-form" id="form-as-rule">
+              <input type="text" id="as-proc-input" data-i18n-ph="as_proc_ph" placeholder="Process (e.g. ferrite-http, llama-server, ollama)" required maxlength="48" />
+              <select id="as-prof-select" class="as-select"></select>
+              <button type="submit" class="commit-btn compact" data-i18n="as_add">Add Rule</button>
+            </form>
+            <div class="as-list" id="as-rules-list"></div>
+          </section>
         </div>
-        <div class="hw-grid" id="hw-grid"></div>
-      </section>
+      </div>
     </main>
 
     <!-- VIEW 4: DAEMON & JSON-RPC STUDIO CONSOLE -->
@@ -571,6 +640,7 @@
   </div>
 
   <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
+  <script src="/i18n.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

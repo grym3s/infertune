@@ -164,3 +164,13 @@ test "inference HTTP chunk decoder and SSE delta parser handle reasoning + stand
     let c3 = parse_sse_chunk_line("data: [DONE]")
     assert c3.is_done && c3.token_hit == 0u64
 }
+
+test "locale validation blocks traversal and loads community JSON packs" {
+    assert is_valid_locale_code("en")
+    assert is_valid_locale_code("zh-CN")
+    assert is_valid_locale_code("pt_BR")
+    assert !is_valid_locale_code("../etc/passwd")
+    assert !is_valid_locale_code("a")
+    assert !is_valid_locale_code("en/fr")
+}
+

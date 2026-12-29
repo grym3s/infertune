@@ -1,7 +1,7 @@
 namespace infertune_amdgpu
 
-// PM-safe /proc/<pid>/fdinfo/* reader summing drm-memory-vram per PCI BDF.
-// Port of daemon/drivers/procfs_vram.py (never opens /dev/dri).
+// PM-safe /proc/<pid>/fdinfo/* reader summing drm-memory-vram and drm-memory-gtt per PCI BDF.
+// Zero /dev/dri opens; deduplicates shared DRM clients by drm-client-id.
 
 @derive(std.Eq)
 pub struct VramUsage {
@@ -9,27 +9,94 @@ pub struct VramUsage {
     pub process_count: u64,
 }
 
-// Sum drm-memory-vram bytes for a specific PCI BDF across all fdinfo files.
+@derive(std.Eq)
+pub struct VramProcess {
+    pub pid: u64,
+    pub name: str,
+    pub bdf: str,
+    pub vram_mb: f64,
+    pub gtt_mb: f64,
+}
+
+priv fn parse_mem_kib_to_bytes(val_str: str) -> Option<u64> {
+    let toks = Vec.new<str>()
+    for p in val_str.trim().split(" ") {
+        let t = p.trim()
+        if !t.is_empty() { toks.push(t.clone()) }
+    }
+    if toks.is_empty() { return .None }
+    let .Some(num) = parse_u64(toks[0u64]) else { return .None }
+    if toks.len() >= 2u64 {
+        let unit = toks[1u64].lower()
+        if unit == "kib" || unit == "kb" { return .Some(num * 1024u64) }
+        if unit == "mib" || unit == "mb" { return .Some(num * 1_048_576u64) }
+        if unit == "gib" || unit == "gb" { return .Some(num * 1_073_741_824u64) }
+    }
+    .Some(num)
+}
+
+// Parse one Linux /proc/<pid>/fdinfo/<fd> file for amdgpu VRAM & GTT usage.
+// Returns (bdf, client_id, vram_bytes, gtt_bytes) if this fd is an amdgpu DRM client.
+pub fn parse_fdinfo_drm(text: str) -> Option<(str, str, u64, u64)> {
+    let is_amd = false
+    let bdf = ""
+    let cid = ""
+    let vram: u64 = 0u64
+    let gtt: u64 = 0u64
+
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        let colon = try { line.find(":")? } catch { std.NotFound { .. } => continue }
+        let key = line[0u64..colon].trim().lower()
+        let val = line[colon + 1u64..line.len()].trim()
+        if key == "drm-driver" && val.lower() == "amdgpu" {
+            is_amd = true
+        } else if key == "drm-pdev" {
+            bdf = val.clone()
+        } else if key == "drm-client-id" {
+            cid = val.clone()
+        } else if key == "drm-memory-vram" || key == "drm-resident-vram" {
+            if vram == 0u64 {
+                if parse_mem_kib_to_bytes(val) is .Some(b) { vram = b }
+            }
+        } else if key == "drm-memory-gtt" || key == "drm-resident-gtt" {
+            if gtt == 0u64 {
+                if parse_mem_kib_to_bytes(val) is .Some(b) { gtt = b }
+            }
+        }
+    }
+    if !is_amd || bdf.is_empty() { return .None }
+    .Some((bdf, cid, vram, gtt))
+}
+
+// Sum drm-memory-vram bytes for a specific PCI BDF across fdinfo files in one directory.
 pub fn sum_vram_for_bdf(proc_root: str, bdf: str) -> VramUsage needs { std.sys.Fs } {
     let fdinfo_dir = "${proc_root}/fdinfo"
     let entries = std.sys.Fs.list(fdinfo_dir) ?? Vec.new<std.sys.DirEntry>()
     let total: u64 = 0
     let count: u64 = 0
-    
+
     for entry in entries {
         if entry.kind == .File {
             let fdinfo_path = "${fdinfo_dir}/${entry.name}"
             let content = read_trimmed(fdinfo_path)
             if content is .Some(text) {
-                for line in text.lines() {
-                    let t = line.trim()
-                    if t.starts_with("drm-memory-vram:") {
-                        // Format: drm-memory-vram: <bdf> <bytes>
-                        let parts = t.split(" ")
-                        if parts.len() >= 3 && parts[1] == bdf {
-                            if parse_u64(parts[2]) is .Some(bytes) {
-                                total += bytes
-                                count += 1
+                if parse_fdinfo_drm(text) is .Some((pbdf, _, vram, _)) {
+                    if pbdf == bdf && vram > 0u64 {
+                        total += vram
+                        count += 1
+                    }
+                } else {
+                    for line in text.lines() {
+                        let t = line.trim()
+                        if t.starts_with("drm-memory-vram:") {
+                            let parts = t.split(" ")
+                            if parts.len() >= 3 && parts[1] == bdf {
+                                if parse_u64(parts[2]) is .Some(bytes) {
+                                    total += bytes
+                                    count += 1
+                                }
                             }
                         }
                     }
@@ -37,6 +104,125 @@ pub fn sum_vram_for_bdf(proc_root: str, bdf: str) -> VramUsage needs { std.sys.F
             }
         }
     }
-    
+
     VramUsage { total_bytes: total, process_count: count }
+}
+
+priv fn contains_str(xs: Vec<str>, needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+// Scan /proc/<pid>/fdinfo/* across all readable processes and return top VRAM consumers sorted descending.
+pub fn scan_vram_processes(proc_root: str, filter_bdf: Option<str>) -> Vec<VramProcess> needs { std.sys.Fs } {
+    let pid_entries = std.sys.Fs.list(proc_root) catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+    let out = Vec.new<VramProcess>()
+
+    for pe in pid_entries {
+        if pe.kind != .Dir { continue }
+        let .Some(pid) = parse_u64(pe.name) else { continue }
+        let fd_dir = "${proc_root}/${pe.name}/fdinfo"
+        let fds = std.sys.Fs.list(fd_dir) catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+        if fds.is_empty() { continue }
+
+        let seen_clients = Vec.new<str>()
+        let bdf_list = Vec.new<str>()
+        let vram_list = Vec.new<u64>()
+        let gtt_list = Vec.new<u64>()
+
+        for fe in fds {
+            if fe.kind != .File { continue }
+            let txt = read_trimmed("${fd_dir}/${fe.name}")
+            if txt is .Some(content) {
+                if !content.contains("amdgpu") { continue }
+                if parse_fdinfo_drm(content) is .Some((pbdf, cid, vbytes, gbytes)) {
+                    if filter_bdf is .Some(want) && pbdf != want { continue }
+                    let dedup_key = if !cid.is_empty() { "${pbdf}:${cid}" } else { "${pbdf}:fd:${fe.name}" }
+                    if contains_str(seen_clients, dedup_key) { continue }
+                    seen_clients.push(dedup_key)
+
+                    let existing_idx: Option<u64> = .None
+                    for bi in 0..bdf_list.len() {
+                        if bdf_list[bi] == pbdf {
+                            existing_idx = .Some(bi)
+                            break
+                        }
+                    }
+                    if existing_idx is .Some(idx) {
+                        vram_list[idx] = vram_list[idx] + vbytes
+                        gtt_list[idx] = gtt_list[idx] + gbytes
+                    } else {
+                        bdf_list.push(pbdf)
+                        vram_list.push(vbytes)
+                        gtt_list.push(gbytes)
+                    }
+                }
+            }
+        }
+
+        if !bdf_list.is_empty() {
+            let comm = read_trimmed("${proc_root}/${pe.name}/comm") ?? "pid-${pe.name}"
+            for bi in 0..bdf_list.len() {
+                let vmb = vram_list[bi].to_f64() / 1_048_576.0
+                let gmb = gtt_list[bi].to_f64() / 1_048_576.0
+                if vmb >= 1.0 || gmb >= 4.0 {
+                    out.push(VramProcess {
+                        pid: pid,
+                        name: comm.clone(),
+                        bdf: bdf_list[bi].clone(),
+                        vram_mb: vmb,
+                        gtt_mb: gmb,
+                    })
+                }
+            }
+        }
+    }
+
+    // Selection-sort descending by vram_mb (tie-break by gtt_mb).
+    let n = out.len()
+    let a: u64 = 0u64
+    while a < n {
+        let best = a
+        let b = a + 1u64
+        while b < n {
+            if out[b].vram_mb > out[best].vram_mb || (out[b].vram_mb == out[best].vram_mb && out[b].gtt_mb > out[best].gtt_mb) {
+                best = b
+            }
+            b += 1u64
+        }
+        if best != a {
+            let tmp = out[a].clone()
+            out[a] = out[best].clone()
+            out[best] = tmp
+        }
+        a += 1u64
+    }
+
+    // Cap to top 16 VRAM consumers.
+    if out.len() > 16u64 {
+        let top = Vec.new<VramProcess>()
+        for i in 0u64..16u64 {
+            top.push(out[i].clone())
+        }
+        return top
+    }
+    out
+}
+
+// List running process comm names from /proc/<pid>/comm (read-only; empty on non-Linux).
+pub fn list_running_process_names(proc_root: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(proc_root) catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+    let out = Vec.new<str>()
+    for e in entries {
+        if e.kind != .Dir { continue }
+        if parse_u64(e.name) is .None { continue }
+        if read_trimmed("${proc_root}/${e.name}/comm") is .Some(comm) {
+            if !comm.is_empty() && !contains_str(out, comm) {
+                out.push(comm)
+            }
+        }
+    }
+    out
 }
