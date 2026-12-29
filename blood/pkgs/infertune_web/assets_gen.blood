@@ -359,7 +359,7 @@ pub const ASSET_HTML: str = r##"<!DOCTYPE html>
             <div class="opt-row">
               <input type="text" id="opt-model" list="opt-models-list" value="" placeholder="Model ID (auto-selected)" />
               <datalist id="opt-models-list"></datalist>
-              <input type="number" id="opt-max-tokens" value="128" min="16" max="512" title="Output tokens per step" class="opt-num" />
+              <input type="number" id="opt-max-tokens" value="256" min="16" max="1024" title="Output tokens per step" class="opt-num" />
             </div>
             <div class="opt-hint" id="opt-probe-hint">Auto-detects llama-server, Ferrite, Ollama, vLLM &amp; LM Studio (zero-CORS loopback bridge)</div>
           </div>
@@ -4206,7 +4206,7 @@ pub const ASSET_JS: str = r##"/* InferTune Studio — 2.5D Isometric GPU Silicon
     }
     if (!base) throw new Error("No inference server connected — click Auto-Find or switch to GPU Shader");
     const model = $("#opt-model").value.trim() || "default";
-    const maxTokens = Math.max(16, Math.min(512, Number($("#opt-max-tokens").value) || 64));
+    const maxTokens = Math.max(16, Math.min(1024, Number($("#opt-max-tokens").value) || 256));
 
     if (isLoopbackUrl(base)) {
       const r = await rpc("inference_bench", { url: base, model, max_tokens: maxTokens, gpu: gid });
@@ -4422,10 +4422,11 @@ pub const ASSET_JS: str = r##"/* InferTune Studio — 2.5D Isometric GPU Silicon
     const effGain = base.eff > 0 ? ((w.eff - base.eff) / base.eff) * 100 : 0;
     const speedPct = maxScore > 0 ? (w.score / maxScore) * 100 : 100;
 
+    const savedW = base.avgW - w.avgW;
     $("#pareto-best-chip").textContent = `OPTIMAL · ${w.label} · ${w.eff.toFixed(3)} ${w.unit}/W`;
     $("#okpi-peak").textContent = `${maxScore.toFixed(1)} ${w.unit}`;
     $("#okpi-eff").textContent = `${w.eff.toFixed(3)} /W`;
-    $("#okpi-save").textContent = `${wDiff <= 0 ? "" : "+"}${wDiff.toFixed(0)} W`;
+    $("#okpi-save").textContent = savedW > 0.5 ? `-${savedW.toFixed(0)} W` : (savedW < -0.5 ? `+${Math.abs(savedW).toFixed(0)} W` : "0 W");
     $("#okpi-wh").textContent = `${w.whPer1M.toFixed(0)} Wh`;
     const g = state.gpus.find((x) => x.id === state.selectedGpu);
     const shortG = (g?.name || "GPU").replace(/^AMD Radeon\s*/i, "").replace(/\s+/g, "").slice(0, 10);
@@ -4558,26 +4559,35 @@ pub const ASSET_JS: str = r##"/* InferTune Studio — 2.5D Isometric GPU Silicon
     ctx.textAlign = "left";
     ctx.fillText(`${state.opt.floorPct}% FLOOR (${floorVal.toFixed(1)} ${state.opt.unitLabel})`, padL + 8, floorY - 5);
 
-    // Connect points sorted by Watts to reveal the knee curve
-    const sorted = [...valid].sort((a, b) => a.avgW - b.avgW);
+    // Plot upper non-dominated Pareto frontier (monotonically increasing score vs Watts)
+    const sorted = [...valid].sort((a, b) => a.avgW - b.avgW || b.score - a.score);
     const pts = sorted.map((p) => ({ ...p, sx: pxOf(p.avgW), sy: pyOf(p.score) }));
     state.opt.plotPts = pts;
 
-    if (pts.length >= 2) {
+    const frontier = [];
+    let bestSoFar = -Infinity;
+    for (const p of pts) {
+      if (p.score >= bestSoFar - 1e-6) {
+        frontier.push(p);
+        bestSoFar = p.score;
+      }
+    }
+
+    if (frontier.length >= 2) {
       ctx.beginPath();
-      ctx.moveTo(pts[0].sx, pts[0].sy);
-      for (let i = 1; i < pts.length; i++) {
-        const prev = pts[i - 1], cur = pts[i];
+      ctx.moveTo(frontier[0].sx, frontier[0].sy);
+      for (let i = 1; i < frontier.length; i++) {
+        const prev = frontier[i - 1], cur = frontier[i];
         const mx = (prev.sx + cur.sx) * 0.5;
         ctx.quadraticCurveTo(prev.sx, prev.sy, mx, (prev.sy + cur.sy) * 0.5);
       }
-      ctx.lineTo(pts[pts.length - 1].sx, pts[pts.length - 1].sy);
+      ctx.lineTo(frontier[frontier.length - 1].sx, frontier[frontier.length - 1].sy);
       ctx.strokeStyle = ice;
       ctx.lineWidth = 2.4;
       ctx.stroke();
 
-      ctx.lineTo(pts[pts.length - 1].sx, padT + ph);
-      ctx.lineTo(pts[0].sx, padT + ph);
+      ctx.lineTo(frontier[frontier.length - 1].sx, padT + ph);
+      ctx.lineTo(frontier[0].sx, padT + ph);
       ctx.closePath();
       const grad = ctx.createLinearGradient(0, padT, 0, padT + ph);
       grad.addColorStop(0, ice + "2c");
@@ -4680,6 +4690,17 @@ pub const ASSET_JS: str = r##"/* InferTune Studio — 2.5D Isometric GPU Silicon
       if (src === "sim" && state.writable) {
         await rpc("mock_load", { gpu: gid, pinned: true });
       }
+      // Warmup pass before multi-step OpenAI sweeps so GPU clocks & SMU power averaging start hot
+      if (src === "openai" && candidates.length > 1) {
+        $("#opt-prog-text").textContent = "Warming up GPU & inference engine before sweep…";
+        try {
+          const base = $("#opt-api-url").value.trim().replace(/\/+$/, "");
+          const model = $("#opt-model").value.trim() || "default";
+          if (base && isLoopbackUrl(base)) {
+            await rpc("inference_bench", { url: base, model, max_tokens: 48, gpu: gid });
+          }
+        } catch (_) {}
+      }
       for (let i = 0; i < candidates.length; i++) {
         if (state.opt.aborted) break;
         const cand = candidates[i];
@@ -4695,6 +4716,9 @@ pub const ASSET_JS: str = r##"/* InferTune Studio — 2.5D Isometric GPU Silicon
         } else if (cand.kind === "voltage") {
           try { await rpc("set_voltage_offset", { gpu: gid, mv: cand.val }); }
           catch (e) { errMsg = e.message; }
+        }
+        if (!errMsg && src === "openai" && cand.kind !== "quick") {
+          await new Promise((r) => setTimeout(r, Math.min(2000, settleMs)));
         }
         await refreshBootstrap(false);
 
