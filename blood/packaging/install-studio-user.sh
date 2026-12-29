@@ -26,7 +26,7 @@ for sz in 48 64 128 256 512; do
   install -m 0644 "${ICON_DIR}/infertune-studio-${sz}.png" "${HICOLOR}/${sz}x${sz}/apps/infertune-studio.png"
 done
 
-sed "s|/home/brian|${HOME}|g" "${SCRIPT_DIR}/infertune-studio.desktop" > "${APP_DIR}/infertune-studio.desktop"
+sed "s|@HOME@|${HOME}|g" "${SCRIPT_DIR}/infertune-studio.desktop" > "${APP_DIR}/infertune-studio.desktop"
 chmod 0644 "${APP_DIR}/infertune-studio.desktop"
 
 if command -v desktop-file-validate >/dev/null 2>&1; then

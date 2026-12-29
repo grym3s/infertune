@@ -2,7 +2,8 @@
 set -euo pipefail
 
 LIBEXEC_DIR="${HOME}/.local/libexec/infertune"
-DEV_TARGET="/home/brian/Projects/infertune/blood/target"
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+DEV_TARGET="$(cd "${SCRIPT_DIR}/.." 2>/dev/null && pwd)/target"
 
 find_bin() {
   local name="$1"

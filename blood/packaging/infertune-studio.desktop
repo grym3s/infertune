@@ -4,7 +4,7 @@ Type=Application
 Name=InferTune Studio
 GenericName=AMD GPU Telemetry & Tuning Instrument
 Comment=Real-time RDNA GPU telemetry, thermal cutaway, and precision tuning powered by Blood
-Exec=/home/brian/.local/bin/infertune-studio
+Exec=@HOME@/.local/bin/infertune-studio
 Icon=infertune-studio
 Terminal=false
 Categories=System;Monitor;Settings;HardwareSettings;
@@ -15,8 +15,8 @@ Actions=mock;tui;
 
 [Desktop Action mock]
 Name=Open Mock Sandbox (Interactive Tuning)
-Exec=/home/brian/.local/bin/infertune-studio --mock
+Exec=@HOME@/.local/bin/infertune-studio --mock
 
 [Desktop Action tui]
 Name=Open Terminal Cockpit (Blood TUI)
-Exec=/usr/bin/ptyxis -- /home/brian/.local/bin/infertune-studio --tui
+Exec=/usr/bin/ptyxis -- @HOME@/.local/bin/infertune-studio --tui

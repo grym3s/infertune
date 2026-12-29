@@ -1,6 +1,6 @@
 # blood/ — InferTune Blood `v0.0.23` Workspace
 
-- **Toolchain:** Blood `v0.0.23` (`blood --version`), backed by `/home/brian/.local/bin/clang` (ROCm 10.1 Clang 24).
+- **Toolchain:** Blood `v0.0.23` (`blood --version`), backed by Clang 16+ and `lld`.
 - **Packages & Capability Boundaries:**
   - `pkgs/infertune_core` (`caps: []`) — pure domain types, safety validators, `gpu_metrics` parser, transactional `tx`, `watchdog` state machine, `optimize` sweep, JSON-RPC v1.0 protocol codecs, and `pkg/verify` model checks.
   - `pkgs/infertune_amdgpu` (`caps: [.Fs, .Clock]`) — PM-safe Linux sysfs discovery/hwmon/OD/telemetry, `/proc/<pid>/fdinfo` VRAM aggregator, `--mock` emulator, and gated fake-sysfs/writer backend. Never opens `/dev/dri/*`.
@@ -10,7 +10,7 @@
 - **Safety:** `lactd.service` is active on this host. Keep live `/sys` strictly read-only; run all mutations against `--mock` or `/tmp` fake-sysfs only.
 - **Commands:**
   ```sh
-  cd /home/brian/Projects/infertune/blood
+  cd blood
   blood test --all-reaching
   blood check
   blood lint
