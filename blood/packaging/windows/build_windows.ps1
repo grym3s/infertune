@@ -1,12 +1,12 @@
 ﻿#requires -Version 7.0
-<# Build the InferTune Studio Blood Windows x64 executables, ZIP, and single-file Setup .exe.
+<# Build the InferTune Studio Windows x64 executables, ZIP, and single-file Setup .exe.
 
    Steps: toolchain verify -> embed web assets -> `blood test --all-reaching`
-   -> release-build the four Blood `.exe` binaries -> compile `infertune-studio.exe`
+   -> release-build the four `.exe` binaries -> compile `infertune-studio.exe`
    -> manifest.json + SHA256SUMS.txt + ZIP -> Inno Setup `InferTuneStudio-Setup-x64.exe`. #>
 [CmdletBinding()]
 param(
-    [string]$Version = '0.0.23',
+    [string]$Version = '0.3.0',
     [string]$WorkspaceDir = (Join-Path $PSScriptRoot '..\..\..'),
     [string]$OutDir = (Join-Path $PSScriptRoot '..\..\..\target'),
     [string]$PythonExe = 'python'
@@ -101,12 +101,12 @@ $releaseDir = Join-Path $OutDir $releaseName
 if (Test-Path -LiteralPath $releaseDir) { Remove-Item -LiteralPath $releaseDir -Recurse -Force }
 New-Item -ItemType Directory -Path $releaseDir -Force | Out-Null
 
-# --- Step 4: build the four Blood release executables -------------------------
+# --- Step 4: build the four release executables -------------------------------
 $targets = @(
-    @{ Package = 'infertuned.main';     Exe = 'infertuned-blood.exe' },
-    @{ Package = 'infertune_web.main';  Exe = 'infertune-web-blood.exe' },
-    @{ Package = 'infertune_cli.main';  Exe = 'infertune-cli-blood.exe' },
-    @{ Package = 'infertune_tui.main';  Exe = 'infertune-tui-blood.exe' }
+    @{ Package = 'infertuned.main';     Exe = 'infertuned.exe' },
+    @{ Package = 'infertune_web.main';  Exe = 'infertune-web.exe' },
+    @{ Package = 'infertune_cli.main';  Exe = 'infertune-cli.exe' },
+    @{ Package = 'infertune_tui.main';  Exe = 'infertune-tui.exe' }
 )
 Push-Location $BloodDir
 try {
@@ -135,7 +135,7 @@ Invoke-Step 'Link infertune-studio.exe (clang-cl + lld-link)' {
 Remove-Item -LiteralPath $studioObj, $studioRes -Force
 
 # --- Step 6: copy launcher & installer assets ---------------------------------
-foreach ($asset in @('infertune-studio.ico', 'infertune-studio.rc', 'InferTuneStudio.ps1', 'install-blood-windows.ps1', 'uninstall-blood-windows.ps1')) {
+foreach ($asset in @('infertune-studio.ico', 'infertune-studio.rc', 'InferTuneStudio.ps1', 'install-windows.ps1', 'uninstall-windows.ps1')) {
     Copy-Item -LiteralPath (Join-Path $PackagingDir $asset) -Destination $releaseDir -Force
 }
 
@@ -155,7 +155,7 @@ if (Get-Command git -ErrorAction SilentlyContinue) {
 }
 $manifest = [pscustomobject]@{
     version          = $Version
-    edition          = 'blood-windows-beta'
+    edition          = 'windows-beta'
     built_at_utc     = [DateTime]::UtcNow.ToString('o')
     git_commit       = $gitCommit
     toolchain        = [pscustomobject]@{ blood = $bloodVersion; clang = $clangVersion }

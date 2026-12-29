@@ -1,11 +1,10 @@
 #requires -Version 7.0
-<# Install InferTune Blood on Windows (beta lane). Run from an elevated PowerShell 7+ session.
+<# Install InferTune Studio on Windows. Run from an elevated PowerShell 7+ session.
 
-   - Expects the release layout produced by build_windows_blood.ps1 (manifest.json +
-     infertuned-blood.exe, infertune-web-blood.exe, infertune-cli-blood.exe,
-     infertune-tui-blood.exe)
-   - Registers tunerd as a service via the Blood SCM bridge
-     (infertuned-blood.exe service install --startup <Automatic|Manual>)
+   - Expects the release layout produced by build_windows.ps1 (manifest.json +
+     infertuned.exe, infertune-web.exe, infertune-cli.exe, infertune-tui.exe)
+   - Registers tunerd as a Windows service via the SCM bridge
+     (infertuned.exe service install --startup <Automatic|Manual>)
    - Creates the "RadeonTune Users" local group when missing and records its SID in
      %ProgramData%\tunerd\client-scopes.json (manage-sids scope)
    - Adds bin to the machine-scope PATH only when missing
@@ -17,7 +16,7 @@
 [CmdletBinding()]
 param(
     [string]$PackageDir = (Join-Path $PSScriptRoot '..\..\..\build'),
-    [string]$InstallDir = (Join-Path $env:ProgramFiles 'RadeonTune'),
+    [string]$InstallDir = (Join-Path $env:ProgramFiles 'InferTune'),
     [string]$StateDir = (Join-Path $env:ProgramData 'tunerd'),
     [ValidateSet('Automatic', 'Manual')]
     [string]$StartupType = 'Automatic',
@@ -31,7 +30,7 @@ $binDir = Join-Path $InstallDir 'bin'
 $receiptPath = Join-Path $InstallDir 'install-receipt.json'
 $ownershipPath = Join-Path $InstallDir 'install-ownership.json'
 $groupName = 'RadeonTune Users'
-$exes = @('infertuned-blood.exe', 'infertune-web-blood.exe', 'infertune-cli-blood.exe', 'infertune-tui-blood.exe')
+$exes = @('infertuned.exe', 'infertune-web.exe', 'infertune-cli.exe', 'infertune-tui.exe')
 
 function Invoke-Step([string]$Name, [scriptblock]$Body) {
     Write-Host "==> $Name"
@@ -53,11 +52,11 @@ function Resolve-PrincipalSid([string]$Name) {
 if ($env:OS -ne 'Windows_NT') { throw 'This installer runs on Windows.' }
 $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    throw 'InferTune Blood installation requires an elevated Administrator PowerShell session.'
+    throw 'InferTune installation requires an elevated Administrator PowerShell session.'
 }
 $manifestPath = Join-Path $PackageDir 'manifest.json'
 if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
-    throw "Package manifest not found: $manifestPath (run build_windows_blood.ps1 first)"
+    throw "Package manifest not found: $manifestPath (run build_windows.ps1 first)"
 }
 foreach ($exe in $exes) {
     if (-not (Test-Path -LiteralPath (Join-Path $PackageDir $exe) -PathType Leaf)) {
@@ -77,7 +76,7 @@ Copy-Item -LiteralPath $manifestPath -Destination $binDir -Force
 # --- Client group + manage-sids scope ------------------------------------------
 $groupCreated = $false
 if (-not (Get-LocalGroup -Name $groupName -ErrorAction SilentlyContinue)) {
-    New-LocalGroup -Name $groupName -Description 'Non-admin SIDs granted Blood manage-sids scope' | Out-Null
+    New-LocalGroup -Name $groupName -Description 'Non-admin SIDs granted InferTune manage-sids scope' | Out-Null
     $groupCreated = $true
 }
 $groupSid = (Get-LocalGroup -Name $groupName).SID.Value
@@ -101,8 +100,8 @@ if ($pathAdded) {
     Write-Host "Added $binDir to machine PATH (takes effect at next logon)"
 }
 
-# --- Service registration via the Blood SCM bridge ------------------------------
-$daemonExe = Join-Path $binDir 'infertuned-blood.exe'
+# --- Service registration via the SCM bridge ------------------------------------
+$daemonExe = Join-Path $binDir 'infertuned.exe'
 Invoke-Step "Register tunerd service ($StartupType)" {
     & $daemonExe service install --startup $StartupType
 }
@@ -125,4 +124,4 @@ Invoke-Step "Register tunerd service ($StartupType)" {
     files     = @($exes) + @('manifest.json')
 } | ConvertTo-Json | Set-Content -LiteralPath $receiptPath -Encoding utf8
 
-Write-Host "InferTune Blood $version installed; tunerd registered ($StartupType)."
+Write-Host "InferTune $version installed; tunerd registered ($StartupType)."

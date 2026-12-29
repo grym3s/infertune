@@ -18,7 +18,7 @@ if (-not $PSBoundParameters.ContainsKey('Port')) {
 
 # Resolve executable path relative to this script's directory
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
-$ExeName = "infertune-web-blood.exe"
+$ExeName = "infertune-web.exe"
 $ExePath = Join-Path $ScriptDir $ExeName
 
 if (-not (Test-Path $ExePath)) {
@@ -34,12 +34,12 @@ if (-not (Test-Path $ExePath)) {
 
 # TUI Mode: direct console execution
 if ($Mode -eq "tui") {
-    $TuiExe = Join-Path $ScriptDir "infertune-tui-blood.exe"
+    $TuiExe = Join-Path $ScriptDir "infertune-tui.exe"
     if (-not (Test-Path $TuiExe)) {
-        $TuiExe = Join-Path (Split-Path -Parent $ScriptDir) "target\infertune-tui-blood.exe"
+        $TuiExe = Join-Path (Split-Path -Parent $ScriptDir) "target\infertune-tui.exe"
     }
     if (-not (Test-Path $TuiExe)) {
-        Write-Error "Missing terminal UI binary: infertune-tui-blood.exe"
+        Write-Error "Missing terminal UI binary: infertune-tui.exe"
         exit 1
     }
     if ($Pipe) {

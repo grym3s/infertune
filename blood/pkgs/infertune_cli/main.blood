@@ -495,6 +495,6 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Env 
             return run_pipe_command(parsed)
         }
     }
-    std.sys.Stdio.eprintln("usage: infertune-cli-blood [--socket PATH | --pipe PATH] COMMAND [ARGS]")
+    std.sys.Stdio.eprintln("usage: infertune-cli [--socket PATH | --pipe PATH] COMMAND [ARGS]")
     2
 }

@@ -44,7 +44,7 @@ while [[ $# -gt 0 ]]; do
 Usage: infertune-studio [--mock | --tui] [--port N] [--socket PATH]
   Default: launch InferTune Studio desktop window (auto-detects /run/tunerd/tunerd.sock, else safe read-only live sysfs)
   --mock   launch interactive mock sandbox on port 7798
-  --tui    launch InferTune Blood terminal UI
+  --tui    launch InferTune terminal UI
 EOF
       exit 0
       ;;
@@ -60,7 +60,7 @@ if [[ -z "${SOCKET_PATH}" && "${MODE}" != "mock" && -S "/run/tunerd/tunerd.sock"
 fi
 
 if [[ "${MODE}" == "tui" ]]; then
-  TUI_BIN="$(find_bin infertune-tui-blood)"
+  TUI_BIN="$(find_bin infertune-tui)"
   if [[ -n "${SOCKET_PATH}" ]]; then
     exec "${TUI_BIN}" --socket "${SOCKET_PATH}"
   else
@@ -76,7 +76,7 @@ if [[ -z "${PORT}" ]]; then
   fi
 fi
 
-WEB_BIN="$(find_bin infertune-web-blood)"
+WEB_BIN="$(find_bin infertune-web)"
 URL="http://127.0.0.1:${PORT}"
 SPAWNED_PID=""
 
@@ -94,7 +94,7 @@ if curl -fsS --max-time 1 "${URL}/health" >/dev/null 2>&1; then
   # If a live daemon socket appeared after an earlier read-only Studio started, upgrade seamlessly.
   if [[ -n "${SOCKET_PATH}" ]]; then
     if curl -fsS --max-time 1 "${URL}/api/bootstrap" 2>/dev/null | grep -q '"socket":null'; then
-      pkill -TERM -f "[i]nfertune-web-blood.*--port ${PORT}" 2>/dev/null || true
+      pkill -TERM -f "[i]nfertune-web.*--port ${PORT}" 2>/dev/null || true
       sleep 0.3
       NEED_START=1
     fi

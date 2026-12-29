@@ -2,10 +2,10 @@
 ; Compiles into InferTuneStudio-Setup-x64.exe via ISCC.exe (pre-installed on windows-latest).
 
 #ifndef AppVersion
-  #define AppVersion "0.0.23"
+  #define AppVersion "0.3.0"
 #endif
 #ifndef SourceDir
-  #define SourceDir "..\..\target\infertune-studio-0.0.23-windows-x64"
+  #define SourceDir "..\..\target\infertune-studio-0.3.0-windows-x64"
 #endif
 #ifndef OutputDir
   #define OutputDir "..\..\target"
@@ -40,21 +40,21 @@ Name: "desktopicon"; Description: "Create a &Desktop shortcut"; GroupDescription
 
 [Files]
 Source: "{#SourceDir}\infertune-studio.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourceDir}\infertune-web-blood.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourceDir}\infertuned-blood.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourceDir}\infertune-cli-blood.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourceDir}\infertune-tui-blood.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\infertune-web.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\infertuned.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\infertune-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\infertune-tui.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\infertune-studio.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\InferTuneStudio.ps1"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourceDir}\install-blood-windows.ps1"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourceDir}\uninstall-blood-windows.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\install-windows.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\uninstall-windows.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\manifest.json"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\SHA256SUMS.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\InferTune Studio"; Filename: "{app}\infertune-studio.exe"; IconFilename: "{app}\infertune-studio.ico"
 Name: "{group}\InferTune Studio (Mock Sandbox)"; Filename: "{app}\infertune-studio.exe"; Parameters: "--mock"; IconFilename: "{app}\infertune-studio.ico"
-Name: "{group}\InferTune Terminal TUI"; Filename: "{app}\infertune-tui-blood.exe"; IconFilename: "{app}\infertune-studio.ico"
+Name: "{group}\InferTune Terminal TUI"; Filename: "{app}\infertune-tui.exe"; IconFilename: "{app}\infertune-studio.ico"
 Name: "{group}\Uninstall InferTune Studio"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\InferTune Studio"; Filename: "{app}\infertune-studio.exe"; IconFilename: "{app}\infertune-studio.ico"; Tasks: desktopicon
 

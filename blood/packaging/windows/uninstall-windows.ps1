@@ -1,7 +1,7 @@
 #requires -Version 7.0
-<# Uninstall InferTune Blood from Windows. Run from an elevated PowerShell 7+ session.
+<# Uninstall InferTune Studio from Windows. Run from an elevated PowerShell 7+ session.
 
-   - Removes the tunerd service via the Blood SCM bridge
+   - Removes the tunerd service via the SCM bridge
    - Removes bin, launcher assets and install records from the install directory
    - Removes the machine PATH entry the installer added (only when it was the
      installer that added it, per install-ownership.json)
@@ -13,7 +13,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$InstallDir = (Join-Path $env:ProgramFiles 'RadeonTune'),
+    [string]$InstallDir = (Join-Path $env:ProgramFiles 'InferTune'),
     [string]$StateDir = (Join-Path $env:ProgramData 'tunerd'),
     [switch]$KeepData,
     [scriptblock]$InvokeStep = $null
@@ -35,11 +35,11 @@ function Invoke-Step([string]$Name, [scriptblock]$Body) {
 if ($env:OS -ne 'Windows_NT') { throw 'This uninstaller runs on Windows.' }
 $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    throw 'InferTune Blood uninstallation requires an elevated Administrator PowerShell session.'
+    throw 'InferTune uninstallation requires an elevated Administrator PowerShell session.'
 }
 
 if (-not (Test-Path -LiteralPath $InstallDir -PathType Container)) {
-    Write-Host "InferTune Blood is not installed at $InstallDir; nothing to remove."
+    Write-Host "InferTune is not installed at $InstallDir; nothing to remove."
     return
 }
 
@@ -49,7 +49,7 @@ if (Test-Path -LiteralPath $ownershipPath -PathType Leaf) {
 }
 
 # --- Service removal -------------------------------------------------------------
-$daemonExe = Join-Path $binDir 'infertuned-blood.exe'
+$daemonExe = Join-Path $binDir 'infertuned.exe'
 if (Test-Path -LiteralPath $daemonExe -PathType Leaf) {
     Invoke-Step 'Remove tunerd service' {
         & $daemonExe service uninstall
@@ -101,4 +101,4 @@ if (-not $KeepData -and (Test-Path -LiteralPath $StateDir -PathType Container)) 
     kept_data = [bool]$KeepData
 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $env:ProgramData 'tunerd-uninstall-receipt.json') -Encoding utf8
 
-Write-Host 'InferTune Blood uninstalled.'
+Write-Host 'InferTune uninstalled.'

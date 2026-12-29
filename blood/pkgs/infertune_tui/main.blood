@@ -478,7 +478,7 @@ priv fn draw_profiles_tab(s: TuiState, mut v: tui.View<TuiMsg>) {
     v.col(tui.Box { background: c_panel(), border: .Rounded, border_color: c_border(), width: .Fill, height: .Fill, padding: tui.Insets { top: 1u8, right: 2u8, bottom: 1u8, left: 2u8 }, gap: 1u8 }, |mut v: tui.View<TuiMsg>| {
         v.text("DAEMON PROFILES", tui.TextOptions { foreground: c_accent(), bold: true })
         if s.socket_path is .None {
-            v.text("Launch infertune-tui-blood --socket <path> to list and apply daemon profiles.", tui.TextOptions { foreground: c_warn() })
+            v.text("Launch infertune-tui --socket <path> to list and apply daemon profiles.", tui.TextOptions { foreground: c_warn() })
         } else if s.profile_names.len() == 0u64 {
             v.text("No profiles stored on daemon yet. Press [r] to refresh.", tui.TextOptions { foreground: c_dim() })
         } else {
@@ -728,7 +728,7 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Env,
     let parsed = parse_args(std.os.args())
     match parsed {
         .None => {
-            std.sys.Stdio.eprintln("usage: infertune-tui-blood [--sysfs-root PATH] [--socket PATH] [--once]")
+            std.sys.Stdio.eprintln("usage: infertune-tui [--sysfs-root PATH] [--socket PATH] [--once]")
             return 2u8
         }
         .Valid { sysfs_root: root, socket_path: sock, once: once } => try {

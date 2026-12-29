@@ -1,8 +1,8 @@
 #requires -Version 7.0
-<# Test the InferTune Blood Windows release package layout & PE headers. #>
+<# Test the InferTune Studio Windows release package layout & PE headers. #>
 [CmdletBinding()]
 param(
-    [string]$PackageDir = (Join-Path $PSScriptRoot '..\..\..\target\infertune-studio-0.0.23-windows-x64'),
+    [string]$PackageDir = (Join-Path $PSScriptRoot '..\..\..\target\infertune-studio-0.3.0-windows-x64'),
     [scriptblock]$InvokeStep = {
         param([string]$StepName, [scriptblock]$StepBody)
         & $StepBody
@@ -26,18 +26,18 @@ function Assert-Check([string]$Name, [bool]$Ok, [string]$Detail = '') {
 $manifestPath = Join-Path $PackageDir 'manifest.json'
 $sumsPath = Join-Path $PackageDir 'SHA256SUMS.txt'
 $exes = @(
-    'infertuned-blood.exe',
-    'infertune-web-blood.exe',
-    'infertune-cli-blood.exe',
-    'infertune-tui-blood.exe',
+    'infertuned.exe',
+    'infertune-web.exe',
+    'infertune-cli.exe',
+    'infertune-tui.exe',
     'infertune-studio.exe'
 )
 $launcherAssets = @(
     'infertune-studio.ico',
     'infertune-studio.rc',
     'InferTuneStudio.ps1',
-    'install-blood-windows.ps1',
-    'uninstall-blood-windows.ps1'
+    'install-windows.ps1',
+    'uninstall-windows.ps1'
 )
 
 # --- Gate 1: manifest ---------------------------------------------------------
@@ -101,4 +101,4 @@ if ($failures -gt 0) {
     Write-Host "RESULT: FAIL ($failures failed checks)"
     exit 1
 }
-Write-Host "RESULT: PASS (InferTune Blood package $version)"
+Write-Host "RESULT: PASS (InferTune Studio package $version)"

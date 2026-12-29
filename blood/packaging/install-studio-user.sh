@@ -13,13 +13,15 @@ HICOLOR="${HOME}/.local/share/icons/hicolor"
 
 mkdir -p "${LIBEXEC}" "${BIN_DIR}" "${APP_DIR}"
 
-for bin in infertune-web-blood infertuned-blood infertune-tui-blood infertune-cli-blood; do
+rm -f "${LIBEXEC}/infertune-web-blood" "${LIBEXEC}/infertuned-blood" "${LIBEXEC}/infertune-tui-blood" "${LIBEXEC}/infertune-cli-blood"
+
+for bin in infertune-web infertuned infertune-tui infertune-cli; do
   install -m 0755 "${TARGET_DIR}/${bin}" "${LIBEXEC}/${bin}"
 done
 
 install -m 0755 "${SCRIPT_DIR}/infertune-studio" "${BIN_DIR}/infertune-studio"
-ln -sf "${LIBEXEC}/infertune-cli-blood" "${BIN_DIR}/infertune-cli"
-ln -sf "${LIBEXEC}/infertune-tui-blood" "${BIN_DIR}/infertune-tui"
+ln -sf "${LIBEXEC}/infertune-cli" "${BIN_DIR}/infertune-cli"
+ln -sf "${LIBEXEC}/infertune-tui" "${BIN_DIR}/infertune-tui"
 
 for sz in 48 64 128 256 512; do
   mkdir -p "${HICOLOR}/${sz}x${sz}/apps"

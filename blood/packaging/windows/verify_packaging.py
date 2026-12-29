@@ -1,10 +1,9 @@
-"""Final verification gate for the Blood Windows packaging deliverables.
+"""Final verification gate for InferTune Studio Windows packaging deliverables.
 
 Cross-platform: resolves paths relative to this script so it runs cleanly on
 both Linux dev hosts and GitHub Actions `windows-latest` runners.
 """
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -16,13 +15,13 @@ except ImportError:
     yaml = None
 
 PKG = Path(__file__).resolve().parent
-WF = PKG.parents[2] / ".github" / "workflows" / "blood-windows.yml"
-PWSH = os.environ.get("BLOOD_PWSH") or shutil.which("pwsh")
+WF = PKG.parents[2] / ".github" / "workflows" / "windows-release.yml"
+PWSH = os.environ.get("INFERTUNE_PWSH") or shutil.which("pwsh")
 SCRIPTS = [
-    "build_windows_blood.ps1",
-    "install-blood-windows.ps1",
-    "uninstall-blood-windows.ps1",
-    "Test-InferTuneBloodPackage.ps1",
+    "build_windows.ps1",
+    "install-windows.ps1",
+    "uninstall-windows.ps1",
+    "Test-InferTunePackage.ps1",
     "InferTuneStudio.ps1",
 ]
 
@@ -49,7 +48,7 @@ if PWSH:
         else:
             results.append(f"PS-PARSE | OK {_s}")
 else:
-    results.append("PS-PARSE | SKIPPED (pwsh not found; set BLOOD_PWSH to enable)")
+    results.append("PS-PARSE | SKIPPED (pwsh not found; set INFERTUNE_PWSH to enable)")
 
 # Gate 2: workflow YAML safe_load + structure
 if yaml is None:
@@ -57,7 +56,7 @@ if yaml is None:
 else:
     try:
         d = yaml.safe_load(WF.read_text(encoding="utf-8"))
-        j = d["jobs"]["blood-windows"]
+        j = d["jobs"]["windows-x64"]
         results.append(
             f"YAML | safe_load OK | runs-on={j['runs-on']} | steps={len(j['steps'])}"
         )
@@ -65,9 +64,9 @@ else:
         results.append(f"YAML | FAIL {exc}")
 
 # Gate 3: Inno Setup .iss + known PowerShell bug patterns
-build = (PKG / "build_windows_blood.ps1").read_text(encoding="utf-8")
-test = (PKG / "Test-InferTuneBloodPackage.ps1").read_text(encoding="utf-8")
-install = (PKG / "install-blood-windows.ps1").read_text(encoding="utf-8")
+build = (PKG / "build_windows.ps1").read_text(encoding="utf-8")
+test = (PKG / "Test-InferTunePackage.ps1").read_text(encoding="utf-8")
+install = (PKG / "install-windows.ps1").read_text(encoding="utf-8")
 iss = (PKG / "InferTuneStudio.iss").read_text(encoding="utf-8")
 
 checks = {
@@ -83,10 +82,10 @@ checks = {
     "iss-bundles-all-5-exes": all(
         e in iss for e in (
             "infertune-studio.exe",
-            "infertune-web-blood.exe",
-            "infertuned-blood.exe",
-            "infertune-cli-blood.exe",
-            "infertune-tui-blood.exe",
+            "infertune-web.exe",
+            "infertuned.exe",
+            "infertune-cli.exe",
+            "infertune-tui.exe",
         )
     ),
 }

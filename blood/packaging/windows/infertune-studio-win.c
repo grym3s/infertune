@@ -1,9 +1,9 @@
 /*
  * InferTune Studio — Native Windows GUI Launcher (infertune-studio.exe)
  * Pure Unicode Win32 SUBSYSTEM:WINDOWS wrapper (zero console window flash):
- *   1. Locates sibling infertune-web-blood.exe next to itself.
+ *   1. Locates sibling infertune-web.exe next to itself.
  *   2. Checks if 127.0.0.1:<port> is already listening; if not, spawns
- *      infertune-web-blood.exe hidden inside a Kill-on-Close Job Object
+ *      infertune-web.exe hidden inside a Kill-on-Close Job Object
  *      (auto-passing --pipe \\.\pipe\tunerd when live daemon is running,
  *      or --mock on port 7798 when launched with --mock).
  *   3. Polls 127.0.0.1:<port> until ready (up to 5s).
@@ -85,7 +85,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
     if (slash) *slash = L'\0';
 
     wchar_t web_exe[MAX_PATH];
-    _snwprintf_s(web_exe, MAX_PATH, _TRUNCATE, L"%s\\infertune-web-blood.exe", exe_dir);
+    _snwprintf_s(web_exe, MAX_PATH, _TRUNCATE, L"%s\\infertune-web.exe", exe_dir);
 
     HANDLE hJob = NULL;
     PROCESS_INFORMATION web_pi;
@@ -95,7 +95,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
     if (!port_is_listening(port)) {
         if (!file_exists_w(web_exe)) {
             MessageBoxW(NULL,
-                L"Missing infertune-web-blood.exe next to infertune-studio.exe.\nReinstall InferTune Studio.",
+                L"Missing infertune-web.exe next to infertune-studio.exe.\nReinstall InferTune Studio.",
                 L"InferTune Studio", MB_OK | MB_ICONERROR);
             WSACleanup();
             return 2;
@@ -130,7 +130,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
 
         if (!CreateProcessW(web_exe, web_cmd, NULL, NULL, FALSE,
                             CREATE_NO_WINDOW, NULL, exe_dir, &si, &web_pi)) {
-            MessageBoxW(NULL, L"Failed to start infertune-web-blood.exe.",
+            MessageBoxW(NULL, L"Failed to start infertune-web.exe.",
                         L"InferTune Studio", MB_OK | MB_ICONERROR);
             if (hJob) CloseHandle(hJob);
             WSACleanup();

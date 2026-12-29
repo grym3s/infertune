@@ -533,7 +533,7 @@ pub fn build_bootstrap_json(mut state: WebState, sse_clients: u64) -> str needs 
 
     if state.socket_path is .Some(sock) {
         state.rpc_seq += 1i64
-        let hello_raw = unix_rpc_call(sock, state.rpc_seq, "hello", "{\"client\":\"infertune-web-blood\",\"version\":\"0.1.0\",\"protocol\":\"1.0\"}")
+        let hello_raw = unix_rpc_call(sock, state.rpc_seq, "hello", "{\"client\":\"infertune-web\",\"version\":\"0.3.0\",\"protocol\":\"1.0\"}")
         let is_mock_daemon = if hello_raw is .Ok(line) { line.contains("\"mock\":true") } else { false }
         let is_writable_daemon = if hello_raw is .Ok(line) { is_mock_daemon || (line.contains("\"writable\":true") && !lactd) } else { false }
         state.rpc_seq += 1i64
@@ -764,7 +764,7 @@ pub fn handle_rpc_body(mut state: WebState, body: str, sse_clients: u64) -> str 
         }
     }
 
-    // Proxy directly when connected to infertuned-blood over AF_UNIX.
+    // Proxy directly when connected to infertuned over AF_UNIX.
     if state.socket_path is .Some(sock) {
         state.rpc_seq += 1i64
         match unix_rpc_call(sock, state.rpc_seq, method, params_raw) {
@@ -780,7 +780,7 @@ pub fn handle_rpc_body(mut state: WebState, body: str, sse_clients: u64) -> str 
     let pcur = std.json.Cursor.new(pbs)
 
     if method == "hello" {
-        return "{\"ok\":true,\"result\":{\"protocol\":\"1.0\",\"name\":\"infertune-web-blood\",\"version\":\"0.1.0\",\"platform\":\"linux\",\"mock\":${jbool(state.mock_mode)}}}"
+        return "{\"ok\":true,\"result\":{\"protocol\":\"1.0\",\"name\":\"infertune-web\",\"version\":\"0.3.0\",\"platform\":\"linux\",\"mock\":${jbool(state.mock_mode)}}}"
     }
     if method == "list_gpus" {
         return "{\"ok\":true,\"result\":${local_gpus_json(state)}}"

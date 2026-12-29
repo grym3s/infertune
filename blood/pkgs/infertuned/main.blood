@@ -3,7 +3,7 @@ namespace infertuned
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Poll, std.sys.Signals } {
     let args = std.os.args()
-    let socket_path = "/tmp/rt-blood.sock"
+    let socket_path = "/tmp/infertuned.sock"
     let socket_mode: u32 = 0o600u32
     let pipe_path = default_pipe_path()
     let service_mode = false

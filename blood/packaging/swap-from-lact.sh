@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
-# Reversible live hardware test helper: swaps lactd.service <-> infertuned-blood.service
+# Reversible live hardware test helper: swaps lactd.service <-> infertuned.service
 # without uninstalling LACT, so you can roll back in one second at any time.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 BLOOD_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-UNIT_SRC="${SCRIPT_DIR}/infertuned-blood.service"
-UNIT_DST="/etc/systemd/system/infertuned-blood.service"
-BIN_SRC="${BLOOD_DIR}/target/infertuned-blood"
-BIN_DST="/usr/local/bin/infertuned-blood"
+UNIT_SRC="${SCRIPT_DIR}/infertuned.service"
+UNIT_DST="/etc/systemd/system/infertuned.service"
+BIN_SRC="${BLOOD_DIR}/target/infertuned"
+BIN_DST="/usr/local/bin/infertuned"
 SOCK="/run/tunerd/tunerd.sock"
 
 usage() {
   cat <<'EOF'
 Usage:
-  sudo ./swap-from-lact.sh test-enable      # Install infertuned-blood, stop (not remove) lactd, start live writable daemon
-  sudo ./swap-from-lact.sh rollback-to-lact # Stop infertuned-blood and restart lactd.service immediately
+  sudo ./swap-from-lact.sh test-enable      # Install infertuned, stop (not remove) lactd, start live writable daemon
+  sudo ./swap-from-lact.sh rollback-to-lact # Stop infertuned and restart lactd.service immediately
   ./swap-from-lact.sh status                # Show active controller and socket writability (no sudo needed)
 EOF
 }
@@ -28,9 +28,13 @@ case "${cmd}" in
       exit 1
     fi
     if [[ ! -x "${BIN_SRC}" ]]; then
-      echo "Missing ${BIN_SRC}. Build first: (cd ${BLOOD_DIR} && blood build --release infertuned.main -o target/infertuned-blood)" >&2
+      echo "Missing ${BIN_SRC}. Build first: (cd ${BLOOD_DIR} && blood build --release infertuned.main -o target/infertuned)" >&2
       exit 1
     fi
+    # Clean up any legacy unit from earlier dev installs.
+    systemctl stop infertuned-blood.service 2>/dev/null || true
+    rm -f /etc/systemd/system/infertuned-blood.service /usr/local/bin/infertuned-blood
+
     install -m 0755 "${BIN_SRC}" "${BIN_DST}"
     install -m 0644 "${UNIT_SRC}" "${UNIT_DST}"
     systemctl daemon-reload
@@ -41,13 +45,13 @@ case "${cmd}" in
       [[ ! -e /run/lactd.sock ]] && break
       sleep 0.1
     done
-    systemctl start infertuned-blood.service
+    systemctl start infertuned.service
     for _ in $(seq 1 30); do
       [[ -S "${SOCK}" ]] && break
       sleep 0.1
     done
-    systemctl is-active --quiet infertuned-blood.service
-    echo "infertuned-blood.service is ACTIVE on ${SOCK}"
+    systemctl is-active --quiet infertuned.service
+    echo "infertuned.service is ACTIVE on ${SOCK}"
     python3 - "${SOCK}" <<'PY'
 import json, socket, sys
 s = socket.socket(socket.AF_UNIX)
@@ -57,7 +61,7 @@ s.sendall(b'{"jsonrpc":"2.0","id":1,"method":"hello","params":{"protocol":"1.0"}
 print("HELLO:", s.recv(4096).decode().strip())
 s.close()
 PY
-    echo "Now launch InferTune Studio (or restart infertune-web-blood --socket ${SOCK}) — it will connect in LIVE DAEMON writable mode."
+    echo "Now launch InferTune Studio (or restart infertune-web --socket ${SOCK}) — it will connect in LIVE DAEMON writable mode."
     echo "To restore LACT anytime: sudo $0 rollback-to-lact"
     ;;
   rollback-to-lact)
@@ -65,14 +69,15 @@ PY
       echo "Run with sudo: sudo $0 rollback-to-lact" >&2
       exit 1
     fi
-    systemctl stop infertuned-blood.service || true
+    systemctl stop infertuned.service 2>/dev/null || true
+    systemctl stop infertuned-blood.service 2>/dev/null || true
     systemctl start lactd.service
     systemctl is-active --quiet lactd.service
     echo "Rolled back cleanly: lactd.service is ACTIVE."
     ;;
   status)
-    echo "lactd.service:            $(systemctl is-active lactd.service 2>/dev/null || echo inactive)"
-    echo "infertuned-blood.service: $(systemctl is-active infertuned-blood.service 2>/dev/null || echo inactive)"
+    echo "lactd.service:      $(systemctl is-active lactd.service 2>/dev/null || echo inactive)"
+    echo "infertuned.service: $(systemctl is-active infertuned.service 2>/dev/null || echo inactive)"
     ls -la /run/lactd.sock "${SOCK}" 2>/dev/null || true
     ;;
   *)

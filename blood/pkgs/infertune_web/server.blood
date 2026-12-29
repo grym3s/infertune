@@ -326,7 +326,7 @@ pub fn serve_http(
                                 } else if req.method == "GET" && req.path == "/app.js" {
                                     build_http_response("200 OK", "application/javascript; charset=utf-8", load_asset(assets_dir, "app.js", ASSET_JS))
                                 } else if req.method == "GET" && req.path == "/health" {
-                                    build_http_response("200 OK", "application/json", "{\"ok\":true,\"service\":\"infertune-web-blood\"}")
+                                    build_http_response("200 OK", "application/json", "{\"ok\":true,\"service\":\"infertune-web\"}")
                                 } else if req.method == "GET" && req.path == "/api/bootstrap" {
                                     build_http_response("200 OK", "application/json", build_bootstrap_json(mut state, sse_cnt))
                                 } else if req.method == "POST" && req.path == "/api/rpc" {

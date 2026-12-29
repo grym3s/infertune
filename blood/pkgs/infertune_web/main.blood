@@ -1,4 +1,4 @@
-// infertune-web-blood entry point: native Blood HTTP/SSE server for the InferTune Precision Web Cockpit.
+// infertune-web entry point: native HTTP/SSE server for InferTune Studio.
 namespace infertune_web
 
 @derive(std.Eq)
@@ -91,7 +91,7 @@ pub fn parse_web_args(args: Vec<str>) -> WebArgs {
 pub fn main() -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Poll, std.sys.Signals } {
     match parse_web_args(std.os.args()) {
         .Help => {
-            std.sys.Stdio.eprintln("usage: infertune-web-blood [--port 7797] [--host 127.0.0.1] [--socket PATH | --pipe PATH | --mock | --sysfs-root /sys] [--interval-ms 500] [--assets-dir DIR]")
+            std.sys.Stdio.eprintln("usage: infertune-web [--port 7797] [--host 127.0.0.1] [--socket PATH | --pipe PATH | --mock | --sysfs-root /sys] [--interval-ms 500] [--assets-dir DIR]")
             0u8
         },
         .Invalid => {
@@ -102,11 +102,11 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Env,
             let state = init_web_state(sysfs_root, socket_path, mock_mode)
             let addr: u32 = if bind_all { 0u32 } else { 0x7F000001u32 }
             let host_str = if bind_all { "0.0.0.0" } else { "127.0.0.1" }
-            std.sys.Stdio.eprintln("infertune-web-blood: http://${host_str}:${std.text.show(port)} (mode=${state.mode}, interval=${std.text.show(interval_ms)}ms)")
+            std.sys.Stdio.eprintln("infertune-web: http://${host_str}:${std.text.show(port)} (mode=${state.mode}, interval=${std.text.show(interval_ms)}ms)")
             match serve_http(addr, port, interval_ms, assets_dir, mut state, false) {
                 .Ok(()) => 0u8,
                 .Err(e) => {
-                    std.sys.Stdio.eprintln("infertune-web-blood: ${e}")
+                    std.sys.Stdio.eprintln("infertune-web: ${e}")
                     1u8
                 },
             }

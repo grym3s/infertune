@@ -1,5 +1,5 @@
 [Unit]
-Description=InferTune Daemon (Blood) — transactional AMD GPU controller
+Description=InferTune Daemon — transactional AMD GPU controller
 Documentation=https://github.com/grym3s/infertune
 After=multi-user.target
 # Prevent running simultaneously with LACT so two controllers never race on /sys.
@@ -7,7 +7,7 @@ Conflicts=lactd.service
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/infertuned-blood --socket /run/tunerd/tunerd.sock --socket-mode 0660 --state-dir /var/lib/infertuned --allow-live-writes
+ExecStart=/usr/local/bin/infertuned --socket /run/tunerd/tunerd.sock --socket-mode 0660 --state-dir /var/lib/infertuned --allow-live-writes
 Restart=on-failure
 RestartSec=2
 

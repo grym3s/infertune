@@ -1,20 +1,21 @@
-name: Blood Windows
+name: Windows x64 Release
 
 on:
   push:
     paths:
       - 'blood/**'
-      - '.github/workflows/blood-windows.yml'
+      - '.github/workflows/windows-release.yml'
   pull_request:
     paths:
       - 'blood/**'
-      - '.github/workflows/blood-windows.yml'
+      - '.github/workflows/windows-release.yml'
   workflow_dispatch:
 
 jobs:
-  blood-windows:
+  windows-x64:
     runs-on: windows-latest
     env:
+      APP_VERSION: '0.3.0'
       BLOOD_VERSION: '0.0.23'
       PYTHON_VERSION: '3.12'
     steps:
@@ -24,13 +25,13 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
-      - name: Install Blood v${{ env.BLOOD_VERSION }} (official Windows x64 release)
+      - name: Install compiler toolchain v${{ env.BLOOD_VERSION }} (Windows x64)
         shell: pwsh
         run: |
           $ver = $env:BLOOD_VERSION
           $zipName = "blood-$ver-windows-x86_64.zip"
           $baseUrl = "https://github.com/anomalyco/blood/releases/download/v$ver"
-          $tmpDir = Join-Path $env:RUNNER_TEMP "blood-dl"
+          $tmpDir = Join-Path $env:RUNNER_TEMP "toolchain-dl"
           New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
           $zipPath = Join-Path $tmpDir $zipName
           $sumsPath = Join-Path $tmpDir "SHA256SUMS.txt"
@@ -40,8 +41,8 @@ jobs:
           if (-not $expectedLine) { throw "Missing $zipName in SHA256SUMS.txt" }
           $expected = ($expectedLine -split '\s+')[0].ToLowerInvariant()
           $actual = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($actual -ne $expected) { throw "Blood ZIP SHA256 mismatch: expected=$expected actual=$actual" }
-          $installDir = Join-Path $env:RUNNER_TEMP "blood-toolchain"
+          if ($actual -ne $expected) { throw "Toolchain ZIP SHA256 mismatch: expected=$expected actual=$actual" }
+          $installDir = Join-Path $env:RUNNER_TEMP "toolchain-bin"
           Expand-Archive -Path $zipPath -DestinationPath $installDir -Force
           $bloodExe = Get-ChildItem -Path $installDir -Recurse -Filter "blood.exe" | Select-Object -First 1
           if (-not $bloodExe) { throw "blood.exe not found inside $zipName" }
@@ -59,18 +60,18 @@ jobs:
       - name: Build Windows .exe binaries and InferTuneStudio-Setup-x64.exe
         shell: pwsh
         run: |
-          $outDir = Join-Path $env:RUNNER_TEMP "blood-out"
-          ./blood/packaging/windows/build_windows_blood.ps1 `
-            -Version "$env:BLOOD_VERSION" `
+          $outDir = Join-Path $env:RUNNER_TEMP "build-out"
+          ./blood/packaging/windows/build_windows.ps1 `
+            -Version "$env:APP_VERSION" `
             -OutDir "$outDir" `
             -PythonExe "python"
 
       - name: Verify built .exe package and PE headers
         shell: pwsh
         run: |
-          $pkgDir = Join-Path $env:RUNNER_TEMP "blood-out\infertune-studio-$env:BLOOD_VERSION-windows-x64"
-          ./blood/packaging/windows/Test-InferTuneBloodPackage.ps1 -PackageDir "$pkgDir"
-          $setupExe = Join-Path $env:RUNNER_TEMP "blood-out\InferTuneStudio-Setup-x64.exe"
+          $pkgDir = Join-Path $env:RUNNER_TEMP "build-out\infertune-studio-$env:APP_VERSION-windows-x64"
+          ./blood/packaging/windows/Test-InferTunePackage.ps1 -PackageDir "$pkgDir"
+          $setupExe = Join-Path $env:RUNNER_TEMP "build-out\InferTuneStudio-Setup-x64.exe"
           if (-not (Test-Path -LiteralPath $setupExe -PathType Leaf)) {
             throw "Expected single-file installer missing: $setupExe"
           }
@@ -81,13 +82,13 @@ jobs:
         with:
           name: InferTuneStudio-Setup-x64
           path: |
-            ${{ runner.temp }}/blood-out/InferTuneStudio-Setup-x64.exe
-            ${{ runner.temp }}/blood-out/InferTuneStudio-Setup-x64.exe.sha256
+            ${{ runner.temp }}/build-out/InferTuneStudio-Setup-x64.exe
+            ${{ runner.temp }}/build-out/InferTuneStudio-Setup-x64.exe.sha256
           if-no-files-found: error
 
       - name: Upload InferTune Studio Portable Windows x64 (.exe ZIP)
         uses: actions/upload-artifact@v4
         with:
           name: infertune-studio-windows-x64-portable
-          path: ${{ runner.temp }}/blood-out/*.zip
+          path: ${{ runner.temp }}/build-out/*.zip
           if-no-files-found: error
