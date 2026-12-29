@@ -31,11 +31,13 @@ case "${cmd}" in
       echo "Missing ${BIN_SRC}. Build first: (cd ${BLOOD_DIR} && blood build --release infertuned.main -o target/infertuned)" >&2
       exit 1
     fi
-    # Clean up any legacy unit from earlier dev installs.
+    # Stop running daemon(s) before replacing the binary to avoid Linux ETXTBSY ("Text file busy").
+    systemctl stop infertuned.service 2>/dev/null || true
     systemctl stop infertuned-blood.service 2>/dev/null || true
     rm -f /etc/systemd/system/infertuned-blood.service /usr/local/bin/infertuned-blood
 
-    install -m 0755 "${BIN_SRC}" "${BIN_DST}"
+    install -m 0755 "${BIN_SRC}" "${BIN_DST}.new"
+    mv -f "${BIN_DST}.new" "${BIN_DST}"
     install -m 0644 "${UNIT_SRC}" "${UNIT_DST}"
     systemctl daemon-reload
     echo "Stopping lactd.service (LACT stays installed for 1-command rollback)..."
@@ -45,7 +47,7 @@ case "${cmd}" in
       [[ ! -e /run/lactd.sock ]] && break
       sleep 0.1
     done
-    systemctl start infertuned.service
+    systemctl restart infertuned.service
     for _ in $(seq 1 30); do
       [[ -S "${SOCK}" ]] && break
       sleep 0.1
@@ -76,8 +78,10 @@ PY
     echo "Rolled back cleanly: lactd.service is ACTIVE."
     ;;
   status)
-    echo "lactd.service:      $(systemctl is-active lactd.service 2>/dev/null || echo inactive)"
-    echo "infertuned.service: $(systemctl is-active infertuned.service 2>/dev/null || echo inactive)"
+    l_st="$(systemctl is-active lactd.service 2>/dev/null || true)"
+    i_st="$(systemctl is-active infertuned.service 2>/dev/null || true)"
+    echo "lactd.service:      ${l_st:-inactive}"
+    echo "infertuned.service: ${i_st:-inactive}"
     ls -la /run/lactd.sock "${SOCK}" 2>/dev/null || true
     ;;
   *)
