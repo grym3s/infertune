@@ -118,20 +118,19 @@ try {
 } finally { Pop-Location }
 
 # --- Step 5: compile the InferTune Studio GUI launcher (.exe) -----------------
+$studioExe = Join-Path $releaseDir 'infertune-studio.exe'
 $studioObj = Join-Path $releaseDir 'infertune-studio-win.obj'
 $studioRes = Join-Path $releaseDir 'infertune-studio.res'
 Invoke-Step 'Compile infertune-studio-win.c' {
     & clang-cl /nologo /O2 /W3 /DNDEBUG /DUNICODE /D_UNICODE /c `
-        (Join-Path $PackagingDir 'infertune-studio-win.c') /Fo$studioObj
+        (Join-Path $PackagingDir 'infertune-studio-win.c') "/Fo$studioObj"
 }
 Invoke-Step 'Compile infertune-studio.rc' {
     & rc /nologo /fo $studioRes (Join-Path $PackagingDir 'infertune-studio.rc')
 }
-$studioLinker = if (Get-Command lld-link -ErrorAction SilentlyContinue) { 'lld-link' } else { 'link' }
-Invoke-Step "Link infertune-studio.exe ($studioLinker)" {
-    & $studioLinker /nologo /SUBSYSTEM:WINDOWS /ENTRY:wWinMainCRTStartup `
-        /OUT:(Join-Path $releaseDir 'infertune-studio.exe') `
-        $studioObj $studioRes ws2_32.lib user32.lib shell32.lib advapi32.lib
+Invoke-Step 'Link infertune-studio.exe (clang-cl + lld-link)' {
+    & clang-cl /nologo /MT $studioObj $studioRes "/Fe$studioExe" `
+        /link /SUBSYSTEM:WINDOWS ws2_32.lib user32.lib shell32.lib advapi32.lib
 }
 Remove-Item -LiteralPath $studioObj, $studioRes -Force
 
