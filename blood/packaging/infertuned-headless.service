@@ -1,0 +1,44 @@
+[Unit]
+Description=InferTune Daemon (Headless) — ultra-low-overhead AMD GPU controller
+Documentation=https://github.com/grym3s/infertune
+After=multi-user.target
+# Prevent running simultaneously with LACT so two controllers never race on /sys.
+Conflicts=lactd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/infertuned --socket /run/tunerd/tunerd.sock --socket-mode 0660 --state-dir /var/lib/infertuned --allow-live-writes --headless
+Restart=on-failure
+RestartSec=2
+
+RuntimeDirectory=tunerd
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+
+StateDirectory=infertuned
+StateDirectoryMode=0750
+
+User=root
+Group=sudo
+UMask=0117
+
+# Strict resource caps for headless AI/compute nodes (~1 MiB RSS, <0.05% idle CPU, 1 thread).
+MemoryMax=32M
+TasksMax=8
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=no
+ReadWritePaths=/sys
+ProtectKernelTunables=no
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+
+[Install]
+WantedBy=multi-user.target

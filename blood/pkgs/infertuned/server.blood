@@ -5,6 +5,7 @@ namespace infertuned
 pub const MAX_REQUEST_BYTES: u64 = 1_048_576u64
 priv const LISTENER_TOKEN: u64 = 0u64
 priv const POLL_TIMEOUT_NS: u64 = 100_000_000u64
+priv const IDLE_POLL_TIMEOUT_NS: u64 = 1_000_000_000u64
 
 priv struct ClientConn {
     pub raw_fd: i32,
@@ -202,6 +203,7 @@ pub fn serve_socket(socket_path: str, mut ctx: DispatchContext) -> std.Result<()
     let last_wd_ns: u64 = 0u64
     let last_as_ns: u64 = 0u64
     reapply_boot_profiles(mut ctx)
+    let _ = std.mem.trim_heap()
     while running && !ctx.shutdown_requested {
         // Check for SIGTERM/SIGINT before waiting.
         let sig_pre = try { std.sys.Signals.try_recv(watcher)? } catch { std.sys.IoError { .. } => .None }
@@ -210,7 +212,9 @@ pub fn serve_socket(socket_path: str, mut ctx: DispatchContext) -> std.Result<()
             break
         }
 
-        let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(POLL_TIMEOUT_NS))? } catch { std.sys.IoError { .. } => 0u64 }
+        // Adaptive idle sleep: 1s when zero clients/subscriptions (instant wakeup on new socket event), 100ms when active.
+        let wait_ns = if clients.len() == 0u64 && subs.subs.len() == 0u64 { IDLE_POLL_TIMEOUT_NS } else { POLL_TIMEOUT_NS }
+        let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))? } catch { std.sys.IoError { .. } => 0u64 }
 
         let sig_post = try { std.sys.Signals.try_recv(watcher)? } catch { std.sys.IoError { .. } => .None }
         if sig_post is .Some(_) {
@@ -359,13 +363,15 @@ pub fn serve_socket(socket_path: str, mut ctx: DispatchContext) -> std.Result<()
             let _ = std.mem.trim_heap()
         }
 
-        // Emit due telemetry subscription notifications and run 1Hz watchdog + 2s auto-switch.
+        // Emit due telemetry subscription notifications and run thermal watchdog + process auto-switch.
         let now_ns = std.sys.Clock.now()
-        if last_wd_ns == 0u64 || (now_ns >= last_wd_ns && (now_ns - last_wd_ns) >= 1_000_000_000u64) {
+        let wd_period_ns = if ctx.headless_mode && !ctx.watchdog_tripped { 2_000_000_000u64 } else { 1_000_000_000u64 }
+        if last_wd_ns == 0u64 || (now_ns >= last_wd_ns && (now_ns - last_wd_ns) >= wd_period_ns) {
             last_wd_ns = now_ns
             tick_thermal_watchdog(mut ctx, now_ns)
         }
-        if last_as_ns == 0u64 || (now_ns >= last_as_ns && (now_ns - last_as_ns) >= 2_000_000_000u64) {
+        let as_period_ns = if ctx.headless_mode { 5_000_000_000u64 } else { 2_000_000_000u64 }
+        if !ctx.auto_switch_rules.is_empty() && (last_as_ns == 0u64 || (now_ns >= last_as_ns && (now_ns - last_as_ns) >= as_period_ns)) {
             last_as_ns = now_ns
             evaluate_auto_switch(mut ctx, "/proc")
         }

@@ -84,12 +84,17 @@ pub fn tick_thermal_watchdog(mut ctx: DispatchContext, now_ns: u64) needs { std.
             junc_opt = .Some(ctx.mock_state.gpus[i].junction_c)
             edge_opt = .Some(ctx.mock_state.gpus[i].edge_c)
         } else {
+            // Fast low-overhead thermal read: only junction (temp2_input) and edge fallback (temp1_input),
+            // and only read temp2_crit when actually approaching caution/emergency range (>= 85C).
             let device_path = "${ctx.sysfs_root}/bus/pci/devices/${bdf}"
             let hwmon_path = resolve_hwmon_path(device_path)
-            let tel = infertune_amdgpu.read_device_telemetry(device_path, hwmon_path)
-            junc_opt = tel.junction_c
-            edge_opt = tel.edge_c
-            emerg_junc_c = effective_emergency_junction_c(hwmon_path)
+            junc_opt = infertune_amdgpu.read_trimmed("${hwmon_path}/temp2_input").and_then({ move s => infertune_amdgpu.parse_u64(s).map({ move v => v.to_f64() / 1000.0 }) })
+            if junc_opt is .None {
+                edge_opt = infertune_amdgpu.read_trimmed("${hwmon_path}/temp1_input").and_then({ move s => infertune_amdgpu.parse_u64(s).map({ move v => v.to_f64() / 1000.0 }) })
+            }
+            if junc_opt is .Some(jv) && jv >= 85.0 {
+                emerg_junc_c = effective_emergency_junction_c(hwmon_path)
+            }
         }
 
         let j_over = if junc_opt is .Some(j) { j >= emerg_junc_c } else { false }

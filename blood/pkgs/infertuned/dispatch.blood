@@ -5,6 +5,7 @@ namespace infertuned
 pub struct DispatchContext {
     pub mock_mode: bool,
     pub allow_live_writes: bool,
+    pub headless_mode: bool,
     pub socket_mode: u32,
     pub sysfs_root: str,
     pub socket_path: str,
@@ -37,6 +38,7 @@ pub fn new_dispatch_context(
     DispatchContext {
         mock_mode: mock_mode,
         allow_live_writes: false,
+        headless_mode: false,
         socket_mode: 0o600u32,
         sysfs_root: sysfs_root.clone(),
         socket_path: socket_path.clone(),

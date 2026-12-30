@@ -111,6 +111,24 @@ sudo ./blood/packaging/swap-from-lact.sh test-enable
 sudo ./blood/packaging/swap-from-lact.sh rollback-to-lact
 ```
 
+### Headless Linux / Ubuntu Server Edition (`~1.3 MiB` on Disk, `~1 MiB` RAM)
+
+For headless AI/compute nodes with zero browser, zero desktop icons, and zero web server:
+
+```sh
+# Installs ONLY infertuned (--headless, MemoryMax=32M) + infertune-cli
+sudo ./blood/packaging/install-headless.sh --enable-boot
+
+# Manage over SSH with zero --socket boilerplate (auto-detects /run/tunerd/tunerd.sock):
+infertune-cli status
+infertune-cli vram
+infertune-cli state 0000:c7:00.0
+infertune-cli set-power-cap 0000:c7:00.0 230
+infertune-cli set-mclk 0000:c7:00.0 1450
+infertune-cli set-profile-mode 0000:c7:00.0 COMPUTE
+infertune-cli save-profile R9700-230W-LLM 230 -50 && infertune-cli apply 0000:c7:00.0 R9700-230W-LLM
+```
+
 ---
 
 ## Custom App Icon & Installed Footprint

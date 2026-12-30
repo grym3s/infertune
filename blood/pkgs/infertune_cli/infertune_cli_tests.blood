@@ -15,3 +15,21 @@ test "format_snapshot preserves null semantics for suspended hardware" { let t =
 test "rpc_roundtrip encodes protocol methods and decodes canonical errors via MemFs-backed unix pair" { let req = encode_rpc_request(1, "daemon_status", .None); assert req.contains("\"method\":\"daemon_status\""); assert encode_rpc_request(2, "list_gpus", .None).contains("\"method\":\"list_gpus\""); let res = decode_reply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}"); assert res is .Result(_); let err = decode_reply("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}"); assert err is .Error(_); }
 
 test "resolve_card prefers exact BDF over partial card-name substring" { let gpus = Vec.new<infertune_core.GpuInfo>(); gpus.push(infertune_core.GpuInfo { pci_addr: "0000:c7:00.0", vendor_id: 0x1002u16, device_id: 0x7551u16, subsystem_vendor: .None, subsystem_device: .None, card_name: "R9700", product_name: .None, is_igpu: false }); assert resolve_card(gpus, "0000:c7:00.0") is .Some(_); assert resolve_card(gpus, "c7") is .None; assert resolve_card(gpus, "R9700") is .Some(_) }
+
+test "parse_args supports headless daemon commands (vram, set-mclk, set-voltage, set-profile-mode, apply)" {
+    let a1 = Vec.new<str>()
+    a1.push("--socket"); a1.push("/run/tunerd/tunerd.sock"); a1.push("vram")
+    assert parse_args(a1) == .SocketCommand { socket_path: "/run/tunerd/tunerd.sock", command: "vram", gpu: .None, value: .None, extra: .None }
+
+    let a2 = Vec.new<str>()
+    a2.push("--socket"); a2.push("/run/tunerd/tunerd.sock"); a2.push("set-mclk"); a2.push("0000:c7:00.0"); a2.push("1450"); a2.push("--force")
+    assert parse_args(a2) == .SocketCommand { socket_path: "/run/tunerd/tunerd.sock", command: "set-mclk", gpu: .Some("0000:c7:00.0"), value: .Some("1450"), extra: .Some("true") }
+
+    let a3 = Vec.new<str>()
+    a3.push("--socket"); a3.push("/run/tunerd/tunerd.sock"); a3.push("set-profile-mode"); a3.push("0000:c7:00.0"); a3.push("COMPUTE")
+    assert parse_args(a3) == .SocketCommand { socket_path: "/run/tunerd/tunerd.sock", command: "set-profile-mode", gpu: .Some("0000:c7:00.0"), value: .Some("COMPUTE"), extra: .None }
+
+    let a4 = Vec.new<str>()
+    a4.push("--socket"); a4.push("/run/tunerd/tunerd.sock"); a4.push("apply"); a4.push("0000:c7:00.0"); a4.push("R9700-230W-LLM")
+    assert parse_args(a4) == .SocketCommand { socket_path: "/run/tunerd/tunerd.sock", command: "apply", gpu: .Some("0000:c7:00.0"), value: .Some("R9700-230W-LLM"), extra: .None }
+}

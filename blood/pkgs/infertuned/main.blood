@@ -10,6 +10,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc,
     let sysfs_root = "/sys"
     let mock_mode = false
     let allow_live_writes = false
+    let headless_mode = false
     let state_dir = "/tmp/infertuned-state"
 
     let i: u64 = 0u64
@@ -40,6 +41,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc,
         } else if args[i] == "--allow-live-writes" {
             allow_live_writes = true
             i += 1u64
+        } else if args[i] == "--headless" {
+            headless_mode = true
+            i += 1u64
         } else if args[i] == "--interval-secs" && i + 1u64 < args.len() {
             // Reserved for future telemetry cadence tuning; ignored in v1.0.
             i += 2u64
@@ -62,6 +66,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc,
 
     let ctx = new_dispatch_context(mock_mode, sysfs_root, socket_path, state_dir)
     ctx.allow_live_writes = allow_live_writes
+    ctx.headless_mode = headless_mode
     ctx.socket_mode = socket_mode
     ctx.start_ns = std.sys.Clock.now()
 
