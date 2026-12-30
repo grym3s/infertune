@@ -1,0 +1,66 @@
+name: Linux x64 CI
+
+on:
+  push:
+    branches: [main, blood-rewrite]
+    paths:
+      - 'blood/**'
+      - '.github/workflows/linux-ci.yml'
+  pull_request:
+    paths:
+      - 'blood/**'
+      - '.github/workflows/linux-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-x64:
+    runs-on: ubuntu-24.04
+    env:
+      BLOOD_VERSION: '0.0.23'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install compiler toolchain v${{ env.BLOOD_VERSION }} (Linux x64)
+        run: |
+          set -euo pipefail
+          ver="${BLOOD_VERSION}"
+          tgz="blood-${ver}-linux-x86_64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${ver}"
+          tmp="${RUNNER_TEMP}/toolchain-dl"
+          mkdir -p "${tmp}" "${RUNNER_TEMP}/toolchain-bin"
+          curl -fsSL "${base}/${tgz}" -o "${tmp}/${tgz}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+          (cd "${tmp}" && grep " ${tgz}\$" SHA256SUMS.txt | sha256sum -c -)
+          tar -xzf "${tmp}/${tgz}" -C "${RUNNER_TEMP}/toolchain-bin"
+          blood_bin="$(dirname "$(find "${RUNNER_TEMP}/toolchain-bin" -name blood -type f | head -n 1)")"
+          echo "${blood_bin}" >> "${GITHUB_PATH}"
+          "${blood_bin}/blood" --version
+
+      - name: Run unit tests, type check, and shell syntax checks
+        run: |
+          set -euo pipefail
+          bash -n blood/packaging/install-headless.sh blood/packaging/install-studio-user.sh blood/packaging/swap-from-lact.sh blood/packaging/infertune-studio
+          python3 blood/tools/embed_web_assets.py
+          cd blood
+          blood pkg fetch
+          blood test --all-reaching
+          blood check
+
+      - name: Build release binaries and run fake-sysfs transaction verifier
+        run: |
+          set -euo pipefail
+          cd blood
+          blood build --release infertuned.main -o target/infertuned
+          blood build --release infertune_web.main -o target/infertune-web
+          blood build --release infertune_cli.main -o target/infertune-cli
+          blood build --release infertune_tui.main -o target/infertune-tui
+          ls -lh target/infertuned target/infertune-web target/infertune-cli target/infertune-tui
+          cd ..
+          python3 blood/tools/verify_fake_sysfs_tx.py blood/target/infertuned
